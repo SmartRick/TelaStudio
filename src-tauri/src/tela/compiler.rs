@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::error::{AppError, AppResult};
 use crate::paths::AppPaths;
 use crate::project::types::{DirectorAsset, DirectorProject, DirectorShot};
-use crate::tela::doctor::ModelInventory;
+use crate::tela::doctor::{validate_upscaler_ready, ModelInventory};
 
 /// 当 CFG > 1.0 且用户未填写负向提示词时自动补齐的默认画质保护负向词（TELA 强制要求 --cfg > 1.0 必传非空 --prompt-neg）
 pub const DEFAULT_NEGATIVE_PROMPT: &str =
@@ -70,10 +70,31 @@ fn supports_liteca_sampler(s: &str) -> bool {
     matches!(s, "euler" | "res_multistep" | "dpmpp_2m")
 }
 
-/// 32 倍数 MP 画布尺寸计算
+/// 32 倍数 MP 视频画布尺寸计算（视频安全上限 2.5 MP）
 pub fn compute_canvas_dimensions(
     aspect_ratio: &str,
     megapixels: f64,
+    custom_w: u32,
+    custom_h: u32,
+) -> (u32, u32) {
+    compute_dimensions_with_cap(aspect_ratio, megapixels, 0.2, 2.5, custom_w, custom_h)
+}
+
+/// 32 倍数 MP 静帧画布尺寸计算（支持 1K / 2K / 4K 海报级最高 4.5 MP）
+pub fn compute_image_dimensions(
+    aspect_ratio: &str,
+    megapixels: f64,
+    custom_w: u32,
+    custom_h: u32,
+) -> (u32, u32) {
+    compute_dimensions_with_cap(aspect_ratio, megapixels, 0.5, 4.5, custom_w, custom_h)
+}
+
+fn compute_dimensions_with_cap(
+    aspect_ratio: &str,
+    megapixels: f64,
+    min_mp: f64,
+    max_mp: f64,
     custom_w: u32,
     custom_h: u32,
 ) -> (u32, u32) {
@@ -88,7 +109,7 @@ pub fn compute_canvas_dimensions(
         _ => None,
     };
     if let Some((rw, rh)) = ratio {
-        let mp = megapixels.clamp(0.2, 2.5);
+        let mp = megapixels.clamp(min_mp, max_mp);
         let scale = ((mp * 1_000_000.0) / (rw * rh)).sqrt();
         let w = (((rw * scale) / 32.0).round() as u32 * 32).max(256);
         let h = (((rh * scale) / 32.0).round() as u32 * 32).max(256);
@@ -634,9 +655,10 @@ pub fn compile_shot_video_request(
         ));
     }
 
-    // 联动超分器：RelayVSR / SeedVR2
+    // 联动超分器：RelayVSR / SeedVR2（前置校验权重已就绪，避免渲染完 Stage A 才报错）
     if project.pipeline.upscaler != "none" && !project.pipeline.upscaler.is_empty() {
-        options.push(format!("upscaler={}", project.pipeline.upscaler));
+        let valid_up = validate_upscaler_ready(inv, &project.pipeline.upscaler)?;
+        options.push(format!("upscaler={valid_up}"));
     }
 
     if !options.is_empty() {
@@ -723,6 +745,16 @@ mod tests {
         assert_eq!(w % 32, 0);
         assert_eq!(h % 32, 0);
         assert!(w > h);
+    }
+
+    #[test]
+    fn test_compute_image_dimensions_4k_not_clamped_to_2k() {
+        let (w2k, h2k) = compute_image_dimensions("16:9", 2.2, 1024, 1024);
+        let (w4k, h4k) = compute_image_dimensions("16:9", 4.0, 1024, 1024);
+        assert_eq!(w4k % 32, 0);
+        assert_eq!(h4k % 32, 0);
+        assert!(w4k > w2k && h4k > h2k);
+        assert!(w4k >= 2560);
     }
 
     #[test]

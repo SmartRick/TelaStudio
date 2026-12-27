@@ -357,6 +357,9 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
     let upscalers = collect_safetensors(&roots, &["upscale_models", "latent_upscale_models"]);
     let refmods = collect_safetensors(&roots, &["refmods"]);
 
+    // TELA 搜索超分器时会同时查找 diffusion_models/ 与 upscale_models/
+    let upscale_candidates = collect_safetensors(&roots, &["upscale_models", "diffusion_models"]);
+
     let default_ref2va = pick_best(
         &diffusion_models,
         &["ref2va", "minimax_h3_ref2va", "minimax-h3-ref2va"],
@@ -390,12 +393,31 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
     let has_preview_tae = vaes
         .iter()
         .any(|m| m.to_lowercase().contains("taeh3"));
-    let has_relayvsr = upscalers
-        .iter()
-        .any(|m| m.to_lowercase().contains("relayvsr"));
-    let has_seedvr2 = upscalers
-        .iter()
-        .any(|m| m.to_lowercase().contains("seedvr2"));
+
+    // RelayVSR 需要 DiT 主权重（非 vae/flash）+ 配套 Flash VAE，与 TELA C++ resolve_alias/resolve_vae_path 完全对齐
+    let has_relayvsr_dit = upscale_candidates.iter().any(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("relayvsr") && !low.contains("vae") && !low.contains("flash")
+    });
+    let has_relayvsr_vae = vaes.iter().any(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("relayvsr") && (low.contains("flash") || low.contains("vae"))
+    });
+    let has_relayvsr = has_relayvsr_dit && has_relayvsr_vae;
+
+    // SeedVR2 需要 TELA 兼容格式（INT8/FP16/BF16，排除 TELA 拒收的 FP8）+ 配套 EMA VAE
+    let has_seedvr2_dit = upscale_candidates.iter().any(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("seedvr2")
+            && !low.contains("vae")
+            && !low.contains("fp8")
+            && (low.contains("3b") || low.contains("7b"))
+    });
+    let has_seedvr2_vae = vaes.iter().any(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("seedvr2_ema_vae") || (low.contains("seedvr2") && low.contains("vae")) || low.starts_with("ema_vae")
+    });
+    let has_seedvr2 = has_seedvr2_dit && has_seedvr2_vae;
 
     let default_ref2va_turbo = pick_best(
         &loras,
@@ -503,4 +525,178 @@ fn pick_best(list: &[String], keywords: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+/// 校验指定超分引擎（relayvsr / seedvr2 / seedvr2-7b）及其配套 VAE 是否已就绪，
+/// 避免未安装时提交给 `tela serve` 被误报 `missing required string field 'prompt'`。
+pub fn validate_upscaler_ready(inv: &ModelInventory, upscaler: &str) -> AppResult<String> {
+    let trimmed = upscaler.trim();
+    let spec = if trimmed.is_empty() {
+        "relayvsr"
+    } else {
+        trimmed
+    };
+    let base = spec
+        .split(':')
+        .next()
+        .unwrap_or(spec)
+        .trim()
+        .to_ascii_lowercase();
+
+    if base == "none" || base == "off" {
+        return Err(AppError::msg("请选择一个可用的超清放大引擎"));
+    }
+
+    if base.starts_with("relayvsr") {
+        if !inv.has_relayvsr {
+            return Err(AppError::msg(
+                "未检测到完整的 RelayVSR 2x 超清模型（需同时安装主权重与 Flash VAE），请前往「模型中心」一键下载「2x 极速超清增强包（RelayVSR）」后再试。",
+            ));
+        }
+        return Ok(spec.to_string());
+    }
+
+    if base.starts_with("seedvr2") {
+        let is_7b = base.contains("7b");
+        let has_matching_dit = inv
+            .upscalers
+            .iter()
+            .chain(inv.diffusion_models.iter())
+            .any(|m| {
+                let low = m.to_ascii_lowercase();
+                low.contains("seedvr2")
+                    && !low.contains("vae")
+                    && !low.contains("fp8")
+                    && if is_7b { low.contains("7b") } else { low.contains("3b") }
+            });
+        if !inv.has_seedvr2 || !has_matching_dit {
+            let fallback_hint = if inv.has_relayvsr {
+                "当前已就绪「RelayVSR 2x」，建议切换为 RelayVSR 2x 执行极速放大；"
+            } else {
+                "建议前往「模型中心」安装「2x 极速超清增强包（RelayVSR）」；"
+            };
+            let target_file = if is_7b {
+                "seedvr2_7b_sharp_fp16.safetensors"
+            } else {
+                "seedvr2_3b_int8_convrot.safetensors（或 seedvr2_ema_3b_fp16.safetensors）"
+            };
+            return Err(AppError::msg(format!(
+                "未检测到 TELA 兼容的 SeedVR2 超分权重或配套 EMA VAE。{fallback_hint}如需使用 SeedVR2，请将 INT8/FP16 格式的 {target_file} 放入 upscale_models/，并将 seedvr2_ema_vae_fp16.safetensors 放入 vae/（不支持 FP8/GGUF）。"
+            )));
+        }
+        return Ok(spec.to_string());
+    }
+
+    // 自定义 safetensors 文件名
+    let found = inv
+        .upscalers
+        .iter()
+        .chain(inv.diffusion_models.iter())
+        .any(|m| {
+            let low = m.to_ascii_lowercase();
+            low == base || low == format!("{base}.safetensors")
+        });
+    if !found {
+        return Err(AppError::msg(format!(
+            "未找到超分模型「{spec}」，请确认权重已放置在 upscale_models/ 目录中。"
+        )));
+    }
+    Ok(spec.to_string())
+}
+
+/// 为静帧生图 / 修图解析可用的已安装主模型（确保 CLI 回退时必传 `--checkpoint`，绝不回落到不存在的 default.txt）
+pub fn pick_best_image_model(inv: &ModelInventory, is_edit: bool) -> Option<String> {
+    if is_edit {
+        if let Some(ideo) = pick_best(&inv.diffusion_models, &["ideogram_4.6", "ideogram-4.6"]) {
+            return Some(ideo);
+        }
+    }
+    if let Some(h3_img) = pick_best(&inv.diffusion_models, &["minimax_h3_image", "minimax-h3-image", "h3-image"]) {
+        return Some(h3_img);
+    }
+    inv.default_ref2va
+        .clone()
+        .or_else(|| inv.default_fl2va.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_inv() -> ModelInventory {
+        ModelInventory {
+            diffusion_models: vec![],
+            text_encoders: vec![],
+            vaes: vec![],
+            loras: vec![],
+            upscalers: vec![],
+            refmods: vec![],
+            has_ref2va: false,
+            has_fl2va: false,
+            has_h3_image: false,
+            has_ideogram: false,
+            has_text_encoder: false,
+            has_video_vae: false,
+            has_audio_vae: false,
+            has_image_vae: false,
+            has_preview_tae: false,
+            has_relayvsr: false,
+            has_seedvr2: false,
+            default_ref2va: None,
+            default_fl2va: None,
+            default_ref2va_turbo: None,
+            default_fl2va_turbo: None,
+            video_ready: false,
+            missing_for_video: vec![],
+        }
+    }
+
+    #[test]
+    fn test_validate_upscaler_ready_rejects_missing_seedvr2_and_accepts_relayvsr() {
+        let mut inv = empty_inv();
+        inv.upscalers = vec!["relayvsr_x2_lightx2v_int8_convrot.safetensors".into()];
+        inv.vaes = vec!["relayvsr_flash_vae_x2_fp32.safetensors".into()];
+        inv.has_relayvsr = true;
+        inv.has_seedvr2 = false;
+
+        assert_eq!(validate_upscaler_ready(&inv, "relayvsr").unwrap(), "relayvsr");
+        assert_eq!(validate_upscaler_ready(&inv, "").unwrap(), "relayvsr");
+        let err = validate_upscaler_ready(&inv, "seedvr2").unwrap_err().to_string();
+        assert!(err.contains("SeedVR2"));
+        assert!(err.contains("RelayVSR 2x"));
+    }
+
+    #[test]
+    fn test_validate_upscaler_ready_rejects_fp8_seedvr2() {
+        let mut inv = empty_inv();
+        inv.upscalers = vec!["seedvr2_ema_3b_fp8_e4m3fn.safetensors".into()];
+        inv.vaes = vec!["seedvr2_ema_vae_fp16.safetensors".into()];
+        inv.has_seedvr2 = true; // even if flag were true, matching dit rejects fp8
+        let err = validate_upscaler_ready(&inv, "seedvr2").unwrap_err().to_string();
+        assert!(err.contains("SeedVR2"));
+    }
+
+    #[test]
+    fn test_pick_best_image_model_prefers_dedicated_then_ref2va() {
+        let mut inv = empty_inv();
+        inv.default_ref2va = Some("minimax_h3_ref2va_pruned_int8_convrot.safetensors".into());
+        assert_eq!(
+            pick_best_image_model(&inv, true).as_deref(),
+            Some("minimax_h3_ref2va_pruned_int8_convrot.safetensors")
+        );
+
+        inv.diffusion_models
+            .push("minimax_h3_image_pruned_int8_convrot.safetensors".into());
+        assert_eq!(
+            pick_best_image_model(&inv, false).as_deref(),
+            Some("minimax_h3_image_pruned_int8_convrot.safetensors")
+        );
+
+        inv.diffusion_models
+            .push("ideogram_4.6_int8_convrot.safetensors".into());
+        assert_eq!(
+            pick_best_image_model(&inv, true).as_deref(),
+            Some("ideogram_4.6_int8_convrot.safetensors")
+        );
+    }
 }

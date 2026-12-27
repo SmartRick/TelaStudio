@@ -23,6 +23,7 @@ import { Textarea } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
 import { Progress, Switch } from '@/components/ui/primitives'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
+import { openMediaLightbox } from '@pixlab-studio/studio'
 import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
 import { formatRelativeTime, QUALITY_PRESETS } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
@@ -39,8 +40,14 @@ export const QuickCreateView: React.FC = () => {
   const setHomeSection = useStudioStore((s) => s.setHomeSection)
   const promoteQuickItemToProject = useStudioStore((s) => s.promoteQuickItemToProject)
   const cancelRender = useStudioStore((s) => s.cancelRender)
+  const clearJobError = useStudioStore((s) => s.clearJobError)
   const refreshEngineStatus = useStudioStore((s) => s.refreshEngineStatus)
   const pushToast = useStudioStore((s) => s.pushToast)
+
+  const hasRelayvsr = Boolean(doctor?.inventory.hasRelayvsr)
+  const hasSeedvr2 = Boolean(doctor?.inventory.hasSeedvr2)
+  const hasIdeogram = Boolean(doctor?.inventory.hasIdeogram)
+  const anyUpscalerReady = hasRelayvsr || hasSeedvr2
 
   const [tab, setTab] = useState<QuickMode>('video')
   const [history, setHistory] = useState<QuickOutputItem[]>([])
@@ -70,6 +77,16 @@ export const QuickCreateView: React.FC = () => {
   const [upSourcePath, setUpSourcePath] = useState<string | null>(null)
   const [upscaler, setUpscaler] = useState<'relayvsr' | 'seedvr2'>('relayvsr')
 
+  // 当模型清单就绪后，自动选中已安装的超分引擎，避免停留在未安装选项导致提交失败
+  useEffect(() => {
+    if (!doctor) return
+    if (upscaler === 'seedvr2' && !hasSeedvr2 && hasRelayvsr) {
+      setUpscaler('relayvsr')
+    } else if (upscaler === 'relayvsr' && !hasRelayvsr && hasSeedvr2) {
+      setUpscaler('seedvr2')
+    }
+  }, [doctor, hasRelayvsr, hasSeedvr2, upscaler])
+
   const loadHistory = async () => {
     try {
       const items = await telaApi.listQuickOutputs()
@@ -87,12 +104,23 @@ export const QuickCreateView: React.FC = () => {
 
   const selectedItem = history.find((x) => x.id === selectedId) || history[0] || null
   const liveJob = liveJobs['quick_lab']
-  const isLiveRunning =
-    busy ||
-    Boolean(
-      liveJob &&
-        (liveJob.status === 'queued' || liveJob.status === 'in_progress' || liveJob.status === 'saving')
-    )
+  const activeLiveJob =
+    liveJob &&
+    (liveJob.status === 'queued' || liveJob.status === 'in_progress' || liveJob.status === 'saving')
+      ? liveJob
+      : null
+  const isLiveRunning = busy || Boolean(activeLiveJob)
+
+  const resolveReadyUpscaler = (preferred: 'relayvsr' | 'seedvr2'): 'relayvsr' | 'seedvr2' | null => {
+    if (doctor) {
+      if (preferred === 'relayvsr' && hasRelayvsr) return 'relayvsr'
+      if (preferred === 'seedvr2' && hasSeedvr2) return 'seedvr2'
+      if (hasRelayvsr) return 'relayvsr'
+      if (hasSeedvr2) return 'seedvr2'
+      return null
+    }
+    return preferred
+  }
 
   useEffect(() => {
     if (!selectedItem?.sourceRelPath && compareOn) {
@@ -115,6 +143,12 @@ export const QuickCreateView: React.FC = () => {
       pushToast('error', '请先输入画面描述')
       return
     }
+    if (vidPreset === 'master_vsr' && doctor && !hasRelayvsr) {
+      pushToast('error', '「2x 超清母带」需先安装 RelayVSR 2x 超分包，请前往「模型中心」安装或切换其他档位')
+      setHomeSection('models')
+      return
+    }
+    clearJobError('quick_lab')
     setBusy(true)
     try {
       const item = await telaApi.quickRunVideo({
@@ -150,6 +184,7 @@ export const QuickCreateView: React.FC = () => {
       pushToast('error', '请先选择需要修改的原图')
       return
     }
+    clearJobError('quick_lab')
     setBusy(true)
     try {
       const item = await telaApi.quickRunImage({
@@ -158,7 +193,7 @@ export const QuickCreateView: React.FC = () => {
         aspectRatio: imgRatio,
         megapixels: imgMp,
         sourceImagePath: imgMode === 'edit' ? imgSrcPath : null,
-        snapback: imgMode === 'edit' ? imgSnapback : null
+        snapback: imgMode === 'edit' && hasIdeogram ? imgSnapback : null
       })
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
@@ -166,21 +201,50 @@ export const QuickCreateView: React.FC = () => {
       await refreshEngineStatus()
       pushToast('success', imgMode === 'edit' ? '图像精修完成' : '原生静帧生成完成')
     } catch (err) {
-      pushToast('error', String(err))
+      const msg = String(err)
+      if (!msg.includes('已取消')) pushToast('error', msg)
     } finally {
       setBusy(false)
     }
   }
 
-  const handleRunUpscale = async (targetPath?: string) => {
+  const handleRunUpscale = async (targetPath?: string, allowFallback = false) => {
     const src = targetPath || upSourcePath
     if (!src) {
       pushToast('error', '请先选择需要 2x 超清放大的视频文件')
       return
     }
+    let chosen: 'relayvsr' | 'seedvr2' = upscaler
+    if (doctor) {
+      const selectedReady = chosen === 'relayvsr' ? hasRelayvsr : hasSeedvr2
+      if (!selectedReady) {
+        if (allowFallback) {
+          const fallback = resolveReadyUpscaler(chosen)
+          if (!fallback) {
+            pushToast('error', '尚未安装超清放大模型，请先前往「模型中心」下载「2x 极速超清增强包（RelayVSR）」')
+            setHomeSection('models')
+            return
+          }
+          chosen = fallback
+        } else if (chosen === 'seedvr2') {
+          pushToast(
+            'error',
+            hasRelayvsr
+              ? '未安装 SeedVR2 超分权重，请切换为已就绪的「RelayVSR 2x」'
+              : '未安装超清放大模型，请前往「模型中心」安装 RelayVSR 2x'
+          )
+          return
+        } else {
+          pushToast('error', '尚未安装 RelayVSR 2x 超清模型，请先前往「模型中心」一键下载')
+          setHomeSection('models')
+          return
+        }
+      }
+    }
+    clearJobError('quick_lab')
     setBusy(true)
     try {
-      const item = await telaApi.quickUpscaleVideo(src, upscaler)
+      const item = await telaApi.quickUpscaleVideo(src, chosen)
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
       setCompareOn(true)
@@ -311,6 +375,37 @@ export const QuickCreateView: React.FC = () => {
                     </Button>
                   )}
                 </div>
+
+                {refPaths.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {refPaths.map((rp, idx) => (
+                      <div
+                        key={`${rp}-${idx}`}
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/8 px-2 py-1 text-xs"
+                      >
+                        <button
+                          type="button"
+                          title="点击插入到描述中"
+                          onClick={() => {
+                            const tag = `<Picture ${idx + 1}>`
+                            setVidPrompt((prev) => (prev.trim() ? `${prev.trim()} ${tag}` : `${tag} `))
+                          }}
+                          className="truncate max-w-[140px] font-medium text-emerald-700 dark:text-emerald-300 cursor-pointer hover:underline"
+                        >
+                          图{idx + 1} · {shortName(rp)}
+                        </button>
+                        <button
+                          type="button"
+                          title="移除此参考图"
+                          onClick={() => setRefPaths((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-muted-foreground hover:text-rose-500 cursor-pointer"
+                        >
+                          <IconX className="size-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* 画幅与时长 */}
@@ -396,6 +491,7 @@ export const QuickCreateView: React.FC = () => {
                 <div className="grid grid-cols-2 gap-2">
                   {QUALITY_PRESETS.map((q) => {
                     const active = vidPreset === q.key
+                    const missingVsr = q.key === 'master_vsr' && Boolean(doctor) && !hasRelayvsr
                     return (
                       <button
                         key={q.key}
@@ -405,12 +501,15 @@ export const QuickCreateView: React.FC = () => {
                           'flex flex-col gap-0.5 rounded-xl border p-3 text-left transition cursor-pointer',
                           active
                             ? 'border-[var(--studio-accent)] bg-blue-500/8 ring-1 ring-blue-500/20'
-                            : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 hover:bg-[var(--studio-surface-2)]'
+                            : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 hover:bg-[var(--studio-surface-2)]',
+                          missingVsr && 'opacity-70'
                         )}
                       >
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-1">
                           <span className="text-sm font-semibold text-foreground">{q.label}</span>
-                          <Badge variant={active ? 'accent' : 'secondary'}>{q.badge}</Badge>
+                          <Badge variant={missingVsr ? 'warning' : active ? 'accent' : 'secondary'}>
+                            {missingVsr ? '需装超分' : q.badge}
+                          </Badge>
                         </div>
                         <span className="text-xs text-muted-foreground line-clamp-1 mt-0.5">{q.desc}</span>
                       </button>
@@ -432,23 +531,37 @@ export const QuickCreateView: React.FC = () => {
 
               {imgMode === 'edit' && (
                 <div className="flex flex-col gap-2.5">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const files = await telaApi.pickMediaFiles('image', false)
-                      if (files[0]) setImgSrcPath(files[0])
-                    }}
-                    className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 py-4 text-sm font-medium text-foreground transition hover:border-[var(--studio-accent)] cursor-pointer"
-                  >
-                    <IconUpload className="size-5 text-[var(--studio-accent)]" />
-                    <span className="truncate max-w-[280px]">
-                      {imgSrcPath ? shortName(imgSrcPath) : '选择需要精修的原图'}
-                    </span>
-                  </button>
-                  <div className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-3.5 py-2.5 text-sm">
-                    <span>锁死未修改区域背景 (Snapback)</span>
-                    <Switch checked={imgSnapback} onCheckedChange={setImgSnapback} />
+                  <div className="relative flex items-center">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const files = await telaApi.pickMediaFiles('image', false)
+                        if (files[0]) setImgSrcPath(files[0])
+                      }}
+                      className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 py-4 px-4 text-sm font-medium text-foreground transition hover:border-[var(--studio-accent)] cursor-pointer"
+                    >
+                      <IconUpload className="size-5 shrink-0 text-[var(--studio-accent)]" />
+                      <span className="truncate max-w-[260px]">
+                        {imgSrcPath ? shortName(imgSrcPath) : '选择需要精修的原图'}
+                      </span>
+                    </button>
+                    {imgSrcPath && (
+                      <button
+                        type="button"
+                        title="清除原图"
+                        onClick={() => setImgSrcPath(null)}
+                        className="absolute right-2.5 rounded-md p-1 text-muted-foreground hover:bg-[var(--studio-surface-3)] hover:text-rose-500 cursor-pointer"
+                      >
+                        <IconX className="size-4" />
+                      </button>
+                    )}
                   </div>
+                  {hasIdeogram && (
+                    <div className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-3.5 py-2.5 text-sm">
+                      <span>锁死未修改区域背景 (Snapback)</span>
+                      <Switch checked={imgSnapback} onCheckedChange={setImgSnapback} />
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -520,17 +633,28 @@ export const QuickCreateView: React.FC = () => {
           {tab === 'upscale' && (
             <>
               <div className="flex flex-col gap-2.5">
-                <span className="text-sm font-semibold text-foreground">选择待超清放大的视频</span>
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-semibold text-foreground">选择待超清放大的视频</span>
+                  {upSourcePath && (
+                    <button
+                      type="button"
+                      onClick={() => setUpSourcePath(null)}
+                      className="text-xs text-muted-foreground hover:text-rose-500 cursor-pointer"
+                    >
+                      清除已选
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={async () => {
                     const files = await telaApi.pickMediaFiles('video', false)
                     if (files[0]) setUpSourcePath(files[0])
                   }}
-                  className="flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 py-10 text-center transition hover:border-[var(--studio-accent)] cursor-pointer"
+                  className="flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 px-4 py-9 text-center transition hover:border-[var(--studio-accent)] cursor-pointer"
                 >
                   <IconUpload className="size-8 text-[var(--studio-accent)]" />
-                  <div className="text-sm font-semibold text-foreground">
+                  <div className="max-w-full truncate text-sm font-semibold text-foreground">
                     {upSourcePath ? shortName(upSourcePath) : '点击选择本地 MP4 / MOV 视频'}
                   </div>
                   <div className="text-xs text-muted-foreground">
@@ -549,26 +673,63 @@ export const QuickCreateView: React.FC = () => {
                       'flex flex-col gap-1 rounded-xl border p-3.5 text-left transition cursor-pointer',
                       upscaler === 'relayvsr'
                         ? 'border-[var(--studio-accent)] bg-blue-500/8'
-                        : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45'
+                        : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45',
+                      doctor && !hasRelayvsr && 'opacity-70'
                     )}
                   >
-                    <span className="text-sm font-semibold text-foreground">RelayVSR 2x</span>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-sm font-semibold text-foreground">RelayVSR 2x</span>
+                      {doctor && (
+                        <Badge variant={hasRelayvsr ? 'success' : 'secondary'}>
+                          {hasRelayvsr ? '已就绪' : '未安装'}
+                        </Badge>
+                      )}
+                    </div>
                     <span className="text-xs text-muted-foreground">极速放大，3 秒出片，低显存友好</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setUpscaler('seedvr2')}
+                    onClick={() => {
+                      if (doctor && !hasSeedvr2) {
+                        pushToast(
+                          'info',
+                          hasRelayvsr
+                            ? '当前未安装 TELA 兼容的 SeedVR2 权重（INT8/FP16 + EMA VAE），请使用已就绪的 RelayVSR 2x'
+                            : '当前未安装 SeedVR2 权重，建议前往「模型中心」安装 RelayVSR 2x'
+                        )
+                        return
+                      }
+                      setUpscaler('seedvr2')
+                    }}
                     className={cn(
-                      'flex flex-col gap-1 rounded-xl border p-3.5 text-left transition cursor-pointer',
-                      upscaler === 'seedvr2'
-                        ? 'border-[var(--studio-accent)] bg-blue-500/8'
-                        : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45'
+                      'flex flex-col gap-1 rounded-xl border p-3.5 text-left transition',
+                      doctor && !hasSeedvr2
+                        ? 'cursor-not-allowed border-[var(--studio-border)] bg-[var(--studio-surface-2)]/30 opacity-55'
+                        : upscaler === 'seedvr2'
+                          ? 'cursor-pointer border-[var(--studio-accent)] bg-blue-500/8'
+                          : 'cursor-pointer border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45'
                     )}
                   >
-                    <span className="text-sm font-semibold text-foreground">SeedVR2 2x</span>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-sm font-semibold text-foreground">SeedVR2 2x</span>
+                      {doctor && (
+                        <Badge variant={hasSeedvr2 ? 'success' : 'secondary'}>
+                          {hasSeedvr2 ? '已就绪' : '未安装'}
+                        </Badge>
+                      )}
+                    </div>
                     <span className="text-xs text-muted-foreground">电影质感精修超分，细节拉满</span>
                   </button>
                 </div>
+
+                {doctor && !anyUpscalerReady && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+                    <span>尚未安装超分模型，请先下载 RelayVSR 2x 包</span>
+                    <Button size="xs" variant="secondary" onClick={() => setHomeSection('models')}>
+                      前往模型中心
+                    </Button>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -580,14 +741,12 @@ export const QuickCreateView: React.FC = () => {
             <div className="flex items-center gap-2">
               <Button size="lg" variant="secondary" disabled className="flex-1">
                 <IconLoader2 className="size-5 animate-spin text-[var(--studio-accent)]" />
-                {liveJob ? `${liveJob.phaseLabel}` : '推理生成中…'}
+                {activeLiveJob ? activeLiveJob.phaseLabel : '推理生成中…'}
               </Button>
-              {tab !== 'image' && (
-                <Button size="lg" variant="destructive" onClick={() => void cancelRender()}>
-                  <IconPlayerStop className="size-5" />
-                  停止
-                </Button>
-              )}
+              <Button size="lg" variant="destructive" onClick={() => void cancelRender()}>
+                <IconPlayerStop className="size-5" />
+                停止
+              </Button>
             </div>
           ) : (
             <Button
@@ -657,7 +816,7 @@ export const QuickCreateView: React.FC = () => {
                   variant="secondary"
                   size="sm"
                   disabled={isLiveRunning}
-                  onClick={() => void handleRunUpscale(selectedItem.relPath)}
+                  onClick={() => void handleRunUpscale(selectedItem.relPath, true)}
                 >
                   <IconSparkles className="size-4 text-[var(--studio-accent)]" />
                   2x 超清
@@ -691,21 +850,32 @@ export const QuickCreateView: React.FC = () => {
           )}
         </div>
 
-        {/* 主预览区 */}
-        <div className="studio-stage-bg relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-6">
-          {isLiveRunning && liveJob?.previewUrl ? (
+        {/* 主预览区（直角广播审片画框，无圆角裁切） */}
+        <div className="studio-stage-bg relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4">
+          {isLiveRunning && activeLiveJob?.previewUrl ? (
             <div className="flex flex-col items-center gap-4">
               <img
-                src={liveJob.previewUrl}
+                src={activeLiveJob.previewUrl}
                 alt="实时预览"
-                className="max-h-[calc(100vh-310px)] max-w-full rounded-2xl border border-[var(--studio-border-strong)] object-contain shadow-2xl"
+                className="max-h-[calc(100vh-310px)] max-w-full border border-[var(--studio-border-strong)] object-contain shadow-2xl"
               />
-              <div className="flex w-80 flex-col gap-1.5 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)]/95 p-3 shadow-lg">
+              <div className="flex w-80 flex-col gap-1.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)]/95 p-3 shadow-lg">
                 <div className="flex items-center justify-between text-xs font-semibold">
-                  <span>{liveJob.phaseLabel}</span>
-                  <span className="font-mono text-[var(--studio-accent)]">{liveJob.progress}%</span>
+                  <span>{activeLiveJob.phaseLabel}</span>
+                  <span className="font-mono text-[var(--studio-accent)]">{activeLiveJob.progress}%</span>
                 </div>
-                <Progress value={Math.max(4, liveJob.progress)} />
+                <Progress value={Math.max(4, activeLiveJob.progress)} />
+              </div>
+            </div>
+          ) : isLiveRunning ? (
+            <div className="flex w-88 flex-col items-center gap-3.5 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)]/95 p-6 shadow-xl">
+              <IconLoader2 className="size-9 animate-spin text-[var(--studio-accent)]" />
+              <div className="text-sm font-semibold text-foreground">
+                {activeLiveJob?.phaseLabel || '正在准备本地推理引擎…'}
+              </div>
+              <Progress value={Math.max(8, activeLiveJob?.progress || 8)} className="w-full" />
+              <div className="text-xs text-muted-foreground tabular-nums">
+                {activeLiveJob?.progress ? `${activeLiveJob.progress}%` : 'GPU 计算中，请稍候'}
               </div>
             </div>
           ) : selectedItem ? (
@@ -722,7 +892,19 @@ export const QuickCreateView: React.FC = () => {
               <img
                 src={buildMediaUrl(selectedItem.relPath)}
                 alt={selectedItem.prompt}
-                className="max-h-full max-w-full rounded-2xl object-contain shadow-2xl"
+                onClick={() =>
+                  openMediaLightbox({
+                    id: selectedItem.id,
+                    url: buildMediaUrl(selectedItem.relPath),
+                    kind: 'image',
+                    title: selectedItem.prompt,
+                    badge:
+                      selectedItem.width && selectedItem.height
+                        ? `${selectedItem.width}×${selectedItem.height}`
+                        : '静帧'
+                  })
+                }
+                className="max-h-full max-w-full cursor-zoom-in object-contain shadow-2xl"
               />
             ) : (
               <video
@@ -732,7 +914,7 @@ export const QuickCreateView: React.FC = () => {
                 autoPlay
                 loop
                 playsInline
-                className="max-h-full max-w-full rounded-2xl bg-black shadow-2xl"
+                className="max-h-full max-w-full bg-black shadow-2xl"
               />
             )
           ) : (
