@@ -383,6 +383,16 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     }
   }
 
+  const handleDeleteRefmod = async (name: string) => {
+    try {
+      await telaApi.deleteRefmod(name)
+      await refreshModels()
+      pushToast('info', `已删除角色卡「${name}」`)
+    } catch (err) {
+      pushToast('error', String(err))
+    }
+  }
+
   const handleAddHistoryToShared = async (item: LocalHistoryGalleryItem) => {
     try {
       const kind = item.mediaType
@@ -807,19 +817,29 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                 refmods.map((rm) => (
                   <div
                     key={rm}
-                    className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-3 py-2.5"
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-3 py-2.5"
                   >
                     <span className="truncate text-[13.5px] font-medium text-foreground">{rm}</span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        updateActiveShot((s) => ({ ...s, refmodId: rm }))
-                        pushToast('success', `已为当前分镜挂载角色卡「${rm}」`)
-                      }}
-                    >
-                      套用
-                    </Button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          updateActiveShot((s) => ({ ...s, refmodId: rm }))
+                          pushToast('success', `已为当前分镜挂载角色卡「${rm}」`)
+                        }}
+                      >
+                        套用
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        title="删除角色卡"
+                        onClick={() => void handleDeleteRefmod(rm)}
+                      >
+                        <IconTrash className="size-4 text-muted-foreground hover:text-rose-500" />
+                      </Button>
+                    </div>
                   </div>
                 ))
               )}

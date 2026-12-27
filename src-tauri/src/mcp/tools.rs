@@ -166,6 +166,7 @@ fn shot_patch_schema() -> Value {
             "facefix": { "type": "boolean" },
             "refmodId": { "type": ["string", "null"] },
             "refmodStrength": { "type": "number" },
+            "refImageSize": { "type": "string", "enum": ["match", "1024", "1280", "1536", "max"] },
             "loras": { "type": "array", "items": { "type": "object" } }
         }
     })
@@ -368,6 +369,19 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "refRelPaths": { "type": "array", "items": { "type": "string" }, "description": "参考图相对路径数组" },
                     "description": { "type": "string", "description": "可选角色外貌描述" },
                     "async": { "type": "boolean", "description": "设为 true 时立即返回 taskId 在后台执行，默认 false" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_delete_refmod",
+            title: "删除本地 RefMod 角色固定卡",
+            description: "删除本地 models/refmods/ 中指定的 RefMod 角色卡文件。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "要删除的角色卡名称" }
                 }
             }),
         },
@@ -708,6 +722,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "width": { "type": "integer", "description": "默认 1024" },
                     "height": { "type": "integer", "description": "默认 1024" },
                     "sourceRelPath": { "type": "string", "description": "修图或参考图时的项目内相对路径" },
+                    "refRelPaths": { "type": "array", "items": { "type": "string" }, "description": "多参考图相对路径数组（Ideogram 4.6 多图融合/参考修图，最多 6 张）" },
                     "mediaUrl": { "type": "string", "description": "可选：从远程 HTTP/HTTPS URL 流式拉取源图并用于修图/参考" },
                     "maskRelPath": { "type": "string", "description": "可选：局部重绘黑白蒙版相对路径" },
                     "maskFeather": { "type": "integer", "description": "可选：蒙版羽化像素（0-256）" },
@@ -741,6 +756,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "refAudioPaths": { "type": "array", "items": { "type": "string" }, "description": "omni 模式参考音频路径或 URL 数组（最多 16 个，<Audio 1..16>）" },
                     "turboEngine": { "type": "string", "enum": ["auto", "anyflow2", "pih3_4step", "pih3_2step", "fasth3"], "description": "极速加速引擎，默认 auto" },
                     "latentUpscale": { "type": "boolean", "description": "启用潜空间 3D 2x 精修，默认 false" },
+                    "codecOpsd": { "type": "boolean", "description": "启用 CodecOPSD 参考视频加速（omni 带参考视频且 ≤15s 生效），默认 false" },
                     "seed": { "type": "integer" },
                     "async": { "type": "boolean", "description": "云端防反代 504 推荐：设为 true 立即返回 taskId 后台执行，默认 false" }
                 }
@@ -758,8 +774,9 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "prompt": { "type": "string" },
                     "mode": { "type": "string", "enum": ["generate", "edit"], "description": "默认 generate" },
                     "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"], "description": "默认 16:9" },
-                    "megapixels": { "type": "number", "description": "输出像素等级（0.5-4.0，1.0=1K, 2.2=2K, 4.0=4K），默认 1.0" },
+                    "megapixels": { "type": "number", "description": "输出像素等级（0.5-16.0：1.0=1K, 2.2=2K, 4.0=4K, H3-Image 支持 8.0/16.0 MP），默认 1.0" },
                     "sourceImagePath": { "type": "string", "description": "mode=edit 时的原图绝对路径、相对路径或 URL" },
+                    "refImagePaths": { "type": "array", "items": { "type": "string" }, "description": "多参考图路径或 URL 数组（Ideogram 4.6 多图融合/参考修图，最多 6 张）" },
                     "snapback": { "type": "boolean", "description": "Ideogram 4.6 修图锁定未改背景，默认 true" },
                     "model": { "type": "string", "description": "可选生图模型：auto / h3_image / ideogram 或具体权重名，默认 auto" },
                     "seed": { "type": "integer" },
@@ -769,15 +786,17 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
         },
         McpToolSpec {
             name: "tela_quick_upscale_video",
-            title: "快速超清放大任意视频",
-            description: "使用 RelayVSR（2x/4x）或 SeedVR2（3B/7B）对本机、历史或远程 URL 视频执行高清放大，保留原帧率与音轨并记入生成历史。",
+            title: "快速超清放大任意视频或图片",
+            description: "使用 RelayVSR（2x/4x）、SeedVR2（3B/7B）或 TaoMate-RefVSR（视频提示词引导潜空间超分）对本机、历史或远程 URL 视频/静图执行超清放大，自动保留帧率与音轨并记入生成历史。",
             risk: ToolRisk::Execute,
             input_schema: json!({
                 "type": "object",
                 "required": ["sourcePath"],
                 "properties": {
-                    "sourcePath": { "type": "string", "description": "待超清视频的绝对路径、受控相对路径或 URL" },
-                    "upscaler": { "type": "string", "enum": ["relayvsr", "relayvsr-x4", "seedvr2", "seedvr2-7b"], "description": "默认 relayvsr" },
+                    "sourcePath": { "type": "string", "description": "待超清视频或图片的绝对路径、受控相对路径或 URL" },
+                    "upscaler": { "type": "string", "enum": ["relayvsr", "relayvsr-x4", "seedvr2", "seedvr2-7b", "taomate_refvsr"], "description": "默认 relayvsr（图片仅支持 relayvsr/seedvr2）" },
+                    "prompt": { "type": "string", "description": "可选：TaoMate-RefVSR 视频引导超分描述提示词" },
+                    "denoise": { "type": "number", "description": "可选：TaoMate-RefVSR 精修重绘幅度（0.15-0.85），默认 0.5" },
                     "async": { "type": "boolean", "description": "云端防反代 504 推荐：设为 true 立即返回 taskId 后台执行，默认 false" }
                 }
             }),
@@ -919,6 +938,7 @@ async fn dispatch_tool_inner(
         "tela_extract_audio" => tool_extract_audio(ctx, args).await,
         "tela_detect_video_scenes" => tool_detect_video_scenes(ctx, args).await,
         "tela_create_refmod" => tool_create_refmod(ctx, args).await,
+        "tela_delete_refmod" => tool_delete_refmod(ctx, args).await,
         "tela_history_list" => tool_history_list(ctx, args).await,
         "tela_history_get" => tool_history_get(ctx, args).await,
         "tela_history_delete" => tool_history_delete(ctx, args).await,
@@ -1375,6 +1395,12 @@ fn apply_shot_patch(shot: &mut DirectorShot, patch: &Value, shared: &DirectorSha
     if let Some(rs) = patch.get("refmodStrength").and_then(|v| v.as_f64()) {
         shot.refmod_strength = rs.clamp(0.0, 1.0);
     }
+    if let Some(ris) = patch.get("refImageSize").and_then(|v| v.as_str()) {
+        let norm = ris.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "match" | "1024" | "1280" | "1536" | "max") {
+            shot.ref_image_size = norm;
+        }
+    }
     if let Some(loras) = patch.get("loras").and_then(|v| v.as_array()) {
         shot.loras = loras
             .iter()
@@ -1800,6 +1826,7 @@ pub fn summarize_project_for_agent(
                 "facefix": s.facefix,
                 "refmodId": s.refmod_id,
                 "refmodStrength": s.refmod_strength,
+                "refImageSize": s.ref_image_size,
                 "loras": s.loras,
                 "audioOverride": s.audio_override,
                 "audioMode": if s.audio_override { &s.audio_mode } else { &proj.canvas.audio_mode },
@@ -3123,6 +3150,16 @@ async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value) -> AppResu
         opt_str(args, "sourceRelPath")
     };
 
+    let ref_rel_paths: Vec<String> = args
+        .get("refRelPaths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let cfg = ctx.config.read().await.clone();
     let res = client::generate_workshop_image_with_source(
         ctx.app.as_ref(),
@@ -3140,6 +3177,7 @@ async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value) -> AppResu
             seed: args.get("seed").and_then(|v| v.as_i64()),
             model: opt_str(args, "model"),
             source_rel_path,
+            ref_rel_paths,
             mask_rel_path: opt_str(args, "maskRelPath"),
             mask_feather: args
                 .get("maskFeather")
@@ -3243,6 +3281,7 @@ async fn tool_quick_run_video(ctx: &McpContext, args: &Value) -> AppResult<McpTo
         seed: args.get("seed").and_then(|v| v.as_i64()),
         turbo_engine: opt_str(args, "turboEngine"),
         latent_upscale: args.get("latentUpscale").and_then(|v| v.as_bool()),
+        codec_opsd: args.get("codecOpsd").and_then(|v| v.as_bool()),
     };
 
     let cfg = ctx.config.read().await.clone();
@@ -3265,6 +3304,15 @@ async fn tool_quick_run_image(ctx: &McpContext, args: &Value) -> AppResult<McpTo
         .app
         .as_ref()
         .ok_or_else(|| AppError::msg("当前上下文不支持执行图像生成"))?;
+    let raw_refs: Vec<String> = args
+        .get("refImagePaths")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     let req = QuickImageRequest {
         mode: opt_str(args, "mode").unwrap_or_else(|| "generate".to_string()),
         prompt: req_str(args, "prompt")?,
@@ -3273,8 +3321,9 @@ async fn tool_quick_run_image(ctx: &McpContext, args: &Value) -> AppResult<McpTo
             .get("megapixels")
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0)
-            .clamp(0.5, 4.0),
+            .clamp(0.5, 16.0),
         source_image_path: resolve_quick_mcp_input(&ctx.paths, opt_str(args, "sourceImagePath"), "png").await?,
+        ref_image_paths: resolve_quick_mcp_input_list(&ctx.paths, raw_refs, "png").await?,
         snapback: args.get("snapback").and_then(|v| v.as_bool()),
         seed: args.get("seed").and_then(|v| v.as_i64()),
         model: opt_str(args, "model"),
@@ -3307,6 +3356,8 @@ async fn tool_quick_upscale_video(ctx: &McpContext, args: &Value) -> AppResult<M
         .await?
         .unwrap_or_default();
     let upscaler = opt_str(args, "upscaler").unwrap_or_else(|| "relayvsr".to_string());
+    let prompt = opt_str(args, "prompt");
+    let denoise = args.get("denoise").and_then(|v| v.as_f64());
     let cfg = ctx.config.read().await.clone();
     let item = quick_lab::run_quick_upscale_with_source(
         app,
@@ -3317,6 +3368,8 @@ async fn tool_quick_upscale_video(ctx: &McpContext, args: &Value) -> AppResult<M
         &cfg,
         &source_path,
         &upscaler,
+        prompt.as_deref(),
+        denoise,
         "mcp",
     )
     .await?;
@@ -3527,7 +3580,16 @@ async fn tool_list_assets(ctx: &McpContext, args: &Value) -> AppResult<McpToolOu
 
     if let Ok(qlist) = quick_lab::list_history(&ctx.paths) {
         for q in qlist {
-            let mtype = if q.kind == "image" { "image" } else { "video" };
+            let is_img = q.kind == "image"
+                || matches!(
+                    Path::new(&q.rel_path)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref(),
+                    Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+                );
+            let mtype = if is_img { "image" } else { "video" };
             let label = match q.kind.as_str() {
                 "image" => "快速静帧",
                 "upscale" => "超清放大",
@@ -3695,6 +3757,15 @@ async fn tool_create_refmod(ctx: &McpContext, args: &Value) -> AppResult<McpTool
         "ok": true,
         "refmodId": safe_name,
         "refCount": refs.len(),
+    })))
+}
+
+async fn tool_delete_refmod(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let name = req_str(args, "name")?;
+    client::delete_refmod(&ctx.paths, &name)?;
+    Ok(McpToolOutput::json(json!({
+        "ok": true,
+        "deletedRefmod": name,
     })))
 }
 

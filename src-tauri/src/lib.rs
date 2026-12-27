@@ -120,6 +120,7 @@ pub fn run() {
             commands::generate_workshop_image,
             commands::create_refmod,
             commands::list_refmods,
+            commands::delete_refmod,
             commands::list_model_packs,
             commands::download_model_pack,
             commands::download_model_file,

@@ -158,6 +158,8 @@ export interface ModelInventory {
   defaultPih32step?: string | null
   defaultCodecopsd?: string | null
   defaultLatentUpscaler3d?: string | null
+  defaultTaomateAdapter?: string | null
+  defaultTaomateUpsampler?: string | null
   videoReady: boolean
   missingForVideo: string[]
 }
@@ -521,6 +523,7 @@ export interface WorkshopImageRequest {
   seed?: number | null
   model?: string | null
   sourceRelPath?: string | null
+  refRelPaths?: string[]
   maskRelPath?: string | null
   maskFeather?: number | null
   denoise?: number | null
@@ -585,6 +588,7 @@ export interface QuickVideoRequest {
   seed?: number | null
   turboEngine?: 'auto' | 'anyflow2' | 'pih3_4step' | 'pih3_2step' | 'fasth3'
   latentUpscale?: boolean
+  codecOpsd?: boolean
 }
 
 export interface QuickImageRequest {
@@ -593,6 +597,7 @@ export interface QuickImageRequest {
   aspectRatio: string
   megapixels: number
   sourceImagePath?: string | null
+  refImagePaths?: string[]
   snapback?: boolean | null
   seed?: number | null
   model?: string | null
@@ -680,8 +685,17 @@ export interface QuickDraftPrefill {
   refImagePaths?: string[]
   refVideoPaths?: string[]
   refAudioPaths?: string[]
+  turboEngine?: 'auto' | 'anyflow2' | 'pih3_4step' | 'pih3_2step' | 'fasth3'
+  latentUpscale?: boolean
+  codecOpsd?: boolean
+  seed?: number | null
   imageMode?: 'generate' | 'edit'
+  imageModel?: 'auto' | 'h3_image' | 'ideogram'
   megapixels?: number
   sourceImagePath?: string | null
+  snapback?: boolean | null
   upscaleSourcePath?: string | null
+  upscaler?: 'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b' | 'taomate_refvsr'
+  upscalePrompt?: string | null
+  upscaleDenoise?: number | null
 }

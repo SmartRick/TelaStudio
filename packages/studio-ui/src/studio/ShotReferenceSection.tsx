@@ -1,8 +1,9 @@
-import React from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   IconAt,
   IconMusic,
   IconPhoto,
+  IconPlayerPauseFilled,
   IconPlayerPlayFilled,
   IconUpload,
   IconVideo,
@@ -53,8 +54,8 @@ export interface ShotReferenceSectionProps {
 }
 
 /**
- * 共享「全能参考 / 视频重绘」参考素材区（与 pixlab-web-ui 保持统一视觉与交互）
- * 含头部配额徽标、+图/+音/+视按钮、3 列方形参考图预览与灯箱、音/视参考胶囊及虚线空态上传占位卡片。
+ * 共享「全能参考 / 视频重绘」参考素材区：
+ * 图、视频、音频统一采用 3 列等比矩形卡片网格展示，支持预览/试听、右下角 @ 引用与右上角移除。
  */
 export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
   title = '参考素材',
@@ -73,13 +74,51 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
   onDropFiles,
   className
 }) => {
+  const audioPlayerRef = useRef<HTMLAudioElement | null>(null)
+  const [playingAudioId, setPlayingAudioId] = useState<string | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (audioPlayerRef.current) {
+        audioPlayerRef.current.pause()
+        audioPlayerRef.current = null
+      }
+    }
+  }, [])
+
+  // 若正在试听的音频被删除，自动停止播放
+  useEffect(() => {
+    if (playingAudioId && !audios.some((a) => a.id === playingAudioId)) {
+      audioPlayerRef.current?.pause()
+      setPlayingAudioId(null)
+    }
+  }, [audios, playingAudioId])
+
+  const toggleAudition = (aud: SharedRefAssetItem) => {
+    if (!aud.mediaUrl) return
+    if (playingAudioId === aud.id) {
+      audioPlayerRef.current?.pause()
+      setPlayingAudioId(null)
+      return
+    }
+    if (!audioPlayerRef.current) {
+      audioPlayerRef.current = new Audio()
+      audioPlayerRef.current.onended = () => setPlayingAudioId(null)
+      audioPlayerRef.current.onerror = () => setPlayingAudioId(null)
+    }
+    audioPlayerRef.current.pause()
+    audioPlayerRef.current.src = aud.mediaUrl
+    void audioPlayerRef.current.play().catch(() => setPlayingAudioId(null))
+    setPlayingAudioId(aud.id)
+  }
+
   const previewImages = (startIndex: number) => {
     const list: MediaLightboxItem[] = images.map((img) => ({
       id: img.id,
       url: img.mediaUrl,
       kind: 'image',
       title: img.alias || img.downloadName || `图${img.displayNumber}`,
-      badge: `图${img.displayNumber} · 本镜参考`,
+      badge: `图${img.displayNumber} · 参考图`,
       downloadName: img.downloadName
     }))
     openMediaLightbox(list, startIndex)
@@ -91,7 +130,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
       url: vid.mediaUrl,
       kind: 'video',
       title: vid.alias || vid.downloadName || `视${vid.displayNumber}`,
-      badge: `视${vid.displayNumber} · 本镜参考视频`,
+      badge: `视${vid.displayNumber} · 参考视频`,
       downloadName: vid.downloadName
     }))
     openMediaLightbox(list, startIndex)
@@ -123,7 +162,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
                 ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                 : 'bg-[var(--studio-surface-2)] text-muted-foreground'
             )}
-            title={`全局 @ 引用与本镜参考图片合计上限 ${usage.image.limit} 张`}
+            title={`参考图片上限 ${usage.image.limit} 张`}
           >
             图 {usage.image.count}/{usage.image.limit}
           </span>
@@ -183,14 +222,15 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
         </div>
       </div>
 
-      {/* 参考图 3 列网格（点击全屏灯箱，右下角 @ 插入，右上角移除） */}
-      {images.length > 0 && (
+      {/* 统一 3 列矩形参考卡片网格（图片 / 视频 / 音频保持完全一致的矩形框与交互） */}
+      {!isEmpty && (
         <div className="grid grid-cols-3 gap-2">
+          {/* 参考图片矩形卡片 */}
           {images.map((img, idx) => (
             <div
               key={img.id}
               className="group relative aspect-square cursor-zoom-in overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] transition hover:border-[var(--studio-accent)]"
-              title="点击全屏预览参考图"
+              title={img.alias || `点击预览图${img.displayNumber}`}
               onClick={() => previewImages(idx)}
             >
               <img
@@ -198,9 +238,10 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
                 alt={img.alias}
                 loading="lazy"
                 decoding="async"
-                className="absolute inset-0 size-full object-cover"
+                draggable={false}
+                className="pointer-events-none absolute inset-0 size-full object-cover"
               />
-              <span className="absolute left-1.5 top-1.5 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
+              <span className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
                 图{img.displayNumber}
               </span>
               <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/28 text-white opacity-0 transition group-hover:opacity-100">
@@ -230,73 +271,143 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
               </button>
             </div>
           ))}
-        </div>
-      )}
 
-      {/* 参考音频 & 参考视频标签条 */}
-      {(audios.length > 0 || videos.length > 0) && (
-        <div className="flex flex-wrap gap-1.5">
-          {audios.map((aud) => (
-            <span
-              key={aud.id}
-              className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-700 dark:text-amber-300"
-            >
-              <button
-                type="button"
-                className="cursor-pointer hover:underline"
-                onClick={() => onInsertMention(aud.mentionTag)}
-              >
-                音{aud.displayNumber} · {aud.alias}
-              </button>
-              <button
-                type="button"
-                className="opacity-65 hover:opacity-100 cursor-pointer"
-                title="移除参考音频"
-                onClick={() => onRemoveKind('audio', aud.id)}
-              >
-                <IconX className="size-3" />
-              </button>
-            </span>
-          ))}
-
+          {/* 参考视频矩形卡片（与图片完全一致的方形预览框） */}
           {videos.map((vid, vIdx) => (
-            <span
+            <div
               key={vid.id}
-              className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 dark:text-sky-300"
+              className="group relative aspect-square cursor-pointer overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[#141518] transition hover:border-sky-500"
+              title={vid.alias || `点击播放视${vid.displayNumber}`}
+              onClick={() => previewVideos(vIdx)}
             >
-              <button
-                type="button"
-                className="inline-flex items-center gap-1 hover:underline cursor-pointer"
-                title="点击全屏播放预览"
-                onClick={() => previewVideos(vIdx)}
-              >
-                <IconPlayerPlayFilled className="size-3 shrink-0" />
-                <span>
-                  视{vid.displayNumber} · {vid.alias}
+              {vid.thumbUrl ? (
+                <img
+                  src={vid.thumbUrl}
+                  alt={vid.alias}
+                  loading="lazy"
+                  draggable={false}
+                  className="pointer-events-none absolute inset-0 size-full object-cover"
+                />
+              ) : vid.mediaUrl ? (
+                <video
+                  src={vid.mediaUrl}
+                  muted
+                  playsInline
+                  preload="metadata"
+                  draggable={false}
+                  onError={(e) => {
+                    const v = e.currentTarget
+                    if (v.src.includes('/media?') && !v.src.includes('compat=1')) {
+                      v.src = `${v.src}&compat=1`
+                    }
+                  }}
+                  className="pointer-events-none absolute inset-0 size-full object-cover"
+                />
+              ) : (
+                <div className="pointer-events-none flex size-full items-center justify-center text-sky-400/70">
+                  <IconVideo className="size-6" />
+                </div>
+              )}
+              <span className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-sky-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                视{vid.displayNumber}
+              </span>
+              <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <span className="flex size-7 items-center justify-center rounded-full bg-black/55 text-white shadow-sm backdrop-blur-xs transition group-hover:scale-105 group-hover:bg-sky-600/90">
+                  <IconPlayerPlayFilled className="size-3.5 translate-x-[0.5px]" />
                 </span>
-              </button>
+              </span>
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-1.5 pb-1 pt-3 text-[10px] font-medium text-white/90 truncate">
+                {vid.alias}
+              </div>
               <button
                 type="button"
-                className="flex size-4.5 items-center justify-center rounded-full hover:bg-sky-500/20 cursor-pointer"
+                className="absolute bottom-1.5 right-1.5 flex size-5.5 items-center justify-center rounded-full bg-sky-600/95 text-white opacity-0 shadow-xs transition group-hover:opacity-100 hover:bg-sky-500 cursor-pointer"
                 title="插入到提示词"
-                onClick={() => onInsertMention(vid.mentionTag)}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onInsertMention(vid.mentionTag)
+                }}
               >
-                <IconAt className="size-3" />
+                <IconAt className="size-3.5" />
               </button>
               <button
                 type="button"
-                className="opacity-65 hover:opacity-100 cursor-pointer"
+                className="absolute right-1.5 top-1.5 flex size-5.5 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
                 title="移除参考视频"
-                onClick={() => onRemoveKind('video', vid.id)}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onRemoveKind('video', vid.id)
+                }}
               >
                 <IconX className="size-3" />
               </button>
-            </span>
+            </div>
           ))}
+
+          {/* 参考音频矩形卡片（与图片完全一致的方形卡片，支持点击试听） */}
+          {audios.map((aud) => {
+            const playing = playingAudioId === aud.id
+            return (
+              <div
+                key={aud.id}
+                className={cn(
+                  'group relative flex aspect-square cursor-pointer flex-col items-center justify-center overflow-hidden rounded-xl border bg-gradient-to-br from-amber-500/14 via-[var(--studio-surface-2)] to-amber-500/6 p-2 transition',
+                  playing
+                    ? 'border-amber-500 ring-1 ring-amber-500/35'
+                    : 'border-[var(--studio-border)] hover:border-amber-500'
+                )}
+                title={aud.alias ? `${aud.alias}（点击试听）` : '点击试听参考音频'}
+                onClick={() => toggleAudition(aud)}
+              >
+                <span className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-amber-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  音{aud.displayNumber}
+                </span>
+                <span
+                  className={cn(
+                    'flex size-8 items-center justify-center rounded-full transition',
+                    playing
+                      ? 'bg-amber-500 text-white shadow-sm'
+                      : 'bg-amber-500/18 text-amber-600 dark:text-amber-300 group-hover:bg-amber-500 group-hover:text-white'
+                  )}
+                >
+                  {playing ? (
+                    <IconPlayerPauseFilled className="size-4" />
+                  ) : (
+                    <IconMusic className="size-4" />
+                  )}
+                </span>
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 px-1.5 pb-1.5 text-center text-[10px] font-medium text-foreground/85 truncate">
+                  {aud.alias}
+                </div>
+                <button
+                  type="button"
+                  className="absolute bottom-1.5 right-1.5 flex size-5.5 items-center justify-center rounded-full bg-amber-600/95 text-white opacity-0 shadow-xs transition group-hover:opacity-100 hover:bg-amber-500 cursor-pointer"
+                  title="插入到提示词"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onInsertMention(aud.mentionTag)
+                  }}
+                >
+                  <IconAt className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  className="absolute right-1.5 top-1.5 flex size-5.5 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
+                  title="移除参考音频"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onRemoveKind('audio', aud.id)
+                  }}
+                >
+                  <IconX className="size-3" />
+                </button>
+              </div>
+            )
+          })}
         </div>
       )}
 
-      {/* 居中虚线上传占位卡片（与 pixlab-web-ui 全能参考占位样式完全一致） */}
+      {/* 居中虚线上传占位卡片 */}
       {showEmptyPlaceholder && isEmpty && (
         <button
           type="button"
@@ -313,7 +424,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
 
       {!isEmpty && onClearAll && (
         <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <span>点击标签或 @ 可将素材插入提示词</span>
+          <span>悬浮卡片点击 @ 可插入提示词</span>
           <button
             type="button"
             onClick={onClearAll}

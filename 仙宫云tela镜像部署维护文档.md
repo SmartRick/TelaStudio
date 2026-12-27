@@ -15,7 +15,7 @@
 |---|---|---|
 | 操作系统 | Ubuntu 22.04.5 LTS (`x86_64`) | 内核 `5.15.0-217-generic`，容器运行于 `/sbin/docker-init -- /scripts/start.sh` |
 | GPU | NVIDIA GeForce RTX 4090（24,564 MiB） | Compute Capability `sm_89`，支持 FP8/INT8 满血全块常驻与 CUDA Graph |
-| NVIDIA 驱动 / CUDA | Driver `615.78.08` / CUDA UMD `13.4` | 原生兼容 `tela` `cu134` 版本（L2 hints ON） |
+| NVIDIA 驱动 / CUDA | Driver `610.43.03` / CUDA `13.3`（不同宿主机节点可能为 `615.78.08` / `13.4`） | 宿主机内核驱动由云平台统一托管，容器内不可修改；CUDA 13.x 同大版本次版本兼容原生全速运行 `tela cu134`（`kernel_image_ok=true`、`l2_hints=true`） |
 | CPU / 内存 | 14 vCPU / 48 GiB RAM | 可锁页内存约 36 GiB；`/dev/shm` 30 GiB |
 | 系统盘（`/`） | ZFS `115 GiB` 总配额 | 全套 33 个满血高配模型（总计 **215.8 GiB / 231.7 GB**）已全量落盘校验；前两批经仙宫云自动去重入 `/.xgcos/.links/`，当前仅占 `96 GiB` / 剩余 `20 GiB`（**再重启/保存一次镜像后，最后一批 79.3 GiB 也将自动去重，系统盘占用将回落至 ~16 GiB / 剩余 ~99 GiB**） |
 | 云存储（`/root/cloud`） | WebDAV `1.0 TiB` | 用户个人云盘挂载点，按需用于归档工程或额外权重 |
@@ -363,4 +363,6 @@ bash /scripts/start.d/tela-studio.sh
 | 访问 `https://hf.x-gpu.com` 报 SSL 证书过期 | 仙宫云内网镜像站 443 端口证书过期 | 始终使用 **`http://hf.x-gpu.com`**（纯 HTTP）；`start-webui.sh` 已默认配置 `TELA_HF_MIRROR=http://hf.x-gpu.com` |
 | 网页无法打开或 502 Bad Gateway | `tela-studio-web` 进程未启动或 8188 被占用 | 检查 `ss -tlnp \| grep 8188` 与 `/root/tela-studio/data/logs/webui.log`，执行 `bash /.xgcos/desktop/b.app/main.sh` 重启 |
 | 长时间任务生成时提示显存不足（OOM） | 超长时长或高分辨率超出 24 GB 显存 | 在 WebUI「系统设置」中将显存预算从 `auto` 调整为 `20gb` 或 `16gb` 并重启引擎；或点击顶部显存胶囊「释放显存」 |
+| 模型中心提示「当前显卡驱动版本偏低」 | 仙宫云不同物理宿主机可能为 Driver `610.x`（CUDA `13.3`），而 `tela` 二进制使用 CUDA `13.4` 构建；旧版自检仅简单比较 `driver_version < runtime_version` 触发误报 | 容器内无法升级宿主机驱动，且 CUDA 13.x 次版本兼容在 `kernel_image_ok=true` 时原生全速运行、性能无差异；新版 `doctor.rs` 已放行同 CUDA 大版本且内核自检通过的场景，仅在跨大版本或内核校验失败时提示 |
+| 4K/8K 超分视频在网页对比时右侧黑屏或单侧卡顿 | RelayVSR 4x 放大后分辨率可达 `4096×7168`（H.264 High@L6.0），超出 Chromium 硬件解码 4096px 限制 | `/media?compat=1` 已内置按需 FFmpeg 兼容预览代理（落盘缓存于 `data/cache/web_preview/`，H.264 High@L5.1 + `faststart`，零 base64），前端遇到超大分辨率或解码失败自动切换兼容预览流，下载仍为原始无损高分文件 |
 | `tela` 命令行提示找不到 `libcublasLt.so.13` | 直接在终端运行 `tela` 未设置动态库路径 | 添加 `LD_LIBRARY_PATH=/root/tela-studio/runtime/tela/lib:/root/tela-studio/runtime/tela/bin` 前缀，或通过 WebUI 自动托管 |

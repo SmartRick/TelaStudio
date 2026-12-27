@@ -62,3 +62,7 @@ bash scripts/build-web-linux.sh /root/tela-studio
    - **ControlNet-Union v2**：`controlnet=<file>:<strength>:<start>:<end>` + `control=<path>`；仅支持 INT8/BF16，与滑窗 / `--dub` / `--mask` / `--spectral` / `--step-cache` / CodecOPSD 互斥。
    - **Latent 3D 2x**：`latent-upscaler=minimax_h3_latent_upscaler_3d_v1_bf16.safetensors:x2:denoise=0.5`（`:denoise` 模式兼容滑窗，但与 `--dub` / `--extend` 互斥）。
    - **Video VAE FP16**：必须传 `--quant vae-video-dec=fp16`（同时校验 `minimax_h3_video_vae_fp16.safetensors` 存在）。
+10. **云端宿主机 CUDA 次版本兼容与浏览器 `<img>` 拖拽坑**：
+    - 仙宫云容器复用宿主机物理驱动（不同节点可能调度到 Driver `610.43.03` / CUDA `13.3` 或 `615.78.08` / CUDA `13.4`），容器内不可升级宿主机内核驱动；`tela v0.6.1 cu134` 在 CUDA 13.3 宿主机上通过 CUDA 同大版本次版本兼容原生运行（`kernel_image_ok=true`），性能无差异。`doctor.rs` 仅在跨 CUDA 大版本或 `!kernel_ok` 时报驱动警告。
+    - Chromium 拖拽页面内默认 `<img>` 时会在 `dataTransfer.types` 中注入 `'Files'`（表现为拖出一张缩略图 `.jpg`），从而误触全局 WebUI 上传蒙层或导致拖拽「最近创作」视频卡片时变成拖入 `.jpg` 缩略图。必须为对比组件与预览图设置 `draggable={false}` + `pointer-events-none`、为全局拖放监听加 `internalDomDrag`（`dragstart`/`dragend`）守卫，并为「最近创作」卡片配置自定义 `application/x-tela-quick-item` 载荷。
+    - **4K/8K 超分视频浏览器黑屏（`4096×7168` H.264 High@L6.0）**：RelayVSR 4x 放大竖屏视频后分辨率可达 `4096×7168`，超出 Chromium 硬件 H.264 Level 5.1/5.2 解码上限（4096px），导致 `<video>` 黑屏或仅单侧播放。`/media?compat=1` 已内置按内容哈希去重的 `data/cache/web_preview/` 按需 FFmpeg 兼容预览代理（H.264 High@L5.1 + `faststart`，长边 ≤ 2560，零 base64），前端在分辨率超限或 `onError`/`videoWidth===0` 时自动降级预览流，原始高清文件下载完全不受影响。

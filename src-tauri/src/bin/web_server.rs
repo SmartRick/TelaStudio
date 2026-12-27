@@ -269,7 +269,11 @@ async fn main() {
         .with_state(state.clone());
 
     let mcp_router = build_cloud_mcp_router(mcp_ctx);
-    let media_router = LocalMediaServer::build_router(paths.root_dir.clone(), media_token);
+    let media_router = LocalMediaServer::build_router_with_ffmpeg(
+        paths.root_dir.clone(),
+        paths.ffmpeg_bin.clone(),
+        media_token,
+    );
 
     let index_html = dist_dir.join("index.html");
     let static_service = ServeDir::new(&dist_dir).not_found_service(ServeFile::new(&index_html));
@@ -1237,6 +1241,16 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
             to_val(ops::create_refmod(state, a.name, a.ref_rel_paths, a.description).await?)
         }
         "list_refmods" => to_val(ops::list_refmods(state).await?),
+        "delete_refmod" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                name: String,
+            }
+            let a: A = parse_args(args)?;
+            ops::delete_refmod(state, a.name).await?;
+            Ok(Value::Null)
+        }
 
         "list_model_packs" => to_val(ops::list_model_packs(state).await?),
         "download_model_pack" => {
@@ -1377,9 +1391,16 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
             struct A {
                 source_path: String,
                 upscaler: String,
+                #[serde(default)]
+                prompt: Option<String>,
+                #[serde(default)]
+                denoise: Option<f64>,
             }
             let a: A = parse_args(args)?;
-            to_val(ops::quick_upscale_video(state, a.source_path, a.upscaler).await?)
+            to_val(
+                ops::quick_upscale_video(state, a.source_path, a.upscaler, a.prompt, a.denoise)
+                    .await?,
+            )
         }
         "promote_quick_to_project" => {
             #[derive(Deserialize)]

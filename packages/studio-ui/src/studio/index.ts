@@ -1,6 +1,7 @@
 export * from './useMediaLightbox'
 export * from './MediaLightbox'
 export * from './BeforeAfterSlider'
+export * from './MediaZoomViewer'
 export * from './MonitorVideoFrame'
 export * from './MediaHistoryGallery'
 export * from './ShotReferenceSection'

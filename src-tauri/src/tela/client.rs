@@ -135,6 +135,8 @@ pub struct WorkshopImageRequest {
     #[serde(default)]
     pub source_rel_path: Option<String>,
     #[serde(default)]
+    pub ref_rel_paths: Vec<String>,
+    #[serde(default)]
     pub mask_rel_path: Option<String>,
     #[serde(default)]
     pub mask_feather: Option<u32>,
@@ -1087,6 +1089,8 @@ pub async fn generate_workshop_image_with_source(
         }
     }
 
+    let mut ref_abs_list: Vec<String> = Vec::new();
+    let mut ref_rel_recorded: Vec<String> = Vec::new();
     if let Some(src_rel) = req.source_rel_path.as_deref().filter(|s| !s.is_empty()) {
         let src_abs = paths.resolve_safe_rel_path(src_rel)?;
         if !src_abs.exists() {
@@ -1095,8 +1099,23 @@ pub async fn generate_workshop_image_with_source(
         if is_edit {
             obj.insert("image".into(), json!(src_abs.to_string_lossy().to_string()));
         } else {
-            obj.insert("refs".into(), json!([src_abs.to_string_lossy().to_string()]));
+            ref_abs_list.push(src_abs.to_string_lossy().to_string());
+            ref_rel_recorded.push(src_rel.to_string());
         }
+    }
+    for r in req.ref_rel_paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).take(6) {
+        if req.source_rel_path.as_deref() == Some(r) {
+            continue;
+        }
+        let r_abs = paths.resolve_safe_rel_path(r)?;
+        if !r_abs.exists() {
+            return Err(AppError::msg(format!("参考图片不存在: {r}")));
+        }
+        ref_abs_list.push(r_abs.to_string_lossy().to_string());
+        ref_rel_recorded.push(r.to_string());
+    }
+    if !ref_abs_list.is_empty() {
+        obj.insert("refs".into(), json!(ref_abs_list));
     }
 
     if let Some(mask_rel) = req.mask_rel_path.as_deref().filter(|s| !s.is_empty()) {
@@ -1344,7 +1363,7 @@ pub async fn generate_workshop_image_with_source(
             ref_mode: if is_edit { Some("edit".into()) } else { None },
             first_frame_rel: None,
             last_frame_rel: None,
-            ref_image_rels: Vec::new(),
+            ref_image_rels: ref_rel_recorded,
             ref_video_rels: Vec::new(),
             ref_audio_rels: Vec::new(),
             source_rel_path: req.source_rel_path.clone(),
@@ -1443,6 +1462,29 @@ pub async fn create_refmod(
         return Err(AppError::msg(format!("制作角色卡失败: {}", err.trim())));
     }
     Ok(safe_name)
+}
+
+/// 删除本地 RefMod 角色固定卡（仅删除本地 models/refmods/<name>.safetensors，不动外部共享目录）
+pub fn delete_refmod(paths: &AppPaths, name: &str) -> AppResult<()> {
+    let trimmed = name.trim().trim_end_matches(".safetensors");
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(AppError::msg("角色卡名称非法"));
+    }
+    let target = paths
+        .models_dir
+        .join("refmods")
+        .join(format!("{trimmed}.safetensors"));
+    if !target.is_file() {
+        return Err(AppError::msg(format!(
+            "本地未找到角色卡「{trimmed}」（可能位于外部只读模型目录或已删除）"
+        )));
+    }
+    std::fs::remove_file(&target)?;
+    Ok(())
 }
 
 pub fn is_ledger_gate_bug(msg: &str) -> bool {

@@ -40,8 +40,16 @@ import {
 } from '@/components/ui/controls'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
+import { MediaZoomViewer } from '@/components/studio/MediaZoomViewer'
 import { openMediaLightbox } from '@pixlab-studio/studio'
-import { buildMediaUrl, copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+import {
+  buildMediaUrl,
+  buildVideoPreviewUrl,
+  copyTextToClipboard,
+  isTauriRuntime,
+  needsBrowserCompatVideo,
+  telaApi
+} from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type {
   DirectorQualityPreset,
@@ -250,24 +258,52 @@ export const GenerationHistoryView: React.FC = () => {
   }
 
   const handleReuseInQuick = (rec: GenerationRecord) => {
+    const extra = rec.extraParams || {}
     if (rec.taskKind === 'upscale') {
+      const upRaw =
+        rec.upscaler ||
+        (typeof extra.upscaler === 'string' ? extra.upscaler : undefined) ||
+        (rec.preset?.startsWith('upscale:') ? rec.preset.slice(8) : undefined)
+      const validUp =
+        upRaw === 'relayvsr' ||
+        upRaw === 'relayvsr-x4' ||
+        upRaw === 'seedvr2' ||
+        upRaw === 'seedvr2-7b' ||
+        upRaw === 'taomate_refvsr'
+          ? upRaw
+          : undefined
       applyQuickPrefill({
         tab: 'upscale',
-        upscaleSourcePath: rec.sourceRelPath || rec.outputRelPath || null
+        upscaleSourcePath: rec.sourceRelPath || rec.outputRelPath || null,
+        upscaler: validUp,
+        upscalePrompt: typeof extra.upscalePrompt === 'string' ? extra.upscalePrompt : null,
+        upscaleDenoise: typeof extra.upscaleDenoise === 'number' ? extra.upscaleDenoise : null
       })
       setSelected(null)
       return
     }
     if (rec.mediaKind === 'image') {
-      const mpRaw =
-        typeof rec.extraParams?.megapixels === 'number' ? rec.extraParams.megapixels : 1.0
+      const mpRaw = typeof extra.megapixels === 'number' ? extra.megapixels : 1.0
+      const rawModel =
+        (typeof extra.imageModel === 'string' ? extra.imageModel : '') || rec.model || ''
+      const lowModel = rawModel.toLowerCase()
+      const imageModel: 'auto' | 'h3_image' | 'ideogram' =
+        lowModel.includes('ideogram')
+          ? 'ideogram'
+          : lowModel.includes('h3_image') || lowModel.includes('h3-image')
+            ? 'h3_image'
+            : 'auto'
       applyQuickPrefill({
         tab: 'image',
         imageMode: rec.taskKind === 'i2i' ? 'edit' : 'generate',
+        imageModel,
         prompt: rec.prompt,
         aspectRatio: rec.aspectRatio || '16:9',
         megapixels: mpRaw,
-        sourceImagePath: rec.taskKind === 'i2i' ? rec.sourceRelPath || null : null
+        sourceImagePath: rec.taskKind === 'i2i' ? rec.sourceRelPath || null : null,
+        refImagePaths: rec.refImageRels || [],
+        snapback: typeof extra.snapback === 'boolean' ? extra.snapback : null,
+        seed: rec.seed ?? null
       })
       setSelected(null)
       return
@@ -290,6 +326,14 @@ export const GenerationHistoryView: React.FC = () => {
       rec.preset === 'master_vsr'
         ? rec.preset
         : 'turbo_draft'
+    const rawEngine = typeof extra.turboEngine === 'string' ? extra.turboEngine : 'auto'
+    const turboEngine =
+      rawEngine === 'anyflow2' ||
+      rawEngine === 'pih3_4step' ||
+      rawEngine === 'pih3_2step' ||
+      rawEngine === 'fasth3'
+        ? rawEngine
+        : 'auto'
 
     applyQuickPrefill({
       tab: 'video',
@@ -297,6 +341,10 @@ export const GenerationHistoryView: React.FC = () => {
       aspectRatio: rec.aspectRatio || '16:9',
       durationSec: rec.mediaDurationSec || 5,
       preset: validPreset,
+      turboEngine,
+      latentUpscale: Boolean(extra.latentUpscale),
+      codecOpsd: Boolean(extra.codecOpsd),
+      seed: rec.seed ?? null,
       audioMode: rec.audioMode === 'none' || rec.audioMode === 'mute' ? 'mute' : 'generate',
       refMode,
       firstFramePath: refMode === 'keyframes' ? rec.firstFrameRel || null : null,
@@ -703,33 +751,52 @@ export const GenerationHistoryView: React.FC = () => {
                       <div className="size-full p-2">
                         <BeforeAfterSlider
                           kind={selected.mediaKind}
-                          leftUrl={buildMediaUrl(selected.sourceRelPath)}
-                          rightUrl={buildMediaUrl(selected.outputRelPath)}
+                          leftUrl={
+                            selected.mediaKind === 'video'
+                              ? buildVideoPreviewUrl(selected.sourceRelPath)
+                              : buildMediaUrl(selected.sourceRelPath)
+                          }
+                          rightUrl={
+                            selected.mediaKind === 'video'
+                              ? buildVideoPreviewUrl(
+                                  selected.outputRelPath,
+                                  selected.width,
+                                  selected.height
+                                )
+                              : buildMediaUrl(selected.outputRelPath)
+                          }
                           leftLabel="原素材"
                           rightLabel="生成结果"
                         />
                       </div>
                     ) : selected.mediaKind === 'video' ? (
-                      <video
+                      <MediaZoomViewer
                         key={selected.outputRelPath}
-                        src={buildMediaUrl(selected.outputRelPath)}
-                        controls
-                        autoPlay
-                        loop
-                        className="max-h-full max-w-full object-contain"
+                        kind="video"
+                        src={buildVideoPreviewUrl(
+                          selected.outputRelPath,
+                          selected.width,
+                          selected.height
+                        )}
+                        alt={selected.prompt}
+                        compatHint={
+                          needsBrowserCompatVideo(selected.width, selected.height)
+                            ? `兼容预览 · 下载为原画 ${selected.width}×${selected.height}`
+                            : null
+                        }
                       />
                     ) : (
-                      <img
+                      <MediaZoomViewer
+                        kind="image"
                         src={buildMediaUrl(selected.outputRelPath)}
                         alt={selected.prompt}
-                        onClick={() =>
+                        onOpenLightbox={() =>
                           openMediaLightbox({
-                            url: buildMediaUrl(selected.outputRelPath),
+                            url: buildMediaUrl(selected.outputRelPath!),
                             kind: 'image',
                             title: selected.prompt || selected.taskLabel
                           })
                         }
-                        className="max-h-full max-w-full object-contain cursor-zoom-in"
                       />
                     )
                   ) : (

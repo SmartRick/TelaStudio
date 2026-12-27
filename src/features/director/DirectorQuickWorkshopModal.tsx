@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Check, Loader2, Sparkles, Upload } from 'lucide-react'
+import { Check, Loader2, Plus, Sparkles, Upload, X } from 'lucide-react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/input'
@@ -7,7 +7,11 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
 import { Switch } from '@/components/ui/primitives'
 import { Badge } from '@/components/ui/badge'
 import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
-import { computeCanvasDimensions, createAssetId, getNextSlotIndex } from '@/shared/lib/directorHelpers'
+import {
+  computeImageDimensions,
+  createAssetId,
+  getNextSlotIndex
+} from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type { DirectorMediaRef } from '@/shared/types/director'
 
@@ -28,21 +32,26 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
 
   const [mode, setMode] = useState<'generate' | 'edit'>('generate')
   const [imageModel, setImageModel] = useState<'auto' | 'h3_image' | 'ideogram'>('auto')
+  const [megapixels, setMegapixels] = useState<number>(1.0)
   const [prompt, setPrompt] = useState('')
   const [sourceMedia, setSourceMedia] = useState<DirectorMediaRef | null>(null)
+  const [refRelPaths, setRefRelPaths] = useState<string[]>([])
   const [snapback, setSnapback] = useState(true)
   const [generating, setGenerating] = useState(false)
   const [result, setResult] = useState<{ media: DirectorMediaRef; url: string } | null>(null)
   const effectiveIsIdeogram =
     imageModel === 'ideogram' || (imageModel === 'auto' && mode === 'edit' && hasIdeogram)
+  const effectiveIsH3Image =
+    imageModel === 'h3_image' || (imageModel === 'auto' && mode === 'generate' && hasH3Image)
 
   if (!project) return null
 
-  const dims = computeCanvasDimensions(
+  const effectiveMp = effectiveIsH3Image ? megapixels : Math.min(4.0, megapixels)
+  const dims = computeImageDimensions(
     project.canvas.aspectRatio,
-    Math.max(0.85, project.canvas.megapixels),
-    1024,
-    1024
+    effectiveMp,
+    project.canvas.customWidth || 1024,
+    project.canvas.customHeight || 1024
   )
 
   const handlePickSource = async () => {
@@ -52,6 +61,23 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
       const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
       setSourceMedia(res.media)
       setMode('edit')
+    } catch (err) {
+      pushToast('error', String(err))
+    }
+  }
+
+  const handleAddExtraRefs = async () => {
+    const remaining = Math.max(0, 4 - refRelPaths.length)
+    if (remaining <= 0) return
+    const files = await telaApi.pickMediaFiles('image', true)
+    if (!files.length) return
+    try {
+      const added: string[] = []
+      for (const f of files.slice(0, remaining)) {
+        const res = await telaApi.importProjectMedia(project.id, f, 'image')
+        added.push(res.media.relPath)
+      }
+      setRefRelPaths((prev) => Array.from(new Set([...prev, ...added])).slice(0, 4))
     } catch (err) {
       pushToast('error', String(err))
     }
@@ -76,6 +102,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
         height: dims.height,
         model: imageModel === 'auto' ? null : imageModel,
         sourceRelPath: mode === 'edit' ? sourceMedia?.relPath || null : null,
+        refRelPaths,
         snapback: mode === 'edit' && effectiveIsIdeogram ? snapback : null
       })
       setResult({ media: res.media, url: res.url })
@@ -117,6 +144,20 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
     onClose()
   }
 
+  const resOptions = effectiveIsH3Image
+    ? [
+        { mp: 1.0, label: '1K' },
+        { mp: 2.2, label: '2K' },
+        { mp: 4.0, label: '4K' },
+        { mp: 8.0, label: '8MP' },
+        { mp: 16.0, label: '16MP' }
+      ]
+    : [
+        { mp: 1.0, label: '1K' },
+        { mp: 2.2, label: '2K' },
+        { mp: 4.0, label: '4K' }
+      ]
+
   return (
     <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="max-w-3xl">
@@ -131,7 +172,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
         </DialogHeader>
 
         <div className="grid grid-cols-12 gap-5 pt-2">
-          <div className="col-span-5 flex flex-col gap-3.5">
+          <div className="col-span-5 flex flex-col gap-3">
             <Tabs value={mode} onValueChange={(v) => setMode(v as 'generate' | 'edit')}>
               <TabsList className="w-full grid grid-cols-2">
                 <TabsTrigger value="generate">文生图</TabsTrigger>
@@ -150,7 +191,10 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                     key={opt.key}
                     type="button"
                     disabled={!opt.ready}
-                    onClick={() => setImageModel(opt.key)}
+                    onClick={() => {
+                      setImageModel(opt.key)
+                      if (opt.key === 'ideogram' && megapixels > 4.0) setMegapixels(4.0)
+                    }}
                     className={
                       imageModel === opt.key
                         ? 'rounded-lg bg-[var(--studio-surface)] py-1.5 text-foreground shadow-xs cursor-pointer'
@@ -163,11 +207,37 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
               </div>
             )}
 
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-muted-foreground">分辨率</span>
+              <div
+                className={
+                  resOptions.length > 3
+                    ? 'grid grid-cols-5 gap-1 text-xs font-semibold'
+                    : 'grid grid-cols-3 gap-1.5 text-xs font-semibold'
+                }
+              >
+                {resOptions.map((opt) => (
+                  <button
+                    key={opt.mp}
+                    type="button"
+                    onClick={() => setMegapixels(opt.mp)}
+                    className={
+                      effectiveMp === opt.mp
+                        ? 'rounded-lg bg-[var(--studio-primary)] py-1.5 text-[var(--studio-primary-ink)] cursor-pointer'
+                        : 'rounded-lg bg-[var(--studio-surface-2)] py-1.5 text-muted-foreground hover:text-foreground cursor-pointer'
+                    }
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {mode === 'edit' && (
               <div className="flex flex-col gap-2.5">
                 {sourceMedia ? (
                   <div className="relative overflow-hidden rounded-xl border border-[var(--studio-border)]">
-                    <img src={buildMediaUrl(sourceMedia.relPath)} alt="" className="max-h-40 w-full object-cover" />
+                    <img src={buildMediaUrl(sourceMedia.relPath)} alt="" className="max-h-36 w-full object-cover" />
                     <Button
                       size="sm"
                       variant="secondary"
@@ -181,7 +251,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                   <button
                     type="button"
                     onClick={handlePickSource}
-                    className="flex w-full flex-col items-center gap-2 rounded-xl border border-dashed border-[var(--studio-border-strong)] py-7 text-sm text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground cursor-pointer"
+                    className="flex w-full flex-col items-center gap-2 rounded-xl border border-dashed border-[var(--studio-border-strong)] py-5 text-sm text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground cursor-pointer"
                   >
                     <Upload className="size-5" />
                     选择原图
@@ -189,7 +259,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                 )}
 
                 {effectiveIsIdeogram && (
-                  <div className="flex items-center justify-between rounded-xl bg-[var(--studio-surface-2)]/60 px-3.5 py-2.5 text-sm">
+                  <div className="flex items-center justify-between rounded-xl bg-[var(--studio-surface-2)]/60 px-3.5 py-2 text-xs">
                     <span className="text-foreground">保持原图背景不变</span>
                     <Switch checked={snapback} onCheckedChange={setSnapback} />
                   </div>
@@ -197,8 +267,46 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
               </div>
             )}
 
+            {/* 多参考图融合（Ideogram 4.6 / 参考生图） */}
+            {(effectiveIsIdeogram || mode === 'edit') && (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span>多图参考（选填，最多 4 张）</span>
+                  {refRelPaths.length < 4 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleAddExtraRefs()}
+                      className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                    >
+                      <Plus className="size-3.5" />
+                      添加参考图
+                    </button>
+                  )}
+                </div>
+                {refRelPaths.length > 0 && (
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {refRelPaths.map((rp) => (
+                      <div
+                        key={rp}
+                        className="group relative aspect-square overflow-hidden rounded-lg border border-[var(--studio-border)]"
+                      >
+                        <img src={buildMediaUrl(rp)} alt="" className="size-full object-cover" />
+                        <button
+                          type="button"
+                          onClick={() => setRefRelPaths((prev) => prev.filter((x) => x !== rp))}
+                          className="absolute right-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-black/70 text-white opacity-0 group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
+                        >
+                          <X className="size-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <Textarea
-              rows={5}
+              rows={4}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder={
@@ -214,13 +322,13 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
             </Button>
           </div>
 
-          <div className="studio-stage-bg col-span-7 flex min-h-[360px] flex-col items-center justify-center gap-3.5 rounded-xl border border-[var(--studio-border)] p-4">
+          <div className="studio-stage-bg col-span-7 flex min-h-[380px] flex-col items-center justify-center gap-3.5 rounded-xl border border-[var(--studio-border)] p-4">
             {result ? (
               <>
                 <img
                   src={result.url}
                   alt=""
-                  className="max-h-[300px] max-w-full rounded-xl object-contain shadow-lg"
+                  className="max-h-[320px] max-w-full rounded-xl object-contain shadow-lg"
                 />
                 <Button variant="accent" size="pill" onClick={handleApply}>
                   <Check />

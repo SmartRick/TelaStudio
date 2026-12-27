@@ -102,10 +102,10 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
                 <span className="text-[13px] font-medium text-foreground">采样步数</span>
                 <Input
                   type="number"
-                  min={4}
+                  min={2}
                   max={50}
                   value={pipe.steps}
-                  onChange={(e) => patchPipe({ steps: Math.max(4, Number(e.target.value) || 6) })}
+                  onChange={(e) => patchPipe({ steps: Math.max(2, Number(e.target.value) || 6) })}
                   className="tabular-nums"
                 />
               </label>
@@ -185,7 +185,7 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
           <div className="flex flex-col gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-4">
             <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
               <IconBolt className="size-4.5 text-[var(--studio-accent)]" />
-              加速引擎与 2x 超清
+              加速引擎与超清放大
             </div>
 
             <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] px-3.5 py-2.5">

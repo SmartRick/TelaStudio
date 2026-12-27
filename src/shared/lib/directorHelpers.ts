@@ -195,6 +195,27 @@ export function computeCanvasDimensions(
   return { width, height }
 }
 
+/** 静帧尺寸计算（支持 1K / 2K / 4K / 8MP / 16MP H3-Image，32 像素对齐） */
+export function computeImageDimensions(
+  aspectRatio: string,
+  megapixels: number,
+  customWidth = 1024,
+  customHeight = 1024
+): { width: number; height: number } {
+  const opt = ASPECT_RATIO_OPTIONS.find((o) => o.value === aspectRatio)
+  if (!opt || !opt.ratio) {
+    const w = Math.max(256, Math.round((Number(customWidth) || 1024) / 32) * 32)
+    const h = Math.max(256, Math.round((Number(customHeight) || 1024) / 32) * 32)
+    return { width: w, height: h }
+  }
+  const [rw, rh] = opt.ratio
+  const mp = Math.max(0.5, Math.min(16.0, Number(megapixels) || 1.0))
+  const scale = Math.sqrt((mp * 1_000_000) / (rw * rh))
+  const width = Math.max(256, Math.round((rw * scale) / 32) * 32)
+  const height = Math.max(256, Math.round((rh * scale) / 32) * 32)
+  return { width, height }
+}
+
 export function formatTimecode(seconds: number, fps = 24): string {
   const s = Math.max(0, Number.isFinite(seconds) ? seconds : 0)
   const mins = Math.floor(s / 60)

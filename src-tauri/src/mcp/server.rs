@@ -1001,7 +1001,7 @@ mod tests {
             .unwrap();
         let full_tools = list_full["result"]["tools"].as_array().unwrap();
         let full_count = full_tools.len();
-        assert!(full_count >= 40, "expected >= 40 MCP tools, got {full_count}");
+        assert!(full_count >= 41, "expected >= 41 MCP tools, got {full_count}");
         let tool_names: Vec<&str> = full_tools
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -1023,6 +1023,7 @@ mod tests {
             "tela_director_manage_takes",
             "tela_detect_video_scenes",
             "tela_create_refmod",
+            "tela_delete_refmod",
         ] {
             assert!(
                 tool_names.contains(&required),
@@ -1177,6 +1178,7 @@ mod tests {
                             "controlRelPath": "projects/missing/depth.png",
                             "controlStart": 0.1,
                             "controlEnd": 0.8,
+                            "refImageSize": "1280",
                             "continuityRedraw": 0.15
                         }
                     }
@@ -1194,6 +1196,7 @@ mod tests {
         assert_eq!(shot0["remakeMode"], "edit");
         assert_eq!(shot0["controlStart"], 0.1);
         assert_eq!(shot0["controlEnd"], 0.8);
+        assert_eq!(shot0["refImageSize"], "1280");
         assert_eq!(shot0["sourceStartSec"], 1.0);
         assert_eq!(
             arrange_adv["result"]["structuredContent"]["sourceTimeline"]["clips"]

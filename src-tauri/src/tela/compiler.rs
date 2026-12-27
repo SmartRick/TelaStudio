@@ -99,14 +99,14 @@ pub fn compute_canvas_dimensions(
     compute_dimensions_with_cap(aspect_ratio, megapixels, 0.2, 2.5, custom_w, custom_h)
 }
 
-/// 32 倍数 MP 静帧画布尺寸计算（支持 1K / 2K / 4K 海报级最高 4.5 MP）
+/// 32 倍数 MP 静帧画布尺寸计算（支持 1K / 2K / 4K / 8MP / 16MP 原生 H3-Image 最高 16.0 MP）
 pub fn compute_image_dimensions(
     aspect_ratio: &str,
     megapixels: f64,
     custom_w: u32,
     custom_h: u32,
 ) -> (u32, u32) {
-    compute_dimensions_with_cap(aspect_ratio, megapixels, 0.5, 4.5, custom_w, custom_h)
+    compute_dimensions_with_cap(aspect_ratio, megapixels, 0.5, 16.0, custom_w, custom_h)
 }
 
 fn compute_dimensions_with_cap(
@@ -262,6 +262,19 @@ fn remap_prompt_tags(
     .to_string()
 }
 
+fn apply_ref_image_size_suffix(abs_path: String, ref_image_size: &str) -> String {
+    let sz = ref_image_size.trim().to_ascii_lowercase();
+    match sz.as_str() {
+        "" | "match" => abs_path,
+        "max" => format!("{abs_path}:max"),
+        "1024" => format!("{abs_path}:1024x1024"),
+        "1280" => format!("{abs_path}:1280x1280"),
+        "1536" => format!("{abs_path}:1536x1536"),
+        other if other.contains('x') || other.ends_with("mp") => format!("{abs_path}:{other}"),
+        _ => abs_path,
+    }
+}
+
 fn abs_str(paths: &AppPaths, rel: &str) -> AppResult<String> {
     let p: PathBuf = paths.resolve_safe_rel_path(rel)?;
     if !p.exists() {
@@ -315,7 +328,8 @@ pub fn compile_shot_video_request(
 
     let mut abs_images: Vec<String> = Vec::new();
     for rel in &img_rels {
-        abs_images.push(abs_str(paths, rel)?);
+        let p = abs_str(paths, rel)?;
+        abs_images.push(apply_ref_image_size_suffix(p, &shot.ref_image_size));
     }
     let mut abs_videos: Vec<String> = Vec::new();
     if let Some(sv) = source_video_abs_path {
@@ -1037,6 +1051,8 @@ mod tests {
             default_latent_upscaler_3d: Some(
                 "minimax_h3_latent_upscaler_3d_v1_bf16.safetensors".into(),
             ),
+            default_taomate_adapter: None,
+            default_taomate_upsampler: None,
             video_ready: true,
             missing_for_video: vec![],
         }
@@ -1186,10 +1202,30 @@ mod tests {
     fn test_compute_image_dimensions_4k_not_clamped_to_2k() {
         let (w2k, h2k) = compute_image_dimensions("16:9", 2.2, 1024, 1024);
         let (w4k, h4k) = compute_image_dimensions("16:9", 4.0, 1024, 1024);
+        let (w16m, h16m) = compute_image_dimensions("1:1", 16.0, 1024, 1024);
         assert_eq!(w4k % 32, 0);
         assert_eq!(h4k % 32, 0);
         assert!(w4k > w2k && h4k > h2k);
         assert!(w4k >= 2560);
+        assert_eq!((w16m, h16m), (4000, 4000));
+    }
+
+    #[test]
+    fn test_ref_image_size_suffix_formatting() {
+        assert_eq!(apply_ref_image_size_suffix("/a.png".into(), "match"), "/a.png");
+        assert_eq!(apply_ref_image_size_suffix("/a.png".into(), "max"), "/a.png:max");
+        assert_eq!(
+            apply_ref_image_size_suffix("/a.png".into(), "1024"),
+            "/a.png:1024x1024"
+        );
+        assert_eq!(
+            apply_ref_image_size_suffix("/a.png".into(), "1280"),
+            "/a.png:1280x1280"
+        );
+        assert_eq!(
+            apply_ref_image_size_suffix("/a.png".into(), "1536"),
+            "/a.png:1536x1536"
+        );
     }
 
     #[test]

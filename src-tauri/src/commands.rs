@@ -1004,6 +1004,10 @@ pub mod ops {
         state.supervisor.list_refmods(&cfg).await
     }
 
+    pub async fn delete_refmod(state: &AppState, name: String) -> AppResult<()> {
+        client::delete_refmod(&state.paths, &name)
+    }
+
     pub async fn list_model_packs(state: &AppState) -> AppResult<Vec<ModelPackInfo>> {
         let cfg = state.config.read().await.clone();
         let doc = doctor::run_doctor(&state.paths, &cfg).await.ok();
@@ -1272,10 +1276,19 @@ pub mod ops {
 
         if let Ok(quick_items) = quick_lab::list_history(&state.paths) {
             for q in quick_items {
-                let mtype = if q.kind == "image" { "image" } else { "video" };
+                let is_img = q.kind == "image"
+                    || matches!(
+                        std::path::Path::new(&q.rel_path)
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+                    );
+                let mtype = if is_img { "image" } else { "video" };
                 let src_label = match q.kind.as_str() {
                     "image" => "快速静帧",
-                    "upscale" => "2x 超清",
+                    "upscale" => "超清放大",
                     _ => "快速视频",
                 };
                 let fname = if q.prompt.trim().is_empty() {
@@ -1557,6 +1570,8 @@ pub mod ops {
         state: &AppState,
         source_path: String,
         upscaler: String,
+        prompt: Option<String>,
+        denoise: Option<f64>,
     ) -> AppResult<QuickOutputItem> {
         let cfg = state.config.read().await.clone();
         quick_lab::run_quick_upscale(
@@ -1568,6 +1583,8 @@ pub mod ops {
             &cfg,
             &source_path,
             &upscaler,
+            prompt.as_deref(),
+            denoise,
         )
         .await
     }
@@ -1886,6 +1903,10 @@ mod tauri_cmds {
         ops::list_refmods(&state).await
     }
     #[tauri::command]
+    pub async fn delete_refmod(state: State<'_, AppState>, name: String) -> AppResult<()> {
+        ops::delete_refmod(&state, name).await
+    }
+    #[tauri::command]
     pub async fn list_model_packs(state: State<'_, AppState>) -> AppResult<Vec<ModelPackInfo>> {
         ops::list_model_packs(&state).await
     }
@@ -2017,8 +2038,10 @@ mod tauri_cmds {
         state: State<'_, AppState>,
         source_path: String,
         upscaler: String,
+        prompt: Option<String>,
+        denoise: Option<f64>,
     ) -> AppResult<QuickOutputItem> {
-        ops::quick_upscale_video(&state, source_path, upscaler).await
+        ops::quick_upscale_video(&state, source_path, upscaler, prompt, denoise).await
     }
     #[tauri::command]
     pub async fn promote_quick_to_project(

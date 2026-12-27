@@ -178,7 +178,7 @@ pub fn task_label_for(task_kind: &str) -> &'static str {
         "dub" => "无损视频配音",
         "t2i" => "文生静帧",
         "i2i" => "参考修图",
-        "upscale" => "2x 超清放大",
+        "upscale" => "超清放大",
         "export" => "影片混音导出",
         _ => "AI 创作",
     }

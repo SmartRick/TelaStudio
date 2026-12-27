@@ -20,6 +20,8 @@ import {
   IconRefresh,
   IconScissors,
   IconSparkles,
+  IconStar,
+  IconStarFilled,
   IconTrash,
   IconUpload,
   IconUsers,
@@ -452,6 +454,13 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
         await telaApi.removeProjectFile(project.id, old).catch(() => {})
       }
     }
+  }
+
+  const handleToggleStarTake = (takeId: string) => {
+    updateActiveShot((s) => ({
+      ...s,
+      takes: s.takes.map((t) => (t.id === takeId ? { ...t, starred: !t.starred } : t))
+    }))
   }
 
   const handleClearControl = async () => {
@@ -1311,8 +1320,80 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           onValueChange={([v]) => updateActiveShot((s) => ({ ...s, controlStrength: v }))}
                         />
                       </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="flex flex-col gap-1">
+                          <div className="flex justify-between text-xs text-muted-foreground">
+                            <span>生效起点</span>
+                            <span className="font-mono tabular-nums text-foreground">
+                              {(shot.controlStart ?? 0).toFixed(2)}
+                            </span>
+                          </div>
+                          <Slider
+                            min={0}
+                            max={0.95}
+                            step={0.05}
+                            value={[shot.controlStart ?? 0]}
+                            onValueChange={([v]) =>
+                              updateActiveShot((s) => ({
+                                ...s,
+                                controlStart: v,
+                                controlEnd: Math.max(v, s.controlEnd ?? 1)
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex justify-between text-xs text-muted-foreground">
+                            <span>生效终点</span>
+                            <span className="font-mono tabular-nums text-foreground">
+                              {(shot.controlEnd ?? 1).toFixed(2)}
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.05}
+                            max={1}
+                            step={0.05}
+                            value={[shot.controlEnd ?? 1]}
+                            onValueChange={([v]) =>
+                              updateActiveShot((s) => ({
+                                ...s,
+                                controlEnd: Math.max(s.controlStart ?? 0, v)
+                              }))
+                            }
+                          />
+                        </div>
+                      </div>
                     </>
                   )}
+                </div>
+              )}
+
+              {/* 参考图编码尺寸（仅参考主体/参考改视频模式显示） */}
+              {(shot.mode === 'r2v' || shot.mode === 'rv2v') && (
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-[13px] text-muted-foreground">参考图编码尺寸</span>
+                  <Select
+                    value={shot.refImageSize || 'match'}
+                    onValueChange={(v) =>
+                      updateActiveShot((s) => ({
+                        ...s,
+                        refImageSize: v as DirectorShot['refImageSize']
+                      }))
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="match">自动匹配画布（默认）</SelectItem>
+                        <SelectItem value="1024">1024×1024 均衡细节</SelectItem>
+                        <SelectItem value="1280">1280×1280 高清细节</SelectItem>
+                        <SelectItem value="1536">1536×1536 超清细节</SelectItem>
+                        <SelectItem value="max">原图上限（最高 2048px）</SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
                 </div>
               )}
 
@@ -1493,6 +1574,26 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                       </div>
                       <button
                         type="button"
+                        title={take.starred ? '取消收藏' : '收藏此版本'}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleToggleStarTake(take.id)
+                        }}
+                        className={cn(
+                          'absolute left-1.5 top-1.5 flex size-6 items-center justify-center rounded-full bg-black/65 transition cursor-pointer',
+                          take.starred
+                            ? 'text-amber-400 opacity-100'
+                            : 'text-white opacity-0 hover:text-amber-300 group-hover:opacity-100'
+                        )}
+                      >
+                        {take.starred ? (
+                          <IconStarFilled className="size-3.5" />
+                        ) : (
+                          <IconStar className="size-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
                         title="删除此版本"
                         onClick={(e) => {
                           e.stopPropagation()
@@ -1510,6 +1611,14 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                       {verLabel}
                       {take.wallMs ? ` · 耗时 ${(take.wallMs / 1000).toFixed(1)}s` : ''}
                     </ContextMenuLabel>
+                    <ContextMenuItem onClick={() => handleToggleStarTake(take.id)}>
+                      {take.starred ? (
+                        <IconStarFilled className="text-amber-400" />
+                      ) : (
+                        <IconStar className="text-muted-foreground" />
+                      )}
+                      {take.starred ? '取消星标收藏' : '星标收藏此版本'}
+                    </ContextMenuItem>
                     <ContextMenuItem onClick={() => void handleRelayTailFrame(take)}>
                       <IconArrowRightCircle className="text-[var(--studio-accent)]" />
                       截取尾帧接力到下一镜

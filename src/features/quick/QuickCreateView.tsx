@@ -23,10 +23,11 @@ import {
 } from '@tabler/icons-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { Textarea } from '@/components/ui/input'
+import { Input, Textarea } from '@/components/ui/input'
 import { Slider, Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
 import { Progress, Switch } from '@/components/ui/primitives'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
+import { MediaZoomViewer } from '@/components/studio/MediaZoomViewer'
 import {
   openMediaLightbox,
   ShotReferenceSection,
@@ -34,7 +35,9 @@ import {
 } from '@pixlab-studio/studio'
 import {
   buildMediaUrl,
+  buildVideoPreviewUrl,
   isTauriRuntime,
+  needsBrowserCompatVideo,
   telaApi,
   uploadBrowserFiles
 } from '@/shared/lib/telaBridge'
@@ -58,6 +61,15 @@ import { cn } from '@/lib/utils'
 type QuickMode = 'video' | 'image' | 'upscale'
 
 const QUICK_ITEM_MIME = 'application/x-tela-quick-item'
+
+function isImagePath(p?: string | null): boolean {
+  return Boolean(p && /\.(png|jpe?g|webp|bmp)$/i.test(p.trim()))
+}
+
+function parseOptionalSeed(raw: string): number | null {
+  const n = Number(raw.trim())
+  return Number.isInteger(n) && n > 0 ? n : null
+}
 
 interface QuickRatioOption {
   value: string
@@ -112,6 +124,7 @@ const AspectRatioFrameIcon: React.FC<{ iconW: number; iconH: number; active: boo
 export const QuickCreateView: React.FC = () => {
   const doctor = useStudioStore((s) => s.doctor)
   const liveJobs = useStudioStore((s) => s.liveJobs)
+  const historyRevision = useStudioStore((s) => s.historyRevision)
   const setHomeSection = useStudioStore((s) => s.setHomeSection)
   const promoteQuickItemToProject = useStudioStore((s) => s.promoteQuickItemToProject)
   const cancelRender = useStudioStore((s) => s.cancelRender)
@@ -125,14 +138,17 @@ export const QuickCreateView: React.FC = () => {
   const hasRelayvsrX4 = Boolean(doctor?.inventory.hasRelayvsrX4)
   const hasSeedvr23b = Boolean(doctor?.inventory.hasSeedvr23b ?? doctor?.inventory.hasSeedvr2)
   const hasSeedvr27b = Boolean(doctor?.inventory.hasSeedvr27b)
+  const hasTaomateRefvsr = Boolean(doctor?.inventory.hasTaomateRefvsr)
   const hasIdeogram = Boolean(doctor?.inventory.hasIdeogram)
   const hasH3Image = Boolean(doctor?.inventory.hasH3Image)
   const hasAnyflow2 = Boolean(doctor?.inventory.hasAnyflow2)
   const hasPih34step = Boolean(doctor?.inventory.hasPih34step)
   const hasPih32step = Boolean(doctor?.inventory.hasPih32step)
   const hasFasth3 = Boolean(doctor?.inventory.hasFasth3)
+  const hasCodecopsd = Boolean(doctor?.inventory.hasCodecopsd)
   const hasLatentUpscaler3d = Boolean(doctor?.inventory.hasLatentUpscaler3d)
-  const anyUpscalerReady = hasRelayvsr || hasRelayvsrX4 || hasSeedvr23b || hasSeedvr27b
+  const anyUpscalerReady =
+    hasRelayvsr || hasRelayvsrX4 || hasSeedvr23b || hasSeedvr27b || hasTaomateRefvsr
   const hasExtraTurboEngines = hasAnyflow2 || hasPih34step || hasPih32step || hasFasth3
 
   const [tab, setTab] = useState<QuickMode>('video')
@@ -214,6 +230,8 @@ export const QuickCreateView: React.FC = () => {
     'auto' | 'anyflow2' | 'pih3_4step' | 'pih3_2step' | 'fasth3'
   >('auto')
   const [vidLatentUpscale, setVidLatentUpscale] = useState(false)
+  const [vidCodecOpsd, setVidCodecOpsd] = useState(false)
+  const [vidSeed, setVidSeed] = useState('')
   const [vidAudio, setVidAudio] = useState<'generate' | 'mute'>('generate')
   const [vidRefMode, setVidRefMode] = useState<QuickVideoRefMode>('none')
   const [firstFramePath, setFirstFramePath] = useState<string | null>(null)
@@ -232,30 +250,50 @@ export const QuickCreateView: React.FC = () => {
   const [imgRatio, setImgRatio] = useState('16:9')
   const [imgMp, setImgMp] = useState(1.0)
   const [imgSrcPath, setImgSrcPath] = useState<string | null>(null)
+  const [imgRefPaths, setImgRefPaths] = useState<string[]>([])
   const [imgSnapback, setImgSnapback] = useState(true)
+  const [imgSeed, setImgSeed] = useState('')
   const effectiveImgIsIdeogram =
     imgModel === 'ideogram' || (imgModel === 'auto' && imgMode === 'edit' && hasIdeogram)
+  const effectiveImgIsH3Image =
+    imgModel === 'h3_image' || (imgModel === 'auto' && imgMode === 'generate' && hasH3Image)
 
-  // 超清参数
+  // 超清参数（支持视频与静图）
   const [upSourcePath, setUpSourcePath] = useState<string | null>(null)
-  const [upscaler, setUpscaler] = useState<'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b'>('relayvsr')
+  const [upscaler, setUpscaler] = useState<
+    'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b' | 'taomate_refvsr'
+  >('relayvsr')
+  const [upPrompt, setUpPrompt] = useState('')
+  const [upDenoise, setUpDenoise] = useState(0.5)
+  const upSourceIsImage = isImagePath(upSourcePath)
 
-  // 当模型清单就绪后，自动选中已安装的超分引擎，避免停留在未安装选项导致提交失败
+  useEffect(() => {
+    if (
+      vidDuration > AUTO_WINDOW_THRESHOLD_SEC &&
+      (vidTurboEngine === 'pih3_4step' || vidTurboEngine === 'pih3_2step')
+    ) {
+      setVidTurboEngine('auto')
+    } else if (vidRefMode === 'keyframes' && vidTurboEngine === 'fasth3') {
+      setVidTurboEngine('auto')
+    }
+  }, [vidDuration, vidRefMode, vidTurboEngine])
+
   useEffect(() => {
     if (!doctor) return
     const readyMap: Record<typeof upscaler, boolean> = {
       relayvsr: hasRelayvsr,
       'relayvsr-x4': hasRelayvsrX4,
       seedvr2: hasSeedvr23b,
-      'seedvr2-7b': hasSeedvr27b
+      'seedvr2-7b': hasSeedvr27b,
+      taomate_refvsr: hasTaomateRefvsr && !upSourceIsImage
     }
     if (!readyMap[upscaler]) {
-      const firstReady = (['relayvsr', 'relayvsr-x4', 'seedvr2', 'seedvr2-7b'] as const).find(
-        (k) => readyMap[k]
-      )
+      const firstReady = (
+        ['relayvsr', 'relayvsr-x4', 'seedvr2', 'seedvr2-7b', 'taomate_refvsr'] as const
+      ).find((k) => readyMap[k])
       if (firstReady) setUpscaler(firstReady)
     }
-  }, [doctor, hasRelayvsr, hasRelayvsrX4, hasSeedvr23b, hasSeedvr27b, upscaler])
+  }, [doctor, hasRelayvsr, hasRelayvsrX4, hasSeedvr23b, hasSeedvr27b, hasTaomateRefvsr, upSourceIsImage, upscaler])
 
   const loadHistory = async () => {
     try {
@@ -270,9 +308,8 @@ export const QuickCreateView: React.FC = () => {
   useEffect(() => {
     void loadHistory()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [historyRevision])
 
-  // 从「生成历史」点击复用参数时自动填充当前表单
   useEffect(() => {
     if (!quickPrefill) return
     setTab(quickPrefill.tab)
@@ -287,6 +324,10 @@ export const QuickCreateView: React.FC = () => {
         )
       }
       if (quickPrefill.preset) setVidPreset(quickPrefill.preset)
+      if (quickPrefill.turboEngine) setVidTurboEngine(quickPrefill.turboEngine)
+      if (quickPrefill.latentUpscale !== undefined) setVidLatentUpscale(quickPrefill.latentUpscale)
+      if (quickPrefill.codecOpsd !== undefined) setVidCodecOpsd(quickPrefill.codecOpsd)
+      setVidSeed(quickPrefill.seed ? String(quickPrefill.seed) : '')
       if (quickPrefill.audioMode) setVidAudio(quickPrefill.audioMode)
       if (quickPrefill.refMode) setVidRefMode(quickPrefill.refMode)
       if (quickPrefill.firstFramePath !== undefined) setFirstFramePath(quickPrefill.firstFramePath)
@@ -296,16 +337,23 @@ export const QuickCreateView: React.FC = () => {
       if (quickPrefill.refAudioPaths !== undefined) setRefAudioPaths(quickPrefill.refAudioPaths)
     } else if (quickPrefill.tab === 'image') {
       if (quickPrefill.imageMode) setImgMode(quickPrefill.imageMode)
+      if (quickPrefill.imageModel) setImgModel(quickPrefill.imageModel)
       if (quickPrefill.prompt !== undefined) setImgPrompt(quickPrefill.prompt)
       if (quickPrefill.aspectRatio && QUICK_RATIO_VALUES.has(quickPrefill.aspectRatio)) {
         setImgRatio(quickPrefill.aspectRatio)
       }
       if (quickPrefill.megapixels) setImgMp(quickPrefill.megapixels)
       if (quickPrefill.sourceImagePath !== undefined) setImgSrcPath(quickPrefill.sourceImagePath)
+      if (quickPrefill.refImagePaths !== undefined) setImgRefPaths(quickPrefill.refImagePaths)
+      if (typeof quickPrefill.snapback === 'boolean') setImgSnapback(quickPrefill.snapback)
+      setImgSeed(quickPrefill.seed ? String(quickPrefill.seed) : '')
     } else if (quickPrefill.tab === 'upscale') {
       if (quickPrefill.upscaleSourcePath !== undefined) {
         setUpSourcePath(quickPrefill.upscaleSourcePath)
       }
+      if (quickPrefill.upscaler) setUpscaler(quickPrefill.upscaler)
+      if (quickPrefill.upscalePrompt !== undefined) setUpPrompt(quickPrefill.upscalePrompt || '')
+      if (typeof quickPrefill.upscaleDenoise === 'number') setUpDenoise(quickPrefill.upscaleDenoise)
     }
     clearQuickPrefill()
     pushToast('info', '已从生成历史载入参数')
@@ -334,6 +382,9 @@ export const QuickCreateView: React.FC = () => {
   }
 
   const selectedItem = history.find((x) => x.id === selectedId) || history[0] || null
+  const selectedIsImage = Boolean(
+    selectedItem && (selectedItem.kind === 'image' || isImagePath(selectedItem.relPath))
+  )
   const liveJob = liveJobs['quick_lab']
   const activeLiveJob =
     liveJob &&
@@ -342,21 +393,27 @@ export const QuickCreateView: React.FC = () => {
       : null
   const isLiveRunning = busy || Boolean(activeLiveJob)
 
-  type UpscalerChoice = 'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b'
+  type UpscalerChoice = 'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b' | 'taomate_refvsr'
   const upscalerReadyMap: Record<UpscalerChoice, boolean> = {
     relayvsr: hasRelayvsr,
     'relayvsr-x4': hasRelayvsrX4,
     seedvr2: hasSeedvr23b,
-    'seedvr2-7b': hasSeedvr27b
+    'seedvr2-7b': hasSeedvr27b,
+    taomate_refvsr: hasTaomateRefvsr
   }
 
-  const resolveReadyUpscaler = (preferred: UpscalerChoice): UpscalerChoice | null => {
+  const resolveReadyUpscaler = (
+    preferred: UpscalerChoice,
+    targetIsImage = false
+  ): UpscalerChoice | null => {
+    const allowed: UpscalerChoice[] = targetIsImage
+      ? ['relayvsr', 'relayvsr-x4', 'seedvr2', 'seedvr2-7b']
+      : ['relayvsr', 'relayvsr-x4', 'seedvr2', 'seedvr2-7b', 'taomate_refvsr']
     if (doctor) {
-      if (upscalerReadyMap[preferred]) return preferred
-      const order: UpscalerChoice[] = ['relayvsr', 'relayvsr-x4', 'seedvr2', 'seedvr2-7b']
-      return order.find((k) => upscalerReadyMap[k]) ?? null
+      if (allowed.includes(preferred) && upscalerReadyMap[preferred]) return preferred
+      return allowed.find((k) => upscalerReadyMap[k]) ?? null
     }
-    return preferred
+    return allowed.includes(preferred) ? preferred : 'relayvsr'
   }
 
   useEffect(() => {
@@ -409,7 +466,15 @@ export const QuickCreateView: React.FC = () => {
         refVideoPaths: vidRefMode === 'omni' ? refVideoPaths : [],
         refAudioPaths: vidRefMode === 'omni' ? refAudioPaths : [],
         turboEngine: vidPreset === 'turbo_draft' ? vidTurboEngine : 'auto',
-        latentUpscale: hasLatentUpscaler3d && vidPreset !== 'master_vsr' ? vidLatentUpscale : false
+        latentUpscale: hasLatentUpscaler3d && vidPreset !== 'master_vsr' ? vidLatentUpscale : false,
+        codecOpsd:
+          hasCodecopsd &&
+          vidRefMode === 'omni' &&
+          refVideoPaths.length > 0 &&
+          vidDuration <= AUTO_WINDOW_THRESHOLD_SEC
+            ? vidCodecOpsd
+            : false,
+        seed: parseOptionalSeed(vidSeed)
       })
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
@@ -446,10 +511,12 @@ export const QuickCreateView: React.FC = () => {
         mode: imgMode,
         prompt: imgPrompt.trim(),
         aspectRatio: imgRatio,
-        megapixels: imgMp,
+        megapixels: effectiveImgIsH3Image ? imgMp : Math.min(4.0, imgMp),
         model: imgModel === 'auto' ? null : imgModel,
         sourceImagePath: imgMode === 'edit' ? imgSrcPath : null,
-        snapback: imgMode === 'edit' && effectiveImgIsIdeogram ? imgSnapback : null
+        refImagePaths: imgRefPaths,
+        snapback: imgMode === 'edit' && effectiveImgIsIdeogram ? imgSnapback : null,
+        seed: parseOptionalSeed(imgSeed)
       })
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
@@ -467,15 +534,25 @@ export const QuickCreateView: React.FC = () => {
   const handleRunUpscale = async (targetPath?: string, allowFallback = false) => {
     const src = targetPath || upSourcePath
     if (!src) {
-      pushToast('error', '请先选择需要超清放大的视频文件')
+      pushToast('error', '请先选择需要超清放大的视频或图片文件')
       return
     }
+    const targetIsImage = isImagePath(src)
     let chosen: UpscalerChoice = upscaler
+    if (targetIsImage && chosen === 'taomate_refvsr') {
+      const fb = resolveReadyUpscaler('relayvsr', true)
+      if (!fb) {
+        pushToast('error', '图片超清放大需安装 RelayVSR 或 SeedVR2 超分包')
+        setHomeSection('models')
+        return
+      }
+      chosen = fb
+    }
     if (doctor) {
       const selectedReady = upscalerReadyMap[chosen]
       if (!selectedReady) {
         if (allowFallback) {
-          const fallback = resolveReadyUpscaler(chosen)
+          const fallback = resolveReadyUpscaler(chosen, targetIsImage)
           if (!fallback) {
             pushToast('error', '尚未安装超清放大模型，请先前往「模型中心 → 高清放大」按需下载')
             setHomeSection('models')
@@ -483,7 +560,7 @@ export const QuickCreateView: React.FC = () => {
           }
           chosen = fallback
         } else {
-          const fallback = resolveReadyUpscaler(chosen)
+          const fallback = resolveReadyUpscaler(chosen, targetIsImage)
           pushToast(
             'error',
             fallback
@@ -498,12 +575,25 @@ export const QuickCreateView: React.FC = () => {
     clearJobError('quick_lab')
     setBusy(true)
     try {
-      const item = await telaApi.quickUpscaleVideo(src, chosen)
+      const item = await telaApi.quickUpscaleVideo(
+        src,
+        chosen,
+        chosen === 'taomate_refvsr'
+          ? { prompt: upPrompt.trim() || null, denoise: upDenoise }
+          : undefined
+      )
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
       setCompareOn(true)
       await refreshEngineStatus()
-      pushToast('success', chosen === 'relayvsr-x4' ? '4x 超清放大完成' : '2x 超清放大完成')
+      pushToast(
+        'success',
+        chosen === 'relayvsr-x4'
+          ? '4x 超清放大完成'
+          : chosen === 'taomate_refvsr'
+            ? 'RefVSR 引导超清完成'
+            : '2x 超清放大完成'
+      )
     } catch (err) {
       const msg = String(err)
       if (!msg.includes('已取消')) pushToast('error', msg)
@@ -667,14 +757,16 @@ export const QuickCreateView: React.FC = () => {
       }
 
       if (tab === 'upscale') {
-        const firstVid = uploadedPaths.find((p) => classifyExt(p) === 'video')
-        if (!firstVid) {
-          pushToast('info', '视频超清请拖入 MP4 / MOV 等视频文件')
+        const firstMedia = uploadedPaths.find(
+          (p) => classifyExt(p) === 'video' || classifyExt(p) === 'image'
+        )
+        if (!firstMedia) {
+          pushToast('info', '超清放大请拖入视频（MP4/MOV）或图片（PNG/JPG/WebP）文件')
           return
         }
-        const staged = await stagePickedMedia(firstVid)
+        const staged = await stagePickedMedia(firstMedia)
         setUpSourcePath(staged)
-        pushToast('success', '已载入待超清放大视频')
+        pushToast('success', isImagePath(staged) ? '已载入待超清图片' : '已载入待超清视频')
         return
       }
 
@@ -744,16 +836,16 @@ export const QuickCreateView: React.FC = () => {
 
   // 支持从底部「最近快速创作」直接拖入当前创作页（零重复上传）
   const handleDroppedQuickItem = (item: Pick<QuickOutputItem, 'kind' | 'relPath' | 'prompt'>) => {
-    const isVideo = item.kind === 'video' || item.kind === 'upscale'
-    const isImage = item.kind === 'image'
+    const isImage = item.kind === 'image' || isImagePath(item.relPath)
+    const isVideo = !isImage && (item.kind === 'video' || item.kind === 'upscale')
 
     if (tab === 'upscale') {
-      if (!isVideo) {
-        pushToast('info', '视频超清请拖入视频作品或 MP4 / MOV 文件')
+      if (!isVideo && !isImage) {
+        pushToast('info', '超清放大请拖入视频或图片作品')
         return
       }
       setUpSourcePath(item.relPath)
-      pushToast('success', '已载入待超清视频')
+      pushToast('success', isImage ? '已载入待超清图片' : '已载入待超清视频')
       return
     }
 
@@ -941,7 +1033,7 @@ export const QuickCreateView: React.FC = () => {
               {tab === 'image'
                 ? '将自动载入为编辑原图'
                 : tab === 'upscale'
-                  ? '将自动载入为待超清视频'
+                  ? '将自动载入为待超清视频或图片'
                   : '自动载入首尾帧或全能参考素材'}
             </div>
           </div>
@@ -974,11 +1066,14 @@ export const QuickCreateView: React.FC = () => {
               <div className="flex flex-col gap-2">
                 <label className="text-sm font-semibold text-foreground">画面与动作描述</label>
                 <Textarea
-                  rows={5}
+                  resizable
+                  defaultHeight={132}
+                  minHeight={96}
+                  maxHeight={420}
                   value={vidPrompt}
                   onChange={(e) => setVidPrompt(e.target.value)}
                   placeholder="一句话描述你想生成的视频画面、运镜、声音或对白，例如：雨夜东京街头，少女撑透明雨伞缓缓回头微笑，霓虹灯在雨滴中闪烁，电影级胶片质感…"
-                  className="text-[15.5px] leading-relaxed min-h-[132px]"
+                  className="text-[15.5px] leading-relaxed"
                 />
               </div>
 
@@ -1327,6 +1422,28 @@ export const QuickCreateView: React.FC = () => {
                     <Switch checked={vidLatentUpscale} onCheckedChange={setVidLatentUpscale} />
                   </div>
                 )}
+
+                {hasCodecopsd &&
+                  vidRefMode === 'omni' &&
+                  refVideoPaths.length > 0 &&
+                  vidDuration <= AUTO_WINDOW_THRESHOLD_SEC && (
+                    <div className="mt-1 flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 px-3 py-2 text-xs">
+                      <span className="font-medium text-foreground">参考视频加速 (CodecOPSD)</span>
+                      <Switch checked={vidCodecOpsd} onCheckedChange={setVidCodecOpsd} />
+                    </div>
+                  )}
+
+                <div className="mt-1 flex items-center justify-between gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 px-3 py-2 text-xs">
+                  <span className="shrink-0 font-medium text-foreground">随机种子</span>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={vidSeed}
+                    onChange={(e) => setVidSeed(e.target.value)}
+                    placeholder="留空每次随机"
+                    className="h-7.5 w-36 text-right font-mono text-xs tabular-nums"
+                  />
+                </div>
               </div>
             </>
           )}
@@ -1355,7 +1472,10 @@ export const QuickCreateView: React.FC = () => {
                         key={opt.key}
                         type="button"
                         disabled={!opt.ready}
-                        onClick={() => setImgModel(opt.key)}
+                        onClick={() => {
+                          setImgModel(opt.key)
+                          if (opt.key === 'ideogram' && imgMp > 4.0) setImgMp(4.0)
+                        }}
                         className={cn(
                           'rounded-lg py-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
                           imgModel === opt.key
@@ -1460,12 +1580,63 @@ export const QuickCreateView: React.FC = () => {
                 </div>
               )}
 
+              {(effectiveImgIsIdeogram || imgMode === 'edit') && (
+                <div className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-foreground">多参考图融合（选填，最多 4 张）</span>
+                    {imgRefPaths.length < 4 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const files = await telaApi.pickMediaFiles('image', true)
+                          if (!files.length) return
+                          const rem = Math.max(0, 4 - imgRefPaths.length)
+                          const staged = await Promise.all(files.slice(0, rem).map(stagePickedMedia))
+                          setImgRefPaths((prev) => Array.from(new Set([...prev, ...staged])).slice(0, 4))
+                        }}
+                        className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                      >
+                        <IconPlus className="size-3.5" />
+                        添加
+                      </button>
+                    )}
+                  </div>
+                  {imgRefPaths.length > 0 && (
+                    <div className="grid grid-cols-4 gap-2">
+                      {imgRefPaths.map((rp) => (
+                        <div
+                          key={rp}
+                          className="group relative aspect-square overflow-hidden rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)]"
+                        >
+                          <img
+                            src={previewUrlForPath(rp)}
+                            alt=""
+                            draggable={false}
+                            className="size-full object-cover"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setImgRefPaths((prev) => prev.filter((x) => x !== rp))}
+                            className="absolute right-1 top-1 flex size-5 items-center justify-center rounded-full bg-black/70 text-white opacity-0 group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
+                          >
+                            <IconX className="size-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-col gap-2">
                 <label className="text-sm font-semibold text-foreground">
                   {imgMode === 'edit' ? '修改描述' : '画面描述'}
                 </label>
                 <Textarea
-                  rows={5}
+                  resizable
+                  defaultHeight={132}
+                  minHeight={96}
+                  maxHeight={420}
                   value={imgPrompt}
                   onChange={(e) => setImgPrompt(e.target.value)}
                   placeholder={
@@ -1473,7 +1644,7 @@ export const QuickCreateView: React.FC = () => {
                       ? '例如：把外套换成黑色皮衣，黄昏暖光，其余人脸和背景保持不变'
                       : '例如：中画幅电影剧照，雨后玻璃窗前的咖啡馆，温暖琥珀灯光，85mm 浅景深'
                   }
-                  className="text-[15.5px] leading-relaxed min-h-[132px]"
+                  className="text-[15.5px] leading-relaxed"
                 />
               </div>
 
@@ -1508,19 +1679,33 @@ export const QuickCreateView: React.FC = () => {
 
               <div className="flex flex-col gap-2">
                 <span className="text-sm font-semibold text-foreground">输出分辨率</span>
-                <div className="grid grid-cols-3 gap-2">
-                  {[
-                    { mp: 1.0, label: '1K 标准' },
-                    { mp: 2.2, label: '2K 高清' },
-                    { mp: 4.0, label: '4K 超清' }
-                  ].map((opt) => (
+                <div
+                  className={cn(
+                    'grid gap-2',
+                    effectiveImgIsH3Image ? 'grid-cols-5' : 'grid-cols-3'
+                  )}
+                >
+                  {(effectiveImgIsH3Image
+                    ? [
+                        { mp: 1.0, label: '1K' },
+                        { mp: 2.2, label: '2K' },
+                        { mp: 4.0, label: '4K' },
+                        { mp: 8.0, label: '8MP' },
+                        { mp: 16.0, label: '16MP' }
+                      ]
+                    : [
+                        { mp: 1.0, label: '1K 标准' },
+                        { mp: 2.2, label: '2K 高清' },
+                        { mp: 4.0, label: '4K 超清' }
+                      ]
+                  ).map((opt) => (
                     <button
                       key={opt.mp}
                       type="button"
                       onClick={() => setImgMp(opt.mp)}
                       className={cn(
                         'rounded-xl py-2.5 text-[13px] font-semibold transition cursor-pointer',
-                        imgMp === opt.mp
+                        (effectiveImgIsH3Image ? imgMp : Math.min(4.0, imgMp)) === opt.mp
                           ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
                           : 'bg-[var(--studio-surface-2)] text-muted-foreground hover:text-foreground'
                       )}
@@ -1528,6 +1713,17 @@ export const QuickCreateView: React.FC = () => {
                       {opt.label}
                     </button>
                   ))}
+                </div>
+                <div className="mt-1 flex items-center justify-between gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 px-3 py-2 text-xs">
+                  <span className="shrink-0 font-medium text-foreground">随机种子</span>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={imgSeed}
+                    onChange={(e) => setImgSeed(e.target.value)}
+                    placeholder="留空每次随机"
+                    className="h-7.5 w-36 text-right font-mono text-xs tabular-nums"
+                  />
                 </div>
               </div>
             </>
@@ -1537,7 +1733,7 @@ export const QuickCreateView: React.FC = () => {
             <>
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-foreground">待超清视频</span>
+                  <span className="text-sm font-semibold text-foreground">待超清视频 / 图片</span>
                   {upSourcePath && (
                     <button
                       type="button"
@@ -1552,22 +1748,36 @@ export const QuickCreateView: React.FC = () => {
                   <div
                     className={cn(
                       'group relative aspect-video overflow-hidden rounded-2xl border bg-black transition',
-                      quickDropHover &&
-                        (draggingQuickItem?.kind === 'video' || draggingQuickItem?.kind === 'upscale')
+                      quickDropHover && draggingQuickItem
                         ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/25'
                         : 'border-[var(--studio-border)]'
                     )}
                   >
-                    <video
-                      key={upSourcePath}
-                      src={previewUrlForPath(upSourcePath)}
-                      muted
-                      playsInline
-                      loop
-                      autoPlay
-                      draggable={false}
-                      className="size-full object-contain"
-                    />
+                    {upSourceIsImage ? (
+                      <img
+                        src={previewUrlForPath(upSourcePath)}
+                        alt="待超清图片"
+                        draggable={false}
+                        className="size-full object-contain"
+                      />
+                    ) : (
+                      <video
+                        key={upSourcePath}
+                        src={previewUrlForPath(upSourcePath)}
+                        muted
+                        playsInline
+                        loop
+                        autoPlay
+                        draggable={false}
+                        onError={(e) => {
+                          const v = e.currentTarget
+                          if (v.src.includes('/media?') && !v.src.includes('compat=1')) {
+                            v.src = `${v.src}&compat=1`
+                          }
+                        }}
+                        className="size-full object-contain"
+                      />
+                    )}
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-3 py-2 text-xs font-medium text-white truncate">
                       {shortName(upSourcePath)}
                     </div>
@@ -1576,15 +1786,15 @@ export const QuickCreateView: React.FC = () => {
                         size="xs"
                         variant="secondary"
                         onClick={async () => {
-                          const files = await telaApi.pickMediaFiles('video', false)
+                          const files = await telaApi.pickMediaFiles('visual', false)
                           if (files[0]) setUpSourcePath(await stagePickedMedia(files[0]))
                         }}
                       >
-                        更换视频
+                        更换素材
                       </Button>
                       <button
                         type="button"
-                        title="清除视频"
+                        title="清除素材"
                         onClick={() => setUpSourcePath(null)}
                         className="flex size-7 items-center justify-center rounded-lg bg-black/65 text-white hover:bg-rose-600 cursor-pointer"
                       >
@@ -1596,28 +1806,26 @@ export const QuickCreateView: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      const files = await telaApi.pickMediaFiles('video', false)
+                      const files = await telaApi.pickMediaFiles('visual', false)
                       if (files[0]) setUpSourcePath(await stagePickedMedia(files[0]))
                     }}
                     className={cn(
                       'flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed px-4 py-9 text-center transition cursor-pointer',
-                      quickDropHover &&
-                        (draggingQuickItem?.kind === 'video' || draggingQuickItem?.kind === 'upscale')
+                      quickDropHover && draggingQuickItem
                         ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
                         : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
                     )}
                   >
                     <IconUpload className="size-8 text-[var(--studio-accent)]" />
                     <div className="max-w-full truncate text-sm font-semibold text-foreground">
-                      {quickDropHover &&
-                      (draggingQuickItem?.kind === 'video' || draggingQuickItem?.kind === 'upscale')
-                        ? '松开载入此视频'
+                      {quickDropHover && draggingQuickItem
+                        ? '松开载入此素材'
                         : upSourcePath
                           ? shortName(upSourcePath)
-                          : '点击选择或拖入 MP4 / MOV 视频'}
+                          : '点击选择或拖入视频 / 图片'}
                     </div>
                     <div className="text-xs text-muted-foreground">
-                      支持本地上传或直接拖入下方作品，自动保留原帧率与音轨
+                      支持 MP4/MOV 视频与 PNG/JPG/WebP 图片，或直接拖入下方作品
                     </div>
                   </button>
                 )}
@@ -1640,63 +1848,115 @@ export const QuickCreateView: React.FC = () => {
                       {
                         key: 'relayvsr' as const,
                         label: 'RelayVSR 2x',
-                        desc: '极速 2 倍放大，低显存友好',
-                        ready: hasRelayvsr
+                        desc: '极速 2 倍放大，视频/静图通用',
+                        ready: hasRelayvsr,
+                        disabledForImage: false
                       },
                       {
                         key: 'relayvsr-x4' as const,
                         label: 'RelayVSR 4x',
-                        desc: '1 步直出 4 倍高清画质',
-                        ready: hasRelayvsrX4
+                        desc: '1 步直出 4 倍高清，视频/静图通用',
+                        ready: hasRelayvsrX4,
+                        disabledForImage: false
                       },
                       {
                         key: 'seedvr2' as const,
                         label: 'SeedVR2 3B',
-                        desc: '3D 时序质感超分，纹理自然',
-                        ready: hasSeedvr23b
+                        desc: '质感超分，纹理自然',
+                        ready: hasSeedvr23b,
+                        disabledForImage: false
                       },
                       {
                         key: 'seedvr2-7b' as const,
                         label: 'SeedVR2 7B',
-                        desc: '旗舰锐化，特写细节拉满',
-                        ready: hasSeedvr27b
+                        desc: '旗舰锐化，细节拉满',
+                        ready: hasSeedvr27b,
+                        disabledForImage: false
+                      },
+                      {
+                        key: 'taomate_refvsr' as const,
+                        label: 'TaoMate-RefVSR',
+                        desc: '提示词引导潜空间 2x（仅视频）',
+                        ready: hasTaomateRefvsr,
+                        disabledForImage: upSourceIsImage
                       }
                     ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => {
-                        if (doctor && !opt.ready) {
-                          pushToast(
-                            'info',
-                            `未安装「${opt.label}」权重，请前往「模型中心 → 高清放大」一键下载`
-                          )
-                          return
-                        }
-                        setUpscaler(opt.key)
-                      }}
-                      className={cn(
-                        'flex flex-col gap-1 rounded-xl border p-3 text-left transition',
-                        doctor && !opt.ready
-                          ? 'cursor-not-allowed border-[var(--studio-border)] bg-[var(--studio-surface-2)]/30 opacity-55'
-                          : upscaler === opt.key
-                            ? 'cursor-pointer border-[var(--studio-accent)] bg-blue-500/8'
-                            : 'cursor-pointer border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-border-strong)]'
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-[13.5px] font-semibold text-foreground">{opt.label}</span>
-                        {doctor && (
-                          <Badge variant={opt.ready ? 'success' : 'secondary'}>
-                            {opt.ready ? '已就绪' : '未安装'}
-                          </Badge>
+                  ).map((opt) => {
+                    const blocked = (Boolean(doctor) && !opt.ready) || opt.disabledForImage
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => {
+                          if (opt.disabledForImage) {
+                            pushToast('info', 'TaoMate-RefVSR 仅支持视频，图片超清请选择 RelayVSR 或 SeedVR2')
+                            return
+                          }
+                          if (doctor && !opt.ready) {
+                            pushToast(
+                              'info',
+                              `未安装「${opt.label}」权重，请前往「模型中心 → 高清放大」一键下载`
+                            )
+                            return
+                          }
+                          setUpscaler(opt.key)
+                        }}
+                        className={cn(
+                          'flex flex-col gap-1 rounded-xl border p-3 text-left transition',
+                          opt.key === 'taomate_refvsr' && 'col-span-2',
+                          blocked
+                            ? 'cursor-not-allowed border-[var(--studio-border)] bg-[var(--studio-surface-2)]/30 opacity-55'
+                            : upscaler === opt.key
+                              ? 'cursor-pointer border-[var(--studio-accent)] bg-blue-500/8'
+                              : 'cursor-pointer border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-border-strong)]'
                         )}
-                      </div>
-                      <span className="text-[11.5px] text-muted-foreground">{opt.desc}</span>
-                    </button>
-                  ))}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[13.5px] font-semibold text-foreground">{opt.label}</span>
+                          {doctor && (
+                            <Badge variant={opt.ready ? 'success' : 'secondary'}>
+                              {opt.disabledForImage ? '仅视频' : opt.ready ? '已就绪' : '未安装'}
+                            </Badge>
+                          )}
+                        </div>
+                        <span className="text-[11.5px] text-muted-foreground">{opt.desc}</span>
+                      </button>
+                    )
+                  })}
                 </div>
+
+                {upscaler === 'taomate_refvsr' && !upSourceIsImage && (
+                  <div className="mt-1 flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-3">
+                    <div className="flex flex-col gap-1">
+                      <span className="text-xs font-medium text-foreground">引导精修描述（选填）</span>
+                      <Textarea
+                        resizable
+                        defaultHeight={72}
+                        minHeight={56}
+                        maxHeight={240}
+                        value={upPrompt}
+                        onChange={(e) => setUpPrompt(e.target.value)}
+                        placeholder="留空自动强化清晰度，也可指定补充纹理，例如：清晰发丝、电影胶片质感"
+                        className="text-xs"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <div className="flex justify-between text-xs text-muted-foreground">
+                        <span>精修重绘幅度</span>
+                        <span className="font-mono tabular-nums text-foreground">
+                          {upDenoise.toFixed(2)}
+                        </span>
+                      </div>
+                      <Slider
+                        min={0.2}
+                        max={0.8}
+                        step={0.05}
+                        value={[upDenoise]}
+                        onValueChange={([v]) => setUpDenoise(v)}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 {doctor && !anyUpscalerReady && (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
@@ -1747,7 +2007,11 @@ export const QuickCreateView: React.FC = () => {
               ) : (
                 <>
                   <IconSparkles className="size-5" />
-                  {upscaler === 'relayvsr-x4' ? '开始 4x 超清放大' : '开始 2x 超清放大'}
+                  {upscaler === 'relayvsr-x4'
+                    ? '开始 4x 超清放大'
+                    : upscaler === 'taomate_refvsr'
+                      ? '开始 RefVSR 引导超清'
+                      : '开始 2x 超清放大'}
                 </>
               )}
             </Button>
@@ -1784,10 +2048,10 @@ export const QuickCreateView: React.FC = () => {
                   onClick={() => setCompareOn((v) => !v)}
                 >
                   <IconColumns className="size-4" />
-                  卷帘对比
+                  对比预览
                 </Button>
               )}
-              {selectedItem.kind === 'video' && (
+              {(selectedItem.kind === 'video' || selectedItem.kind === 'image') && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -1795,7 +2059,7 @@ export const QuickCreateView: React.FC = () => {
                   onClick={() => void handleRunUpscale(selectedItem.relPath, true)}
                 >
                   <IconSparkles className="size-4 text-[var(--studio-accent)]" />
-                  视频超清
+                  超清放大
                 </Button>
               )}
               <Button
@@ -1858,25 +2122,39 @@ export const QuickCreateView: React.FC = () => {
           ) : selectedItem ? (
             compareOn && selectedItem.sourceRelPath ? (
               <BeforeAfterSlider
-                kind={selectedItem.kind === 'image' ? 'image' : 'video'}
-                leftUrl={buildMediaUrl(selectedItem.sourceRelPath)}
-                rightUrl={buildMediaUrl(selectedItem.relPath)}
-                leftLabel="处理前原片"
+                kind={selectedIsImage ? 'image' : 'video'}
+                leftUrl={
+                  selectedIsImage
+                    ? buildMediaUrl(selectedItem.sourceRelPath)
+                    : buildVideoPreviewUrl(selectedItem.sourceRelPath)
+                }
+                rightUrl={
+                  selectedIsImage
+                    ? buildMediaUrl(selectedItem.relPath)
+                    : buildVideoPreviewUrl(
+                        selectedItem.relPath,
+                        selectedItem.width,
+                        selectedItem.height
+                      )
+                }
+                leftLabel={selectedIsImage ? '处理前原图' : '处理前原片'}
                 rightLabel={
                   selectedItem.kind === 'upscale'
                     ? selectedItem.preset?.includes('x4')
                       ? '4x 超清结果'
-                      : '2x 超清结果'
+                      : selectedItem.preset?.includes('taomate')
+                        ? 'RefVSR 超清结果'
+                        : '2x 超清结果'
                     : '编辑结果'
                 }
                 muted={false}
               />
-            ) : selectedItem.kind === 'image' ? (
-              <img
+            ) : selectedIsImage ? (
+              <MediaZoomViewer
+                kind="image"
                 src={buildMediaUrl(selectedItem.relPath)}
                 alt={selectedItem.prompt}
-                draggable={false}
-                onClick={() =>
+                onOpenLightbox={() =>
                   openMediaLightbox({
                     id: selectedItem.id,
                     url: buildMediaUrl(selectedItem.relPath),
@@ -1888,18 +2166,22 @@ export const QuickCreateView: React.FC = () => {
                         : '图片'
                   })
                 }
-                className="max-h-full max-w-full cursor-zoom-in object-contain shadow-2xl"
               />
             ) : (
-              <video
+              <MediaZoomViewer
                 key={selectedItem.relPath}
-                src={buildMediaUrl(selectedItem.relPath)}
-                controls
-                autoPlay
-                loop
-                playsInline
-                draggable={false}
-                className="max-h-full max-w-full bg-black shadow-2xl"
+                kind="video"
+                src={buildVideoPreviewUrl(
+                  selectedItem.relPath,
+                  selectedItem.width,
+                  selectedItem.height
+                )}
+                alt={selectedItem.prompt}
+                compatHint={
+                  needsBrowserCompatVideo(selectedItem.width, selectedItem.height)
+                    ? `兼容预览 · 下载为原画 ${selectedItem.width}×${selectedItem.height}`
+                    : null
+                }
               />
             )
           ) : (
@@ -1971,12 +2253,12 @@ export const QuickCreateView: React.FC = () => {
             >
               {history.map((item) => {
                 const active = item.id === selectedItem?.id
-                const thumb =
-                  item.kind === 'image'
-                    ? buildMediaUrl(item.relPath)
-                    : item.thumbRelPath
-                      ? buildMediaUrl(item.thumbRelPath)
-                      : ''
+                const itemIsImg = item.kind === 'image' || isImagePath(item.relPath)
+                const thumb = itemIsImg
+                  ? buildMediaUrl(item.relPath)
+                  : item.thumbRelPath
+                    ? buildMediaUrl(item.thumbRelPath)
+                    : ''
                 return (
                   <button
                     key={item.id}

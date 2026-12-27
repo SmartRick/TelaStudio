@@ -61,6 +61,29 @@ export function buildMediaUrl(relPath: string | null | undefined): string {
   return `${mediaBaseUrl}/media?token=${encodeURIComponent(mediaToken)}&path=${encodeURIComponent(norm)}`
 }
 
+/** 判断视频分辨率是否超出浏览器 H.264 硬件解码安全范围（如 4096×7168 等超分竖屏/8K 视频） */
+export function needsBrowserCompatVideo(
+  width?: number | null,
+  height?: number | null
+): boolean {
+  if (!width || !height) return false
+  return width > 3840 || height > 3840 || width * height > 3840 * 2304
+}
+
+/** 构造视频预览地址：超出浏览器解码上限时自动走服务端兼容预览代理，下载与导出仍使用原始无损文件 */
+export function buildVideoPreviewUrl(
+  relPath: string | null | undefined,
+  width?: number | null,
+  height?: number | null
+): string {
+  const base = buildMediaUrl(relPath)
+  if (!base) return ''
+  if (needsBrowserCompatVideo(width, height)) {
+    return `${base}&compat=1`
+  }
+  return base
+}
+
 export function buildDownloadUrl(path: string | null | undefined): string {
   if (!path || !mediaToken) return ''
   const norm = path.trim()
@@ -544,6 +567,7 @@ export const telaApi = {
   createRefmod: (name: string, refRelPaths: string[], description?: string) =>
     rpcInvoke<string>('create_refmod', { name, refRelPaths, description: description || null }),
   listRefmods: () => rpcInvoke<string[]>('list_refmods'),
+  deleteRefmod: (name: string) => rpcInvoke<void>('delete_refmod', { name }),
 
   listModelPacks: () => rpcInvoke<ModelPackInfo[]>('list_model_packs'),
   downloadModelPack: (packId: string) => rpcInvoke<void>('download_model_pack', { packId }),
@@ -589,14 +613,19 @@ export const telaApi = {
       cb
     ),
 
-  pickMediaFiles: async (kind: 'image' | 'video' | 'audio', multiple = true): Promise<string[]> => {
+  pickMediaFiles: async (
+    kind: 'image' | 'video' | 'audio' | 'visual',
+    multiple = true
+  ): Promise<string[]> => {
     if (!isTauriRuntime()) {
       const accept =
         kind === 'image'
           ? '.png,.jpg,.jpeg,.webp,.bmp,image/*'
           : kind === 'video'
             ? '.mp4,.mov,.mkv,.webm,.avi,video/*'
-            : '.wav,.mp3,.flac,.aac,.m4a,.ogg,audio/*'
+            : kind === 'visual'
+              ? '.mp4,.mov,.mkv,.webm,.avi,.png,.jpg,.jpeg,.webp,.bmp,video/*,image/*'
+              : '.wav,.mp3,.flac,.aac,.m4a,.ogg,audio/*'
       return pickAndUploadBrowserFiles(accept, multiple)
     }
     const filters =
@@ -604,7 +633,14 @@ export const telaApi = {
         ? [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }]
         : kind === 'video'
           ? [{ name: '视频', extensions: ['mp4', 'mov', 'mkv', 'webm', 'avi'] }]
-          : [{ name: '音频', extensions: ['wav', 'mp3', 'flac', 'aac', 'm4a', 'ogg'] }]
+          : kind === 'visual'
+            ? [
+                {
+                  name: '视频或图片',
+                  extensions: ['mp4', 'mov', 'mkv', 'webm', 'avi', 'png', 'jpg', 'jpeg', 'webp', 'bmp']
+                }
+              ]
+            : [{ name: '音频', extensions: ['wav', 'mp3', 'flac', 'aac', 'm4a', 'ogg'] }]
     const res = await tauriOpen({ multiple, filters })
     if (!res) return []
     return Array.isArray(res) ? res : [res]
@@ -691,8 +727,17 @@ export const telaApi = {
     rpcInvoke<QuickOutputItem>('quick_run_video', { request }),
   quickRunImage: (request: QuickImageRequest) =>
     rpcInvoke<QuickOutputItem>('quick_run_image', { request }),
-  quickUpscaleVideo: (sourcePath: string, upscaler: string) =>
-    rpcInvoke<QuickOutputItem>('quick_upscale_video', { sourcePath, upscaler }),
+  quickUpscaleVideo: (
+    sourcePath: string,
+    upscaler: string,
+    options?: { prompt?: string | null; denoise?: number | null }
+  ) =>
+    rpcInvoke<QuickOutputItem>('quick_upscale_video', {
+      sourcePath,
+      upscaler,
+      prompt: options?.prompt ?? null,
+      denoise: options?.denoise ?? null
+    }),
   promoteQuickToProject: (itemId: string) =>
     rpcInvoke<DirectorProject>('promote_quick_to_project', { itemId }),
 

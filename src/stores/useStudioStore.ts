@@ -788,7 +788,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         dirty: false
       })
       await get().refreshEngineStatus()
-      get().pushToast('success', '2x 超清放大完成')
+      get().pushToast('success', upscaler === 'relayvsr-x4' ? '4x 超清放大完成' : '2x 超清放大完成')
     } catch (err) {
       const msg = String(err)
       if (!msg.includes('已取消')) {

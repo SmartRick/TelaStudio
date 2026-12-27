@@ -110,6 +110,10 @@ pub struct ModelInventory {
     pub default_codecopsd: Option<String>,
     #[serde(default)]
     pub default_latent_upscaler_3d: Option<String>,
+    #[serde(default)]
+    pub default_taomate_adapter: Option<String>,
+    #[serde(default)]
+    pub default_taomate_upsampler: Option<String>,
     pub video_ready: bool,
     pub missing_for_video: Vec<String>,
 }
@@ -479,12 +483,12 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
 
     let default_latent_upscaler_3d = pick_best(&upscalers, &["minimax_h3_latent_upscaler_3d", "latent_upscaler_3d"]);
     let has_latent_upscaler_3d = default_latent_upscaler_3d.is_some();
-    let has_taomate_refvsr = upscalers
-        .iter()
-        .any(|m| m.to_ascii_lowercase().contains("taomate_refvsr"))
-        && loras
-            .iter()
-            .any(|m| m.to_ascii_lowercase().contains("taomate_refvsr"));
+    let default_taomate_adapter = pick_best(&loras, &["taomate_refvsr_adapter", "taomate_refvsr"]);
+    let default_taomate_upsampler =
+        pick_best(&upscalers, &["taomate_refvsr_upsampler", "taomate_refvsr"]);
+    let has_taomate_refvsr = default_taomate_adapter.is_some()
+        && default_taomate_upsampler.is_some()
+        && (default_ref2va.is_some() || default_fl2va.is_some());
 
     let has_text_encoder = text_encoders
         .iter()
@@ -626,6 +630,8 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         default_pih3_2step,
         default_codecopsd,
         default_latent_upscaler_3d,
+        default_taomate_adapter,
+        default_taomate_upsampler,
         video_ready,
         missing_for_video: missing,
     }
@@ -701,6 +707,15 @@ pub fn validate_upscaler_ready(inv: &ModelInventory, upscaler: &str) -> AppResul
 
     if base == "none" || base == "off" {
         return Err(AppError::msg("请选择一个可用的超清放大引擎"));
+    }
+
+    if base == "taomate_refvsr" || base == "taomate-refvsr" {
+        if !inv.has_taomate_refvsr {
+            return Err(AppError::msg(
+                "未检测到完整的 TaoMate-RefVSR 引导超分模型（需同时安装 adapter LoRA、upsampler 权重与 H3 视频主模型），请前往「模型中心」补齐后再试。",
+            ));
+        }
+        return Ok("taomate_refvsr".to_string());
     }
 
     if base.starts_with("relayvsr") {
@@ -905,6 +920,8 @@ mod tests {
             default_pih3_2step: None,
             default_codecopsd: None,
             default_latent_upscaler_3d: None,
+            default_taomate_adapter: None,
+            default_taomate_upsampler: None,
             video_ready: false,
             missing_for_video: vec![],
         }
@@ -923,6 +940,14 @@ mod tests {
         let err = validate_upscaler_ready(&inv, "seedvr2").unwrap_err().to_string();
         assert!(err.contains("SeedVR2"));
         assert!(err.contains("RelayVSR 2x"));
+
+        // TaoMate-RefVSR requires adapter + upsampler + video model
+        assert!(validate_upscaler_ready(&inv, "taomate_refvsr").is_err());
+        inv.has_taomate_refvsr = true;
+        assert_eq!(
+            validate_upscaler_ready(&inv, "taomate_refvsr").unwrap(),
+            "taomate_refvsr"
+        );
     }
 
     #[test]

@@ -10,10 +10,10 @@ pub const MCP_DEFAULT_PROTOCOL: &str = "2025-06-18";
 pub const MCP_INSTRUCTIONS: &str = "\
 TELA Studio 全功能 MCP 服务端（支持本地桌面端与云端 WebUI 同端口 /mcp，基于 sfumato-ai/tela 裸机 CUDA 推理引擎）。
 核心能力覆盖全客户端五大领域：
-1. 系统、模型、配置与存储维护：观测 GPU / 显存 / 引擎运行态与全部已装模型能力（MiniMax-H3 Ref2VA/FL2VA、FastH3-OmniRef 8步、AnyFlow 2.0 4步、π-H3 1.5 DWD 4/2步、Viggle Remake Swap/Edit、ControlNet-Union v2、H3 Latent 3D 2x 潜空间超分、CodecOPSD、Ideogram 4.6 / H3-Image 16MP、RelayVSR 2x/4x、SeedVR2 3B/7B、Video VAE FP16），读写显存/量化/解码精度配置，启停与释放显存，排查磁盘占用并清理缓存。
-2. 快速创作工作坊：无需新建工程即可直接执行快速生视频（最长支持 30 秒单镜，>15 秒自动滑窗长镜；支持文生/首尾帧/全能参考、FastH3/AnyFlow2/π-H3 极速引擎与潜空间 3D 精修）、快速静帧生图与修图（H3-Image / Ideogram 4.6）、独立 2x/4x 视频超清放大，并可一键转为导演台项目。
+1. 系统、模型、配置与存储维护：观测 GPU / 显存 / 引擎运行态与全部已装模型能力（MiniMax-H3 Ref2VA/FL2VA、FastH3-OmniRef 8步、AnyFlow 2.0 4步、π-H3 1.5 DWD 4/2步、Viggle Remake Swap/Edit、ControlNet-Union v2、H3 Latent 3D 2x 潜空间超分、TaoMate-RefVSR 引导潜空间精修、CodecOPSD、Ideogram 4.6 多图编辑 / H3-Image 16MP、RelayVSR 2x/4x、SeedVR2 3B/7B、Video VAE FP16），读写显存/量化/解码精度配置，启停与释放显存，排查磁盘占用并清理缓存。
+2. 快速创作工作坊：无需新建工程即可直接执行快速生视频（最长支持 30 秒单镜，>15 秒自动滑窗长镜；支持文生/首尾帧/全能参考、FastH3/AnyFlow2/π-H3 极速引擎、潜空间 3D 精修与 CodecOPSD 压缩令牌）、快速静帧生图与修图（H3-Image 最高 16MP / Ideogram 4.6 支持多参考图编辑与背景锁定）、独立 2x/4x 视频与静帧图片超清放大（含 TaoMate-RefVSR 提示词引导潜空间超分），并可一键转为导演台项目。
 3. 全客户端生成历史与资源库：检索所有来源（快速创作、导演分镜、工作坊、超清、导出、MCP）的历史记录与完整生成参数，检索全量媒体资产库并支持视觉抽帧审片与 FFmpeg 智能切镜检测。
-4. 导演台全链路编排：新建/复制/修改/删除工程、管理剧组共享资产池与源视频时间轴（set_source_video）、制作 RefMod 角色固定卡、编排分镜轨道（支持 Viggle Remake Swap/Edit + 关键帧定锚、ControlNet 结构控制、无损配音 dubMode、局部蒙版与人脸修复、30 秒滑窗长镜）、管理 Take 版本、编排多轨音频、零成本静态预检、单镜/批量渲染、2x/4x 超分与多轨混音导出。
+4. 导演台全链路编排：新建/复制/修改/删除工程、管理剧组共享资产池与源视频时间轴（set_source_video）、制作与删除 RefMod 角色固定卡（tela_create_refmod / tela_delete_refmod）、编排分镜轨道（支持 Viggle Remake Swap/Edit + 关键帧定锚、ControlNet 结构控制与作用区间、无损配音 dubMode、参考图分辨率 refImageSize、局部蒙版与人脸修复、30 秒滑窗长镜）、管理 Take 版本、编排多轨音频、零成本静态预检、单镜/批量渲染、2x/4x 超分与多轨混音导出。
 5. 云端防超时异步任务：所有耗时 GPU/FFmpeg 工具均支持传入 `async: true` 立即返回 `taskId`，配合 `tela_get_task_status` 轮询进度与结果，彻底避免云端 HTTPS 反代 504 网关超时；所有 GPU 任务服务端自动串行互斥，不会互相抢占或中断。
 
 导演分镜核心准则（编写分镜前请优先读取资源 tela://director/prompt-guide 与 tela://director/guide）：
@@ -25,15 +25,15 @@ TELA Studio 全功能 MCP 服务端（支持本地桌面端与云端 WebUI 同�
 pub const DIRECTOR_GUIDE_MARKDOWN: &str = r#"# TELA Studio 视频导演台 AI 编排实操手册
 
 ## 1. 标准作业流
-1. **环境探测**：调用 `tela_get_system_status` 查看 GPU 型号、显存、TELA 引擎运行状态、全部已装模型能力（Ref2VA / FL2VA / FastH3 / Viggle Remake Swap&Edit / ControlNet-Union v2 / AnyFlow 2.0 / π-H3 1.5 DWD / CodecOPSD / Latent 3D / H3-Image / Ideogram 4.6 / RelayVSR 2x&4x / SeedVR2 3B&7B / Video VAE FP16）与工程列表。
+1. **环境探测**：调用 `tela_get_system_status` 查看 GPU 型号、显存、TELA 引擎运行状态、全部已装模型能力（Ref2VA / FL2VA / FastH3 / Viggle Remake Swap&Edit / ControlNet-Union v2 / AnyFlow 2.0 / π-H3 1.5 DWD / CodecOPSD / Latent 3D / TaoMate-RefVSR / H3-Image 16MP / Ideogram 4.6 / RelayVSR 2x&4x / SeedVR2 3B&7B / Video VAE FP16）与工程列表。
 2. **阅读导演规范**：写分镜前读取 `tela://director/prompt-guide`，确认中文导演五段式、`<d>` 原生对白与 `commonPrompt` 隔离规则。
 3. **准备视觉资产**：
    - 如已有工程，先用 `tela_director_get_project` 查看共享资产池、源视频时间轴与分镜，并用 `tela_inspect_media` 亲眼查看现有角色/场景原图画风。
-   - 若缺角色图或场景图，可直接调用 `tela_generate_workshop_image`（支持 `model="ideogram"` / `"h3_image"`、`snapback`、蒙版重绘与远程 `mediaUrl`），并传 `addToSharedAlias` 一步注册到项目公共资产池。
-   - 若有本机或远程素材（图片/视频/音频），调用 `tela_director_manage_assets(action="add", localPath/mediaUrl/relPath, alias="...")` 导入；若要进行视频重绘、Viggle Remake 或无损配音，请先调用 `tela_director_manage_assets(action="set_source_video", ...)` 导入源视频。
+   - 若缺角色图或场景图，可直接调用 `tela_generate_workshop_image`（支持 `model="ideogram"` / `"h3_image"`、`refRelPaths` 多图参考、最高 16MP、`snapback`、蒙版重绘与远程 `mediaUrl`），并传 `addToSharedAlias` 一步注册到项目公共资产池。
+   - 若有本机或远程素材（图片/视频/音频），调用 `tela_director_manage_assets(action="add", localPath/mediaUrl/relPath, alias="...")` 导入；若要进行视频重绘、Viggle Remake 或无损配音，请先调用 `tela_director_manage_assets(action="set_source_video", ...)` 导入源视频；角色固定卡可通过 `tela_create_refmod` / `tela_delete_refmod` 创建与删除。
 4. **编排轨道与高级模型**：
    - 用 `tela_director_update_project` 设置画幅比例、预设档位（`turbo_draft` / `spectral_fast` / `standard` / `master_vsr`）、极速加速引擎（`turboEngine`: `auto`/`anyflow2`/`pih3_4step`/`pih3_2step`/`fasth3`）、潜空间超分（`latentUpscaler`: `none`/`h3_3d`）、像素超分（`upscaler`: `none`/`relayvsr`/`relayvsr-x4`/`seedvr2`/`seedvr2-7b`）、`codecOpsd` 与纯净 `commonPrompt`。
-   - 用 `tela_director_arrange_shots` 执行 `replace_all` / `add` / `update` / `batch_update` / `reorder` / `remove`。单镜时长支持 `0.5–30` 秒（超过 15 秒自动开启滑窗长镜恒定显存）；支持 `remakeEnabled`/`remakeMode`（`swap`/`edit`）/`remakePins`、`controlRelPath`/`controlStrength`/`controlStart`/`controlEnd`、`dubMode`、`sourceStartSec`/`sourceEndSec`、`maskRelPath`/`facefix` 等全部高级字段。
+   - 用 `tela_director_arrange_shots` 执行 `replace_all` / `add` / `update` / `batch_update` / `reorder` / `remove`。单镜时长支持 `0.5–30` 秒（超过 15 秒自动开启滑窗长镜恒定显存）；支持 `remakeEnabled`/`remakeMode`（`swap`/`edit`）/`remakePins`、`controlRelPath`/`controlStrength`/`controlStart`/`controlEnd`、`dubMode`、`refImageSize`（`match`/`max`/`1024`/`1280`/`1536`）、`sourceStartSec`/`sourceEndSec`、`maskRelPath`/`facefix` 等全部高级字段。
 5. **预检、异步渲染与抽帧审片**：
    - 渲染前务必调用 `tela_director_validate_project` 执行零成本静态预检（检查空提示词、悬空标签、残留 `@`、文件缺失、ControlNet/Remake/Dub/超分互斥冲突、对白语速与 17k+5 帧对齐）。
    - 云端环境渲染或超分耗时较长（30–240 秒），强烈建议在 `tela_director_render_shot` / `tela_quick_run_video` / `tela_director_upscale_take` / `tela_quick_upscale_video` / `tela_director_export_movie` 时传入 `async: true` 立即获取 `taskId`，随后轮询 `tela_get_task_status` 等待完成，避免反代 504 超时。

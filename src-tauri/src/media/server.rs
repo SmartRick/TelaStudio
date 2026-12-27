@@ -1,9 +1,11 @@
 //! 本地 loopback 流式媒体 HTTP 服务：
 //! 完整支持 HTTP 206 Partial Content (Range) 秒拖 MP4，彻底告别 base64 与全量读盘。
 
+use std::collections::HashMap;
 use std::io::SeekFrom;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -14,19 +16,27 @@ use axum::Router;
 use rand::distributions::Alphanumeric;
 use rand::Rng;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::{AppError, AppResult};
 use crate::paths::AppPaths;
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 #[derive(Clone)]
 struct MediaServerState {
     root_dir: PathBuf,
+    ffmpeg_bin: PathBuf,
     token: String,
+    transcode_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +49,8 @@ pub struct LocalMediaServer {
 struct MediaQuery {
     token: String,
     path: String,
+    #[serde(default)]
+    compat: Option<u8>,
 }
 
 impl LocalMediaServer {
@@ -47,9 +59,23 @@ impl LocalMediaServer {
         Self { base_url, token }
     }
 
-    /// 构建可复用的 Axum `/media` 子路由（支持 HTTP 206 Range 流式播放）
+    /// 构建可复用的 Axum `/media` 子路由（支持 HTTP 206 Range 流式播放与超大视频兼容预览代理）
     pub fn build_router(root_dir: PathBuf, token: String) -> Router {
-        let state = Arc::new(MediaServerState { root_dir, token });
+        let ffmpeg_bin = detect_ffmpeg_bin(&root_dir);
+        Self::build_router_with_ffmpeg(root_dir, ffmpeg_bin, token)
+    }
+
+    pub fn build_router_with_ffmpeg(
+        root_dir: PathBuf,
+        ffmpeg_bin: PathBuf,
+        token: String,
+    ) -> Router {
+        let state = Arc::new(MediaServerState {
+            root_dir,
+            ffmpeg_bin,
+            token,
+            transcode_locks: Arc::new(Mutex::new(HashMap::new())),
+        });
         let cors = CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(Any)
@@ -73,7 +99,11 @@ impl LocalMediaServer {
         let addr = listener.local_addr()?;
         let base_url = format!("http://127.0.0.1:{}", addr.port());
 
-        let app = Self::build_router(paths.root_dir.clone(), token.clone());
+        let app = Self::build_router_with_ffmpeg(
+            paths.root_dir.clone(),
+            paths.ffmpeg_bin.clone(),
+            token.clone(),
+        );
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -120,7 +150,22 @@ async fn serve_media_file(
     }
 
     let full_path = state.root_dir.join(&cleaned);
-    let mut file = match File::open(&full_path).await {
+    let orig_meta = match tokio::fs::metadata(&full_path).await {
+        Ok(m) if m.is_file() => m,
+        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+
+    // 当请求 `compat=1` 且为视频时，生成并缓存浏览器硬件解码兼容的 H.264 High@L5.1 + faststart 预览代理
+    // （解决 4K/8K 如 4096×7168 超出 Chromium H.264 4096px 限制导致的黑屏或不同步；原始高分文件丝毫不动）
+    let serve_path = if q.compat.unwrap_or(0) != 0 && is_video_path(&full_path) {
+        ensure_compat_video_preview(&state, &cleaned, &full_path, &orig_meta)
+            .await
+            .unwrap_or_else(|| full_path.clone())
+    } else {
+        full_path.clone()
+    };
+
+    let mut file = match File::open(&serve_path).await {
         Ok(f) => f,
         Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
@@ -130,7 +175,7 @@ async fn serve_media_file(
     };
 
     let file_size = meta.len();
-    let mime = mime_guess::from_path(&full_path)
+    let mime = mime_guess::from_path(&serve_path)
         .first_or_octet_stream()
         .essence_str()
         .to_string();
@@ -213,4 +258,143 @@ fn parse_byte_range(range: &str, file_size: u64) -> Option<(u64, u64)> {
         return None;
     }
     Some((start, end))
+}
+
+fn detect_ffmpeg_bin(root_dir: &Path) -> PathBuf {
+    if let Ok(env_bin) = std::env::var("TELA_FFMPEG") {
+        let p = PathBuf::from(env_bin.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let bundled = root_dir.join("runtime").join("ffmpeg").join("ffmpeg.exe");
+        if bundled.is_file() {
+            return bundled;
+        }
+        return PathBuf::from("ffmpeg.exe");
+    }
+    #[cfg(not(windows))]
+    {
+        let bundled = root_dir.join("runtime").join("ffmpeg").join("ffmpeg");
+        if bundled.is_file() {
+            return bundled;
+        }
+        let sys = PathBuf::from("/usr/bin/ffmpeg");
+        if sys.is_file() {
+            return sys;
+        }
+        PathBuf::from("ffmpeg")
+    }
+}
+
+fn is_video_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v")
+    )
+}
+
+/// 按内容标识（相对路径 + 体积 + 修改时间）将超分 4K/8K 视频流式转码为浏览器 100% 兼容预览件（落盘缓存，零 base64）
+async fn ensure_compat_video_preview(
+    state: &MediaServerState,
+    rel_path: &str,
+    src_path: &Path,
+    meta: &std::fs::Metadata,
+) -> Option<PathBuf> {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(rel_path.as_bytes());
+    hasher.update(b":");
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(mtime.to_le_bytes());
+    let hash_hex = hex::encode(hasher.finalize());
+    let key = &hash_hex[..16];
+
+    let cache_dir = state.root_dir.join("data").join("cache").join("web_preview");
+    let dst_path = cache_dir.join(format!("pv_{key}.mp4"));
+    if dst_path.is_file() {
+        return Some(dst_path);
+    }
+
+    let file_lock = {
+        let mut map = state.transcode_locks.lock().await;
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _guard = file_lock.lock().await;
+    if dst_path.is_file() {
+        return Some(dst_path);
+    }
+
+    if tokio::fs::create_dir_all(&cache_dir).await.is_err() {
+        return None;
+    }
+
+    let tmp_path = cache_dir.join(format!("pv_{key}.tmp.mp4"));
+    let mut cmd = Command::new(&state.ffmpeg_bin);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+    ])
+    .arg(src_path)
+    .args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        "scale='min(2560,iw)':'min(2560,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18",
+        "-profile:v",
+        "high",
+        "-level:v",
+        "5.1",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+    ])
+    .arg(&tmp_path);
+
+    let status = match cmd.status().await {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return None;
+        }
+    };
+    if !status.success() || !tmp_path.is_file() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return None;
+    }
+    if tokio::fs::rename(&tmp_path, &dst_path).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return None;
+    }
+    Some(dst_path)
 }

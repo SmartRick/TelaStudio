@@ -97,6 +97,9 @@ pub struct QuickVideoRequest {
     /// 潜空间 3D 2x 精修开关（需已安装 minimax_h3_latent_upscaler_3d）
     #[serde(default)]
     pub latent_upscale: Option<bool>,
+    /// CodecOPSD 参考视频词元压缩加速开关（仅全能参考带视频且 ≤15s 时生效）
+    #[serde(default)]
+    pub codec_opsd: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,6 +112,9 @@ pub struct QuickImageRequest {
     pub megapixels: f64,
     #[serde(default)]
     pub source_image_path: Option<String>,
+    /// 多图参考路径（支持 Ideogram 4.6 多参考图融合与修图）
+    #[serde(default)]
+    pub ref_image_paths: Vec<String>,
     #[serde(default)]
     pub snapback: Option<bool>,
     #[serde(default)]
@@ -271,6 +277,22 @@ pub fn stage_quick_input(paths: &AppPaths, source_path: &str) -> AppResult<Strin
         .ok_or_else(|| AppError::msg("计算暂存参考素材相对路径失败"))
 }
 
+fn is_image_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn is_image_rel_path(rel: &str) -> bool {
+    is_image_file_path(Path::new(rel.trim()))
+}
+
 struct QuickHistoryCtx {
     task_kind: String,
     aspect_ratio: Option<String>,
@@ -281,6 +303,11 @@ struct QuickHistoryCtx {
     ref_video_rels: Vec<String>,
     ref_audio_rels: Vec<String>,
     upscaler: Option<String>,
+    turbo_engine: Option<String>,
+    latent_upscale: Option<bool>,
+    codec_opsd: Option<bool>,
+    upscale_prompt: Option<String>,
+    upscale_denoise: Option<f64>,
     history_source: String,
 }
 
@@ -506,16 +533,21 @@ pub async fn run_quick_video_with_source(
 
     let use_branch_lora = is_4bit_model(&model, &cfg.quant_profile);
     let has_keyframes = first_frame_rel.is_some() || last_frame_rel.is_some();
+    let has_ref_videos = !ref_video_rels.is_empty();
+    let want_latent = req.latent_upscale.unwrap_or(false);
+    let want_codec_opsd = req.codec_opsd.unwrap_or(false);
     let active_upscaler = apply_quick_video_preset_options(
         obj,
         &req.preset,
         turbo_engine,
-        req.latent_upscale.unwrap_or(false),
+        want_latent,
+        want_codec_opsd,
         frames,
         is_ref2va,
         is_fasth3,
         use_branch_lora,
         has_keyframes,
+        has_ref_videos,
         &inv,
     )?;
 
@@ -545,6 +577,11 @@ pub async fn run_quick_video_with_source(
             ref_video_rels,
             ref_audio_rels,
             upscaler: active_upscaler,
+            turbo_engine: Some(turbo_engine.to_string()),
+            latent_upscale: Some(want_latent),
+            codec_opsd: Some(want_codec_opsd),
+            upscale_prompt: None,
+            upscale_denoise: None,
             history_source: history_source.into(),
         },
     )
@@ -561,6 +598,8 @@ pub async fn run_quick_upscale(
     cfg: &AppConfig,
     source_path: &str,
     upscaler: &str,
+    prompt: Option<&str>,
+    denoise: Option<f64>,
 ) -> AppResult<QuickOutputItem> {
     run_quick_upscale_with_source(
         app,
@@ -571,6 +610,8 @@ pub async fn run_quick_upscale(
         cfg,
         source_path,
         upscaler,
+        prompt,
+        denoise,
         "quick_lab",
     )
     .await
@@ -586,12 +627,21 @@ pub async fn run_quick_upscale_with_source(
     cfg: &AppConfig,
     source_path: &str,
     upscaler: &str,
+    prompt: Option<&str>,
+    denoise: Option<f64>,
     history_source: &str,
 ) -> AppResult<QuickOutputItem> {
     let src_abs = resolve_input_path(paths, source_path)?;
+    let is_still_image = is_image_file_path(&src_abs);
     // 先校验目标超分引擎及配套 VAE 是否完整安装，避免复制大文件或触发服务端误报 prompt 缺失
     let inv = scan_model_inventory(paths, cfg);
     let up_name = validate_upscaler_ready(&inv, upscaler)?;
+
+    if up_name == "taomate_refvsr" && is_still_image {
+        return Err(AppError::msg(
+            "TaoMate-RefVSR 为视频潜空间引导超分引擎，静图超清放大请选择 RelayVSR 或 SeedVR2",
+        ));
+    }
 
     // 拷贝一份轻量副本到 outputs/quick/sources 以便在前端 A/B 卷帘对比；若提交/渲染失败立即回收
     let src_dir = quick_dir(paths).join("sources");
@@ -600,28 +650,352 @@ pub async fn run_quick_upscale_with_source(
     let ext = src_abs
         .extension()
         .and_then(|s| s.to_str())
-        .unwrap_or("mp4");
+        .unwrap_or(if is_still_image { "png" } else { "mp4" });
     let copied_src = src_dir.join(format!("src_{uid}.{ext}"));
     fs::copy(&src_abs, &copied_src)?;
     paths.cleanup_uploaded_temp_file(&src_abs);
     let src_rel = paths.to_rel_path(&copied_src);
 
+    let file_label = src_abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(if is_still_image { "本地图片" } else { "本地视频" })
+        .to_string();
+    let scale_label = if up_name.to_ascii_lowercase().contains("x4") {
+        "4x"
+    } else if up_name == "taomate_refvsr" {
+        "RefVSR 2x"
+    } else {
+        "2x"
+    };
+
+    // 分支 A：静图超清放大（RelayVSR 2x/4x / SeedVR2 3B/7B 原生直出 PNG）
+    if is_still_image {
+        let submitted_at = now_ms();
+        let started = Instant::now();
+        let item_id = format!("qu_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let img_dir = quick_dir(paths).join("images");
+        tokio::fs::create_dir_all(&img_dir).await?;
+        let out_png = img_dir.join(format!("{item_id}.png"));
+        let prompt_label = format!("{scale_label} 图片超清 · {file_label}");
+        let shot_title = format!("图片 {scale_label} 超清");
+
+        let body = json!({
+            "refs": [copied_src.to_string_lossy().to_string()],
+            "upscaler": up_name,
+            "options": []
+        });
+
+        let _gpu_guard = controller
+            .acquire_gpu(format!("快速静图 {scale_label} 超清"))
+            .await;
+        let _ = app.emit(
+            "tela://job-progress",
+            JobProgressEvent {
+                job_id: item_id.clone(),
+                project_id: "quick_lab".into(),
+                shot_id: "quick_lab".into(),
+                shot_title: shot_title.clone(),
+                status: "in_progress".into(),
+                progress: 12,
+                phase_label: format!("正在执行图片 {scale_label} 超清放大…"),
+                elapsed_s: 0.0,
+                preview_url: None,
+                preview_seq: 0,
+                error: None,
+            },
+        );
+
+        let cli_res = run_tela_cli_render(
+            Some(app),
+            paths,
+            supervisor,
+            Some(controller),
+            cfg,
+            &body,
+            &out_png,
+            true,
+            &item_id,
+            "quick_lab",
+            "quick_lab",
+            &shot_title,
+        )
+        .await;
+        let wall_ms = match cli_res {
+            Ok(ms) => ms,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&out_png).await;
+                let _ = fs::remove_file(&copied_src);
+                let msg = err.to_string();
+                let is_cancel = msg.contains("已取消");
+                let _ = history::record_generation(
+                    Some(app),
+                    paths,
+                    GenerationRecord {
+                        id: history::new_record_id(),
+                        source: history_source.into(),
+                        source_label: history::source_label_for(history_source).into(),
+                        media_kind: "image".into(),
+                        task_kind: "upscale".into(),
+                        task_label: history::task_label_for("upscale").into(),
+                        status: if is_cancel { "cancelled" } else { "failed" }.into(),
+                        submitted_at,
+                        finished_at: now_ms(),
+                        duration_ms: started.elapsed().as_millis() as i64,
+                        project_id: None,
+                        project_title: None,
+                        shot_id: None,
+                        shot_title: None,
+                        take_id: None,
+                        quick_item_id: None,
+                        prompt: prompt_label,
+                        negative_prompt: None,
+                        model: Some(up_name.clone()),
+                        preset: Some(format!("upscale:{up_name}")),
+                        aspect_ratio: None,
+                        width: None,
+                        height: None,
+                        media_duration_sec: None,
+                        fps: None,
+                        frames: Some(1),
+                        steps: None,
+                        cfg: None,
+                        sampler: None,
+                        seed: None,
+                        audio_mode: None,
+                        upscaler: Some(up_name),
+                        ref_mode: None,
+                        first_frame_rel: None,
+                        last_frame_rel: None,
+                        ref_image_rels: Vec::new(),
+                        ref_video_rels: Vec::new(),
+                        ref_audio_rels: Vec::new(),
+                        source_rel_path: None,
+                        output_rel_path: None,
+                        output_abs_path: None,
+                        thumb_rel_path: None,
+                        file_size_bytes: None,
+                        execution_path: Some("cli_image_upscale".into()),
+                        error: if is_cancel { None } else { Some(msg.clone()) },
+                        extra_params: json!({
+                            "vramBudget": cfg.vram_budget,
+                            "quantProfile": cfg.quant_profile,
+                        }),
+                    },
+                );
+                let _ = app.emit(
+                    "tela://job-progress",
+                    JobProgressEvent {
+                        job_id: item_id,
+                        project_id: "quick_lab".into(),
+                        shot_id: "quick_lab".into(),
+                        shot_title,
+                        status: if is_cancel { "cancelled" } else { "failed" }.into(),
+                        progress: 0,
+                        phase_label: if is_cancel { "已停止生成" } else { "超清放大失败" }.into(),
+                        elapsed_s: started.elapsed().as_secs_f64(),
+                        preview_url: None,
+                        preview_seq: 0,
+                        error: if is_cancel { None } else { Some(msg) },
+                    },
+                );
+                return Err(err);
+            }
+        };
+
+        let probed = ffmpeg::probe_video(paths, &out_png).await.ok();
+        let rel_path = paths
+            .to_rel_path(&out_png)
+            .ok_or_else(|| AppError::msg("计算超清图片路径失败"))?;
+        let item = push_history_item(
+            paths,
+            QuickOutputItem {
+                id: item_id.clone(),
+                kind: "upscale".into(),
+                prompt: prompt_label.clone(),
+                rel_path: rel_path.clone(),
+                thumb_rel_path: None,
+                source_rel_path: src_rel.clone(),
+                width: probed.as_ref().map(|p| p.width),
+                height: probed.as_ref().map(|p| p.height),
+                duration_sec: None,
+                preset: Some(format!("upscale:{up_name}")),
+                model: Some(up_name.clone()),
+                seed: None,
+                wall_ms: Some(wall_ms),
+                created_at: now_ms(),
+            },
+        )?;
+        let _ = history::record_generation(
+            Some(app),
+            paths,
+            GenerationRecord {
+                id: history::new_record_id(),
+                source: history_source.into(),
+                source_label: history::source_label_for(history_source).into(),
+                media_kind: "image".into(),
+                task_kind: "upscale".into(),
+                task_label: history::task_label_for("upscale").into(),
+                status: "succeeded".into(),
+                submitted_at,
+                finished_at: now_ms(),
+                duration_ms: wall_ms.round().max(0.0) as i64,
+                project_id: None,
+                project_title: None,
+                shot_id: None,
+                shot_title: None,
+                take_id: None,
+                quick_item_id: Some(item_id.clone()),
+                prompt: prompt_label,
+                negative_prompt: None,
+                model: Some(up_name.clone()),
+                preset: Some(format!("upscale:{up_name}")),
+                aspect_ratio: None,
+                width: probed.as_ref().map(|p| p.width),
+                height: probed.as_ref().map(|p| p.height),
+                media_duration_sec: None,
+                fps: None,
+                frames: Some(1),
+                steps: None,
+                cfg: None,
+                sampler: None,
+                seed: None,
+                audio_mode: None,
+                upscaler: Some(up_name.clone()),
+                ref_mode: None,
+                first_frame_rel: None,
+                last_frame_rel: None,
+                ref_image_rels: Vec::new(),
+                ref_video_rels: Vec::new(),
+                ref_audio_rels: Vec::new(),
+                source_rel_path: src_rel,
+                output_rel_path: Some(rel_path),
+                output_abs_path: None,
+                thumb_rel_path: None,
+                file_size_bytes: history::file_size_of_path(&out_png),
+                execution_path: Some("cli_image_upscale".into()),
+                error: None,
+                extra_params: json!({
+                    "upscaler": up_name,
+                    "vramBudget": cfg.vram_budget,
+                    "quantProfile": cfg.quant_profile,
+                }),
+            },
+        );
+        let _ = app.emit(
+            "tela://job-progress",
+            JobProgressEvent {
+                job_id: item_id,
+                project_id: "quick_lab".into(),
+                shot_id: "quick_lab".into(),
+                shot_title,
+                status: "completed".into(),
+                progress: 100,
+                phase_label: "图片超清完成".into(),
+                elapsed_s: wall_ms / 1000.0,
+                preview_url: None,
+                preview_seq: 0,
+                error: None,
+            },
+        );
+        return Ok(item);
+    }
+
+    // 分支 B：TaoMate-RefVSR 提示词引导潜空间 2x 视频超分
+    if up_name == "taomate_refvsr" {
+        let base_model = inv
+            .default_ref2va
+            .clone()
+            .or_else(|| inv.default_fl2va.clone())
+            .ok_or_else(|| AppError::msg("TaoMate-RefVSR 需要已安装 MiniMax-H3 视频主模型"))?;
+        let adapter = inv
+            .default_taomate_adapter
+            .clone()
+            .ok_or_else(|| AppError::msg("未找到 taomate_refvsr_adapter LoRA 权重"))?;
+        let upsampler_file = inv
+            .default_taomate_upsampler
+            .clone()
+            .ok_or_else(|| AppError::msg("未找到 taomate_refvsr_upsampler 权重"))?;
+        let probed = ffmpeg::probe_video(paths, &copied_src).await.ok();
+        let (src_w, src_h, src_dur) = probed
+            .map(|p| (p.width, p.height, p.duration_sec))
+            .unwrap_or((864, 480, 5.0));
+        let bw = (((src_w.max(256) as f64) / 32.0).round() as u32 * 32).clamp(256, 1280);
+        let bh = (((src_h.max(256) as f64) / 32.0).round() as u32 * 32).clamp(256, 1280);
+        let frames = snap_minimax_frames(src_dur.clamp(0.5, 15.0), 24);
+        let eff_denoise = denoise.unwrap_or(0.5).clamp(0.15, 0.85);
+        let user_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+        let eff_prompt = user_prompt.unwrap_or("high detail, sharp textures, crisp cinematic footage");
+        let seed = (rand::random::<u32>() as i64 % 2_000_000_000) + 1;
+
+        let body = json!({
+            "model": base_model,
+            "prompt": eff_prompt,
+            "width": bw,
+            "height": bh,
+            "frames": frames,
+            "seed": seed,
+            "steps": 2,
+            "cfg": 1.0,
+            "sampler": "euler",
+            "preview": "auto",
+            "pix_fmt": "yuv420p",
+            "audio": "generate",
+            "options": [
+                format!("canvas={}", copied_src.to_string_lossy()),
+                format!("lora={adapter}:1.00:fold"),
+                format!("latent-upscaler={upsampler_file}:denoise={eff_denoise:.2}")
+            ]
+        });
+
+        let _gpu_guard = controller.acquire_gpu("TaoMate-RefVSR 引导超分").await;
+        let res = submit_quick_video_job(
+            app,
+            paths,
+            media_server,
+            supervisor,
+            controller,
+            cfg,
+            "upscale",
+            &format!("RefVSR 引导超清 · {file_label}"),
+            &body,
+            src_rel,
+            Some(seed),
+            Some("upscale:taomate_refvsr".into()),
+            Some(upsampler_file),
+            "RefVSR 引导超清",
+            QuickHistoryCtx {
+                task_kind: "upscale".into(),
+                aspect_ratio: None,
+                ref_mode: None,
+                first_frame_rel: None,
+                last_frame_rel: None,
+                ref_image_rels: Vec::new(),
+                ref_video_rels: Vec::new(),
+                ref_audio_rels: Vec::new(),
+                upscaler: Some("taomate_refvsr".into()),
+                turbo_engine: None,
+                latent_upscale: None,
+                codec_opsd: None,
+                upscale_prompt: user_prompt.map(str::to_string),
+                upscale_denoise: Some(eff_denoise),
+                history_source: history_source.into(),
+            },
+        )
+        .await;
+        if res.is_err() {
+            let _ = fs::remove_file(&copied_src);
+        }
+        return res;
+    }
+
+    // 分支 C：标准像素视频超清放大（RelayVSR 2x/4x / SeedVR2 3B/7B）
     let body = json!({
         "videos": [copied_src.to_string_lossy().to_string()],
         "options": [format!("upscaler={up_name}")],
         "pix_fmt": "yuv420p"
     });
-    let file_label = src_abs
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("本地视频")
-        .to_string();
 
-    let scale_label = if up_name.to_ascii_lowercase().contains("x4") {
-        "4x"
-    } else {
-        "2x"
-    };
     let _gpu_guard = controller
         .acquire_gpu(format!("快速 {scale_label} 超清放大"))
         .await;
@@ -650,6 +1024,11 @@ pub async fn run_quick_upscale_with_source(
             ref_video_rels: Vec::new(),
             ref_audio_rels: Vec::new(),
             upscaler: Some(up_name),
+            turbo_engine: None,
+            latent_upscale: None,
+            codec_opsd: None,
+            upscale_prompt: None,
+            upscale_denoise: None,
             history_source: history_source.into(),
         },
     )
@@ -743,6 +1122,12 @@ async fn submit_quick_video_job(
                 extra_params: json!({
                     "vramBudget": cfg.vram_budget,
                     "quantProfile": cfg.quant_profile,
+                    "turboEngine": hctx.turbo_engine,
+                    "latentUpscale": hctx.latent_upscale,
+                    "codecOpsd": hctx.codec_opsd,
+                    "upscaler": hctx.upscaler,
+                    "upscalePrompt": hctx.upscale_prompt,
+                    "upscaleDenoise": hctx.upscale_denoise,
                     "options": body.get("options").cloned().unwrap_or(Value::Null),
                 }),
             },
@@ -1143,7 +1528,7 @@ async fn submit_quick_video_job(
                 .get("audio")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
-            upscaler: hctx.upscaler,
+            upscaler: hctx.upscaler.clone(),
             ref_mode: hctx.ref_mode,
             first_frame_rel: hctx.first_frame_rel,
             last_frame_rel: hctx.last_frame_rel,
@@ -1160,6 +1545,12 @@ async fn submit_quick_video_job(
             extra_params: json!({
                 "vramBudget": cfg.vram_budget,
                 "quantProfile": cfg.quant_profile,
+                "turboEngine": hctx.turbo_engine,
+                "latentUpscale": hctx.latent_upscale,
+                "codecOpsd": hctx.codec_opsd,
+                "upscaler": hctx.upscaler,
+                "upscalePrompt": hctx.upscale_prompt,
+                "upscaleDenoise": hctx.upscale_denoise,
                 "options": body.get("options").cloned().unwrap_or(Value::Null),
             }),
         },
@@ -1222,21 +1613,16 @@ pub async fn run_quick_image_with_source(
     let selected_model = resolve_image_model(&inv, req.model.as_deref(), is_edit)
         .ok_or_else(|| AppError::msg("未找到可用的生图/视频主模型，请先在「模型中心」安装核心权重"))?;
 
-    let _gpu_guard = controller
-        .acquire_gpu(if is_edit { "快速创作修图" } else { "快速创作出图" })
-        .await;
-    let (port, api_key) = supervisor.ensure_started(cfg).await?;
-    let http = supervisor.http();
-
-    let (w, h) = compute_image_dimensions(&req.aspect_ratio, req.megapixels.clamp(0.5, 4.0), 1024, 1024);
-    let endpoint = if is_edit {
-        format!("http://127.0.0.1:{port}/v1/images/edits")
-    } else {
-        format!("http://127.0.0.1:{port}/v1/images/generations")
-    };
+    let is_h3_image = selected_model.to_ascii_lowercase().contains("h3_image")
+        || selected_model.to_ascii_lowercase().contains("h3-image");
+    let mp_cap = if is_h3_image { 16.0 } else { 4.0 };
+    let effective_mp = req.megapixels.clamp(0.5, mp_cap);
+    let (w, h) = compute_image_dimensions(&req.aspect_ratio, effective_mp, 1024, 1024);
 
     let mut source_rel_path: Option<String> = None;
     let mut copied_src_abs: Option<PathBuf> = None;
+    let mut extra_ref_abs: Vec<String> = Vec::new();
+    let mut extra_ref_rels: Vec<String> = Vec::new();
     let mut options: Vec<String> = vec!["lora=none".to_string()];
     let mut body = json!({
         "model": selected_model,
@@ -1276,7 +1662,38 @@ pub async fn run_quick_image_with_source(
             }
         }
     }
+    for rp in req
+        .ref_image_paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(6)
+    {
+        if req.source_image_path.as_deref().map(str::trim) == Some(rp) {
+            continue;
+        }
+        let abs = resolve_input_path(paths, rp)?;
+        let staged = stage_quick_input(paths, rp).ok().or_else(|| paths.to_rel_path(&abs));
+        if let Some(rel) = staged {
+            extra_ref_rels.push(rel);
+        }
+        extra_ref_abs.push(abs.to_string_lossy().to_string());
+    }
+    if !extra_ref_abs.is_empty() {
+        obj.insert("refs".into(), json!(extra_ref_abs));
+    }
     obj.insert("options".into(), json!(options));
+
+    let _gpu_guard = controller
+        .acquire_gpu(if is_edit { "快速创作修图" } else { "快速创作出图" })
+        .await;
+    let (port, api_key) = supervisor.ensure_started(cfg).await?;
+    let http = supervisor.http();
+    let endpoint = if is_edit {
+        format!("http://127.0.0.1:{port}/v1/images/edits")
+    } else {
+        format!("http://127.0.0.1:{port}/v1/images/generations")
+    };
 
     let item_id = format!("qi_{}", &Uuid::new_v4().simple().to_string()[..10]);
     let shot_title = if is_edit { "快速创作修图" } else { "快速创作出图" };
@@ -1662,7 +2079,7 @@ pub async fn run_quick_image_with_source(
             ref_mode: if is_edit { Some("edit".into()) } else { None },
             first_frame_rel: None,
             last_frame_rel: None,
-            ref_image_rels: Vec::new(),
+            ref_image_rels: extra_ref_rels,
             ref_video_rels: Vec::new(),
             ref_audio_rels: Vec::new(),
             source_rel_path,
@@ -1673,7 +2090,8 @@ pub async fn run_quick_image_with_source(
             execution_path: Some(if used_fallback { "cli_fallback" } else { "serve" }.into()),
             error: None,
             extra_params: json!({
-                "megapixels": req.megapixels,
+                "megapixels": effective_mp,
+                "imageModel": req.model,
                 "snapback": req.snapback,
                 "vramBudget": cfg.vram_budget,
                 "quantProfile": cfg.quant_profile,
@@ -1729,7 +2147,7 @@ pub fn promote_to_project(paths: &AppPaths, item_id: &str) -> AppResult<Director
 
     let mut proj = store::create_project(paths, Some(title), Some("blank"), Some(aspect))?;
 
-    if item.kind == "image" {
+    if item.kind == "image" || is_image_rel_path(&item.rel_path) {
         let (rel_asset, orig_name) =
             store::import_file_into_project(paths, &proj.id, Path::new(&src_abs), "assets")?;
         proj.shared.images.push(DirectorAsset {
@@ -1803,18 +2221,21 @@ fn apply_quick_video_preset_options(
     preset: &str,
     turbo_engine: &str,
     latent_upscale: bool,
+    codec_opsd: bool,
     frames: u32,
     is_ref2va: bool,
     is_fasth3: bool,
     use_branch_lora: bool,
     has_keyframes: bool,
+    has_ref_videos: bool,
     inv: &ModelInventory,
 ) -> AppResult<Option<String>> {
     let mut options: Vec<String> = Vec::new();
     let mut active_upscaler: Option<String> = None;
+    let mut applied_dwd = false;
     let use_windowing = frames > AUTO_WINDOW_TRIGGER_FRAMES;
 
-    let attach_turbo_cfg1 =
+    let mut attach_turbo_cfg1 =
         |obj: &mut serde_json::Map<String, Value>, options: &mut Vec<String>, allow_dwd: bool| {
             obj.insert("cfg".into(), json!(1.0));
             if is_fasth3 {
@@ -1839,6 +2260,7 @@ fn apply_quick_video_preset_options(
                     obj.insert("sampler".into(), json!("euler"));
                     options.push("lora=none".into());
                     options.push(format!("dwd-adapter={adapter}"));
+                    applied_dwd = true;
                     return;
                 }
             }
@@ -1930,6 +2352,15 @@ fn apply_quick_video_preset_options(
         }
     }
 
+    // CodecOPSD 参考视频词元压缩加速（仅在存在参考视频、Ref2VA、无滑窗/DWD 冲突时启用）
+    if codec_opsd && is_ref2va && has_ref_videos && !use_windowing && !applied_dwd {
+        if let Some(codec_lora) = &inv.default_codecopsd {
+            options.retain(|o| o != "lora=none");
+            options.push(format!("lora={codec_lora}:1.00:ref"));
+            options.push("ref-tokens=codec".into());
+        }
+    }
+
     if latent_upscale && preset != "master_vsr" {
         if let Some(lu) = &inv.default_latent_upscaler_3d {
             options.push(format!("latent-upscaler={lu}:x2:denoise=0.5"));
@@ -1985,9 +2416,9 @@ mod tests {
             has_pih3_4step: true,
             has_pih3_2step: true,
             has_anyflow2: true,
-            has_codecopsd: false,
+            has_codecopsd: true,
             has_latent_upscaler_3d: true,
-            has_taomate_refvsr: false,
+            has_taomate_refvsr: true,
             has_video_vae_fp16: false,
             has_text_encoder: true,
             has_video_vae: true,
@@ -2015,10 +2446,12 @@ mod tests {
             default_anyflow2_t2va: Some("anyflow2_h3_t2va_33b_4step_bf16.safetensors".into()),
             default_pih3_4step: Some("pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors".into()),
             default_pih3_2step: Some("pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors".into()),
-            default_codecopsd: None,
+            default_codecopsd: Some("codecopsd_minimax_h3_ref2va.safetensors".into()),
             default_latent_upscaler_3d: Some(
                 "minimax_h3_latent_upscaler_3d_v1_bf16.safetensors".into(),
             ),
+            default_taomate_adapter: Some("taomate_refvsr_adapter.safetensors".into()),
+            default_taomate_upsampler: Some("taomate_refvsr_upsampler.safetensors".into()),
             video_ready: true,
             missing_for_video: vec![],
         }
@@ -2033,7 +2466,9 @@ mod tests {
             "standard",
             "auto",
             false,
+            false,
             snap_minimax_frames(15.0, 24),
+            false,
             false,
             false,
             false,
@@ -2060,10 +2495,12 @@ mod tests {
             "master_vsr",
             "auto",
             false,
+            true,
             frames,
             false,
             false,
             false,
+            true,
             true,
             &inv,
         )
@@ -2078,6 +2515,7 @@ mod tests {
         assert!(opts.iter().any(|o| o == "window-overlap=22"));
         assert!(opts.iter().any(|o| o == "keyframe-until=0"));
         assert!(opts.iter().any(|o| o == "upscaler=relayvsr"));
+        assert!(!opts.iter().any(|o| o == "ref-tokens=codec"));
         assert!(!opts.iter().any(|o| o.starts_with("spectral=")));
         assert!(!opts.iter().any(|o| o.starts_with("step-cache=")));
     }
@@ -2091,7 +2529,9 @@ mod tests {
             "turbo_draft",
             "anyflow2",
             true,
+            false,
             124,
+            false,
             false,
             false,
             false,
@@ -2113,11 +2553,13 @@ mod tests {
             "turbo_draft",
             "pih3_2step",
             false,
+            true, // DWD active should suppress CodecOPSD
             124,
             true,
             false,
             false,
             false,
+            true,
             &inv,
         )
         .unwrap();
@@ -2125,6 +2567,28 @@ mod tests {
         let o2: Vec<String> = serde_json::from_value(b2["options"].clone()).unwrap();
         assert!(o2.iter().any(|o| o.starts_with("dwd-adapter=pi_h3_1_5_2step")));
         assert!(o2.iter().any(|o| o == "lora=none"));
+        assert!(!o2.iter().any(|o| o == "ref-tokens=codec"));
+
+        // CodecOPSD works on short Ref2VA with ref videos when no DWD/windowing
+        let mut b2c = json!({});
+        apply_quick_video_preset_options(
+            b2c.as_object_mut().unwrap(),
+            "turbo_draft",
+            "auto",
+            false,
+            true,
+            124,
+            true,
+            false,
+            false,
+            false,
+            true,
+            &inv,
+        )
+        .unwrap();
+        let o2c: Vec<String> = serde_json::from_value(b2c["options"].clone()).unwrap();
+        assert!(o2c.iter().any(|o| o == "ref-tokens=codec"));
+        assert!(o2c.iter().any(|o| o.contains("codecopsd_minimax_h3_ref2va.safetensors:1.00:ref")));
 
         let mut b3 = json!({});
         apply_quick_video_preset_options(
@@ -2132,8 +2596,10 @@ mod tests {
             "turbo_draft",
             "pih3_2step",
             false,
+            false,
             736,
             true,
+            false,
             false,
             false,
             false,
