@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { IconCloudUpload } from '@tabler/icons-react'
 import { DirectorAssetBin } from '@/features/director/DirectorAssetBin'
@@ -7,6 +7,7 @@ import {
   type DirectorMonitorHandle,
   type DirectorPlaybackState
 } from '@/features/director/DirectorMonitorStage'
+import { PlayheadBus } from '@/features/director/playheadBus'
 import { DirectorShotInspector } from '@/features/director/DirectorShotInspector'
 import { DirectorTimelineDock } from '@/features/director/DirectorTimelineDock'
 import { DirectorQuickWorkshopModal } from '@/features/director/DirectorQuickWorkshopModal'
@@ -34,10 +35,7 @@ const INITIAL_PLAYBACK: DirectorPlaybackState = {
   volume: 1,
   playbackRate: 1,
   isFullscreen: false,
-  currentSec: 0,
-  totalSec: 5,
-  globalMovieSec: 0,
-  sourceSec: 0
+  totalSec: 5
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -49,7 +47,6 @@ function isEditableElement(target: EventTarget | null): boolean {
 export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOpenChange }) => {
   const project = useStudioStore((s) => s.activeProject)
   const activeShotId = useStudioStore((s) => s.activeShotId)
-  const setActiveShotId = useStudioStore((s) => s.setActiveShotId)
   const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
   const importLocalPathsToAssets = useStudioStore((s) => s.importLocalPathsToAssets)
   const undo = useStudioStore((s) => s.undo)
@@ -59,6 +56,7 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
   const pushToast = useStudioStore((s) => s.pushToast)
 
   const monitorRef = useRef<DirectorMonitorHandle | null>(null)
+  const playheadBus = useMemo(() => new PlayheadBus(), [])
   const [playback, setPlayback] = useState<DirectorPlaybackState>(INITIAL_PLAYBACK)
 
   const [showAssetBin, setShowAssetBin] = useState(true)
@@ -77,7 +75,22 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
   const activeShot = project?.shots.find((s) => s.id === activeShotId) || project?.shots[0] || null
 
   const handlePlaybackChange = useCallback((next: DirectorPlaybackState) => {
-    setPlayback(next)
+    setPlayback((prev) => {
+      if (
+        prev.mode === next.mode &&
+        prev.playScope === next.playScope &&
+        prev.isPlaying === next.isPlaying &&
+        prev.loopEnabled === next.loopEnabled &&
+        prev.muted === next.muted &&
+        prev.volume === next.volume &&
+        prev.playbackRate === next.playbackRate &&
+        prev.isFullscreen === next.isFullscreen &&
+        Math.abs(prev.totalSec - next.totalSec) < 0.001
+      ) {
+        return prev
+      }
+      return next
+    })
   }, [])
 
   // Tauri 原生文件拖放导入
@@ -136,20 +149,10 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
           return
         }
       }
-      if (e.shiftKey && !isEditableElement(e.target) && project && project.shots.length > 1) {
-        const idx = project.shots.findIndex((s) => s.id === activeShot?.id)
-        if (e.key === 'ArrowLeft' && idx > 0) {
-          e.preventDefault()
-          setActiveShotId(project.shots[idx - 1].id)
-        } else if (e.key === 'ArrowRight' && idx >= 0 && idx < project.shots.length - 1) {
-          e.preventDefault()
-          setActiveShotId(project.shots[idx + 1].id)
-        }
-      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [project, activeShot, setActiveShotId, flushSave, runShot, undo, redo, pushToast])
+  }, [activeShot, flushSave, runShot, undo, redo, pushToast])
 
   const handleResetLayout = () => {
     setShowAssetBin(true)
@@ -211,6 +214,7 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <DirectorMonitorStage
           ref={monitorRef}
+          playheadBus={playheadBus}
           showAssetBin={showAssetBin}
           showInspector={showInspector}
           onToggleAssetBin={() => setShowAssetBin((v) => !v)}
@@ -229,7 +233,14 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
           onReset={() => setDockHeight(DEFAULT_DOCK)}
         />
 
-        <DirectorTimelineDock height={dockHeight} playback={playback} monitorRef={monitorRef} />
+        <DirectorTimelineDock
+          height={dockHeight}
+          playback={playback}
+          playheadBus={playheadBus}
+          monitorRef={monitorRef}
+          modalOpen={advancedOpen || workshopOpen || maskModalOpen}
+          onResetLayout={handleResetLayout}
+        />
       </div>
 
       {showInspector && (

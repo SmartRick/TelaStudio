@@ -19,9 +19,11 @@ interface Props {
 
 export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onClose }) => {
   const project = useStudioStore((s) => s.activeProject)
+  const doctor = useStudioStore((s) => s.doctor)
   const updateProject = useStudioStore((s) => s.updateProject)
   const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
   const pushToast = useStudioStore((s) => s.pushToast)
+  const hasIdeogram = Boolean(doctor?.inventory.hasIdeogram)
 
   const [mode, setMode] = useState<'generate' | 'edit'>('generate')
   const [prompt, setPrompt] = useState('')
@@ -56,6 +58,10 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
       pushToast('error', '请输入画面描述')
       return
     }
+    if (mode === 'edit' && !sourceMedia) {
+      pushToast('error', '请先选择需要修改的原图')
+      return
+    }
     setGenerating(true)
     try {
       const res = await telaApi.generateWorkshopImage({
@@ -65,7 +71,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
         width: dims.width,
         height: dims.height,
         sourceRelPath: mode === 'edit' ? sourceMedia?.relPath || null : null,
-        snapback: mode === 'edit' ? snapback : null
+        snapback: mode === 'edit' && hasIdeogram ? snapback : null
       })
       setResult({ media: res.media, url: res.url })
     } catch (err) {
@@ -153,10 +159,12 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                   </button>
                 )}
 
-                <div className="flex items-center justify-between rounded-xl bg-[var(--studio-surface-2)]/60 px-3.5 py-2.5 text-sm">
-                  <span className="text-foreground">锁死未修改区域背景</span>
-                  <Switch checked={snapback} onCheckedChange={setSnapback} />
-                </div>
+                {hasIdeogram && (
+                  <div className="flex items-center justify-between rounded-xl bg-[var(--studio-surface-2)]/60 px-3.5 py-2.5 text-sm">
+                    <span className="text-foreground">锁死未修改区域背景</span>
+                    <Switch checked={snapback} onCheckedChange={setSnapback} />
+                  </div>
+                )}
               </div>
             )}
 

@@ -13,7 +13,6 @@ import {
   IconLoader2,
   IconLock,
   IconMovie,
-  IconMusic,
   IconPhoto,
   IconPin,
   IconPlus,
@@ -24,9 +23,9 @@ import {
   IconTrash,
   IconUpload,
   IconUsers,
-  IconVideo,
   IconX
 } from '@tabler/icons-react'
+import { ShotReferenceSection, type SharedRefAssetItem } from '@pixlab-studio/studio'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input, Textarea } from '@/components/ui/input'
@@ -51,6 +50,7 @@ import {
   getActiveShotTake,
   getNextSlotIndex,
   getShotActiveRefUsage,
+  getShotActiveSlotNumbers,
   officialTagForAsset,
   snapMinimaxFrames
 } from '@/shared/lib/directorHelpers'
@@ -136,9 +136,51 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
     [project, shot]
   )
   const refUsage = useMemo(() => getShotActiveRefUsage(project, shot), [project, shot])
-  const activeMentions = useMemo(
-    () => mentionCatalog.filter((m) => m.activeNumber !== null),
-    [mentionCatalog]
+  const activeSlotNumbers = useMemo(() => getShotActiveSlotNumbers(project, shot), [project, shot])
+
+  const sharedRefImages = useMemo<SharedRefAssetItem[]>(
+    () =>
+      (shot?.refs || []).map((img) => ({
+        id: img.id,
+        kind: 'image',
+        slotIndex: img.slotIndex,
+        displayNumber: activeSlotNumbers.image.get(img.slotIndex) ?? img.slotIndex + 1,
+        alias: img.alias || img.originalName || `图${img.slotIndex + 1}`,
+        mediaUrl: buildMediaUrl(img.relPath),
+        downloadName: img.originalName || undefined,
+        mentionTag: officialTagForAsset('image', img.slotIndex + 1)
+      })),
+    [shot?.refs, activeSlotNumbers.image]
+  )
+
+  const sharedRefAudios = useMemo<SharedRefAssetItem[]>(
+    () =>
+      (shot?.refAudios || []).map((aud) => ({
+        id: aud.id,
+        kind: 'audio',
+        slotIndex: aud.slotIndex,
+        displayNumber: activeSlotNumbers.audio.get(aud.slotIndex) ?? aud.slotIndex + 1,
+        alias: aud.alias || aud.originalName || `音${aud.slotIndex + 1}`,
+        mediaUrl: buildMediaUrl(aud.relPath),
+        downloadName: aud.originalName || undefined,
+        mentionTag: officialTagForAsset('audio', aud.slotIndex + 1)
+      })),
+    [shot?.refAudios, activeSlotNumbers.audio]
+  )
+
+  const sharedRefVideos = useMemo<SharedRefAssetItem[]>(
+    () =>
+      (shot?.refVideos || []).map((vid) => ({
+        id: vid.id,
+        kind: 'video',
+        slotIndex: vid.slotIndex,
+        displayNumber: activeSlotNumbers.video.get(vid.slotIndex) ?? vid.slotIndex + 1,
+        alias: vid.alias || vid.originalName || `视${vid.slotIndex + 1}`,
+        mediaUrl: buildMediaUrl(vid.relPath),
+        downloadName: vid.originalName || undefined,
+        mentionTag: officialTagForAsset('video', vid.slotIndex + 1)
+      })),
+    [shot?.refVideos, activeSlotNumbers.video]
   )
 
   if (!project || !shot) return null
@@ -610,7 +652,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           <img
                             src={buildMediaUrl(refMedia.relPath)}
                             alt={label}
-                            className="absolute inset-0 size-full bg-[#141518] object-contain"
+                            className="absolute inset-0 size-full object-cover"
                           />
                         ) : (
                           <>
@@ -734,140 +776,29 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
           </div>
         )}
 
-        {/* 模式 2 & 3：本镜参考素材快捷区（全能参考 / 视频重绘） */}
+        {/* 模式 2 & 3：共享「全能参考 / 视频重绘」参考素材区（与 pixlab-web-ui 样式及占位完全统一） */}
         {!isKeyframeTab && (
-          <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs">
-                <span className="font-semibold text-foreground text-[13px]">本镜参考</span>
-                <span className="rounded-full bg-[var(--studio-surface)] px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-                  图 {refUsage.image.count}/{refUsage.image.limit}
-                  {refUsage.video.count > 0 ? ` · 视 ${refUsage.video.count}/${refUsage.video.limit}` : ''}
-                  {refUsage.audio.count > 0 ? ` · 音 ${refUsage.audio.count}/${refUsage.audio.limit}` : ''}
-                </span>
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => void handleAddLocalRef('image')}
-                  className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface)] px-2 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
-                >
-                  <IconPhoto className="size-3.5 text-emerald-500" />
-                  +图
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleAddLocalRef('audio')}
-                  className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface)] px-2 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
-                >
-                  <IconMusic className="size-3.5 text-amber-500" />
-                  +音
-                </button>
-                {!isVideoEditTab && (
-                  <button
-                    type="button"
-                    onClick={() => void handleAddLocalRef('video')}
-                    className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface)] px-2 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
-                  >
-                    <IconVideo className="size-3.5 text-sky-500" />
-                    +视
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {shot.refs.length > 0 && (
-              <div className="grid grid-cols-3 gap-2">
-                {shot.refs.map((img) => {
-                  const tag = officialTagForAsset('image', img.slotIndex + 1)
-                  return (
-                    <div
-                      key={img.id}
-                      onClick={() => requestInsertMention(tag)}
-                      title={`点击插入 ${tag}`}
-                      className="group relative aspect-square cursor-pointer overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[#141518]"
-                    >
-                      <img
-                        src={buildMediaUrl(img.relPath)}
-                        alt={img.alias}
-                        className="size-full object-cover"
-                      />
-                      <span className="absolute left-1 top-1 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                        {img.alias || `图${img.slotIndex + 1}`}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleRemoveLocalRef('image', img.id, img.relPath)
-                        }}
-                        className="absolute right-1 top-1 flex size-5 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100 cursor-pointer"
-                      >
-                        <IconX className="size-3" />
-                      </button>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-
-            {(shot.refVideos.length > 0 || shot.refAudios.length > 0) && (
-              <div className="flex flex-wrap gap-1.5">
-                {shot.refVideos.map((vid) => {
-                  const tag = officialTagForAsset('video', vid.slotIndex + 1)
-                  return (
-                    <span
-                      key={vid.id}
-                      onClick={() => requestInsertMention(tag)}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-xs font-medium text-sky-700 dark:text-sky-300"
-                    >
-                      <IconVideo className="size-3.5" />
-                      <span className="max-w-[96px] truncate">{vid.alias || `视${vid.slotIndex + 1}`}</span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleRemoveLocalRef('video', vid.id, vid.relPath)
-                        }}
-                        className="hover:text-rose-500 cursor-pointer"
-                      >
-                        <IconX className="size-3" />
-                      </button>
-                    </span>
-                  )
-                })}
-                {shot.refAudios.map((aud) => {
-                  const tag = officialTagForAsset('audio', aud.slotIndex + 1)
-                  return (
-                    <span
-                      key={aud.id}
-                      onClick={() => requestInsertMention(tag)}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-700 dark:text-amber-300"
-                    >
-                      <IconMusic className="size-3.5" />
-                      <span className="max-w-[96px] truncate">{aud.alias || `音${aud.slotIndex + 1}`}</span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleRemoveLocalRef('audio', aud.id, aud.relPath)
-                        }}
-                        className="hover:text-rose-500 cursor-pointer"
-                      >
-                        <IconX className="size-3" />
-                      </button>
-                    </span>
-                  )
-                })}
-              </div>
-            )}
-
-            {shot.refs.length === 0 && shot.refVideos.length === 0 && shot.refAudios.length === 0 && (
-              <div className="text-xs text-muted-foreground">
-                可在提示词中输入 <span className="font-mono font-semibold text-foreground">@</span> 引用左侧剧组资产，或点击右上角添加本镜专属参考
-              </div>
-            )}
-          </div>
+          <ShotReferenceSection
+            title="参考素材"
+            usage={refUsage}
+            images={sharedRefImages}
+            audios={sharedRefAudios}
+            videos={sharedRefVideos}
+            allowVideoRef={!isVideoEditTab}
+            showEmptyPlaceholder={activeWorkflowTab === 'ref'}
+            onAddKind={(kind) => void handleAddLocalRef(kind)}
+            onRemoveKind={(kind, assetId) => {
+              const list =
+                kind === 'image'
+                  ? shot.refs
+                  : kind === 'video'
+                    ? shot.refVideos
+                    : shot.refAudios
+              const target = list.find((a) => a.id === assetId)
+              if (target) void handleRemoveLocalRef(kind, assetId, target.relPath)
+            }}
+            onInsertMention={(tag) => requestInsertMention(tag)}
+          />
         )}
 
         {/* 提示词与 @ 芯片编辑器 */}
@@ -923,31 +854,6 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
             onBlocked={(reason) => pushToast('error', reason)}
             externalInsert={pendingMentionInsert}
           />
-
-          {/* 本镜已生效 @ 素材引用状态条 */}
-          {activeMentions.length > 0 && (
-            <div className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-2.5">
-              <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
-                <span className="font-semibold text-foreground">本镜生效参考素材</span>
-                <span>
-                  图 {refUsage.image.count}/{refUsage.image.limit} · 视 {refUsage.video.count}/{refUsage.video.limit} · 音 {refUsage.audio.count}/{refUsage.audio.limit}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {activeMentions.map((m) => (
-                  <span
-                    key={`${m.kind}:${m.slotNumber}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] px-2 py-1 text-xs font-medium text-foreground"
-                  >
-                    {m.thumbUrl && (
-                      <img src={m.thumbUrl} alt="" className="size-4.5 rounded object-cover" />
-                    )}
-                    <span className="max-w-[110px] truncate">{m.displayLabel}</span>
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
 
         {/* 镜头时长卡片 */}
@@ -1406,9 +1312,9 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           : 'border-transparent opacity-75 hover:opacity-100'
                       )}
                     >
-                      <div className="relative aspect-video w-full overflow-hidden bg-[#141518]">
+                      <div className="relative aspect-video w-full overflow-hidden bg-[var(--studio-surface-2)]">
                         {thumb ? (
-                          <img src={thumb} alt="" className="absolute inset-0 size-full object-contain" />
+                          <img src={thumb} alt="" className="absolute inset-0 size-full object-cover" />
                         ) : (
                           <div className="flex size-full items-center justify-center text-xs text-white/75">
                             {verLabel}

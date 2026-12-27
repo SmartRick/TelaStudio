@@ -1,8 +1,9 @@
-import React, { useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   IconAt,
   IconEye,
   IconFolderOpen,
+  IconHistory,
   IconMovie,
   IconMusic,
   IconPhoto,
@@ -15,6 +16,7 @@ import {
   IconVideo,
   IconWand
 } from '@tabler/icons-react'
+import { MediaHistoryGallery, type SharedHistoryMediaItem } from '@pixlab-studio/studio'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
@@ -46,7 +48,7 @@ import {
   officialTagForAsset
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
-import type { DirectorAsset, DirectorAssetKind } from '@/shared/types/director'
+import type { DirectorAsset, DirectorAssetKind, HistoryAssetItem } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
 interface Props {
@@ -54,7 +56,12 @@ interface Props {
   onOpenWorkshop: (target: 'sharedCast' | 'startFrame' | 'endFrame') => void
 }
 
+type PanelView = 'cast' | 'history'
 type BinTab = 'image' | 'video' | 'audio' | 'refmod'
+
+interface LocalHistoryGalleryItem extends SharedHistoryMediaItem {
+  raw: HistoryAssetItem
+}
 
 export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => {
   const project = useStudioStore((s) => s.activeProject)
@@ -65,14 +72,51 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
   const refreshModels = useStudioStore((s) => s.refreshModels)
   const pushToast = useStudioStore((s) => s.pushToast)
 
+  const [panelView, setPanelView] = useState<PanelView>('cast')
   const [tab, setTab] = useState<BinTab>('image')
   const [importing, setImporting] = useState(false)
   const [detecting, setDetecting] = useState(false)
   const [previewAsset, setPreviewAsset] = useState<DirectorAsset | null>(null)
 
+  const [historyItems, setHistoryItems] = useState<HistoryAssetItem[]>([])
+  const [loadingHistory, setLoadingHistory] = useState(false)
+
   const [creatingRefmod, setCreatingRefmod] = useState(false)
   const [refmodName, setRefmodName] = useState('')
   const [selectedRefPaths, setSelectedRefPaths] = useState<string[]>([])
+
+  const loadHistory = useCallback(async () => {
+    setLoadingHistory(true)
+    try {
+      const list = await telaApi.listHistoryAssets(160)
+      setHistoryItems(list)
+    } catch {
+      // ignore
+    } finally {
+      setLoadingHistory(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (panelView === 'history') {
+      void loadHistory()
+    }
+  }, [panelView, loadHistory])
+
+  const galleryItems = useMemo<LocalHistoryGalleryItem[]>(
+    () =>
+      historyItems.map((h) => ({
+        id: h.id,
+        mediaType: h.mediaType,
+        url: buildMediaUrl(h.relPath),
+        thumbUrl: h.thumbRelPath ? buildMediaUrl(h.thumbRelPath) : undefined,
+        filename: h.filename,
+        sourceLabel: h.sourceLabel,
+        subtitle: h.subtitle || undefined,
+        raw: h
+      })),
+    [historyItems]
+  )
 
   if (!project) return null
 
@@ -291,6 +335,130 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     }
   }
 
+  const handleAddHistoryToShared = async (item: LocalHistoryGalleryItem) => {
+    try {
+      const kind = item.mediaType
+      const res = await telaApi.importProjectMediaFromRel(project.id, item.raw.relPath, kind)
+      const existing =
+        kind === 'image'
+          ? project.shared.images
+          : kind === 'video'
+            ? project.shared.videos
+            : project.shared.audios
+      const nextSlot = getNextSlotIndex(existing, 0)
+      const alias =
+        item.filename.replace(/\.[^.]+$/, '').slice(0, 14) ||
+        (kind === 'image' ? '角色' : kind === 'video' ? '参考视频' : '参考音色')
+      const asset: DirectorAsset = {
+        id: createAssetId(),
+        kind,
+        slotIndex: nextSlot,
+        alias,
+        relPath: res.media.relPath,
+        originalName: res.media.originalName || item.filename,
+        thumbRelPath: res.thumbRelPath
+      }
+      updateProject(
+        (p) => ({
+          ...p,
+          shared: {
+            ...p.shared,
+            commonEnabled: true,
+            images: kind === 'image' ? [...p.shared.images, asset] : p.shared.images,
+            videos: kind === 'video' ? [...p.shared.videos, asset] : p.shared.videos,
+            audios: kind === 'audio' ? [...p.shared.audios, asset] : p.shared.audios
+          }
+        }),
+        true
+      )
+      pushToast('success', `已将「${alias}」加入剧组公共资产池`)
+    } catch (err) {
+      pushToast('error', `加入剧组失败：${String(err)}`)
+    }
+  }
+
+  const handleSendHistoryToShot = async (
+    item: LocalHistoryGalleryItem,
+    target: 'startFrame' | 'endFrame' | 'ref'
+  ) => {
+    try {
+      const kind = item.mediaType
+      const res = await telaApi.importProjectMediaFromRel(project.id, item.raw.relPath, kind)
+      if (target === 'startFrame' || target === 'endFrame') {
+        if (kind !== 'image') return
+        updateActiveShot((s) => ({
+          ...s,
+          mode: target === 'endFrame' ? 'fl2v' : s.mode === 't2v' ? 'i2v' : s.mode,
+          [target]: res.media
+        }))
+        pushToast('success', target === 'startFrame' ? '已设为当前分镜首帧' : '已设为当前分镜尾帧')
+        return
+      }
+      const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
+      const sharedOffset =
+        kind === 'image'
+          ? project.shared.images.length
+          : kind === 'video'
+            ? project.shared.videos.length
+            : project.shared.audios.length
+      updateActiveShot((s) => {
+        const nextSlot = getNextSlotIndex(s[listKey], sharedOffset)
+        const nextAsset: DirectorAsset = {
+          id: createAssetId(),
+          kind,
+          slotIndex: nextSlot,
+          alias: item.filename.replace(/\.[^.]+$/, '').slice(0, 12) || `素材${nextSlot + 1}`,
+          relPath: res.media.relPath,
+          originalName: res.media.originalName || item.filename,
+          thumbRelPath: res.thumbRelPath
+        }
+        const isVideoEdit = s.mode === 'v2v' || s.mode === 'rv2v'
+        return {
+          ...s,
+          [listKey]: [...s[listKey], nextAsset],
+          mode: isVideoEdit ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v',
+          remakeEnabled: false
+        }
+      })
+      pushToast('success', '已添加到当前分镜参考素材')
+    } catch (err) {
+      pushToast('error', `载入素材失败：${String(err)}`)
+    }
+  }
+
+  const handleUseHistoryVideoAsSource = async (item: LocalHistoryGalleryItem) => {
+    try {
+      const clip = await telaApi.importSourceClipFromRel(project.id, item.raw.relPath)
+      updateProject((p) => ({ ...p, sourceTimeline: { clips: [clip] } }), true)
+      updateActiveShot((s) => ({
+        ...s,
+        mode: s.mode === 'rv2v' ? 'rv2v' : 'v2v',
+        sourceStartSec: 0,
+        sourceEndSec: Number(clip.durationSec.toFixed(2)),
+        durationSec: Math.max(1, Math.min(12, Number(clip.durationSec.toFixed(1))))
+      }))
+      pushToast('success', `已载入为源视频（${clip.durationSec.toFixed(1)}s）`)
+    } catch (err) {
+      pushToast('error', `载入源视频失败：${String(err)}`)
+    }
+  }
+
+  const handleAddHistoryAudioToTimeline = async (item: LocalHistoryGalleryItem) => {
+    try {
+      const res = await telaApi.importProjectMediaFromRel(project.id, item.raw.relPath, 'audio')
+      await handleAddAudioAssetToTimeline({
+        id: createAssetId(),
+        kind: 'audio',
+        slotIndex: 0,
+        alias: item.filename.replace(/\.[^.]+$/, '').slice(0, 20) || '历史音频',
+        relPath: res.media.relPath,
+        originalName: res.media.originalName || item.filename
+      })
+    } catch (err) {
+      pushToast('error', `加入音轨失败：${String(err)}`)
+    }
+  }
+
   const sourceClip = project.sourceTimeline.clips[0] || null
 
   return (
@@ -298,41 +466,73 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
       style={{ width }}
       className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--studio-surface)]"
     >
-      {/* 顶栏 */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--studio-border)] px-3.5">
-        <span className="inline-flex items-center gap-2 text-[14.5px] font-semibold text-foreground">
-          <IconPhoto className="size-4.5 text-[var(--studio-accent)]" />
-          剧组资产
-        </span>
-        <Button variant="secondary" size="sm" onClick={() => onOpenWorkshop('sharedCast')}>
-          <IconSparkles className="size-4 text-[var(--studio-accent)]" />
-          AI 造图
-        </Button>
-      </div>
-
-      {/* 图标 + 完整文字分类 Tabs */}
-      <div className="border-b border-[var(--studio-border)] p-2.5">
-        <Tabs value={tab} onValueChange={(v) => setTab(v as BinTab)}>
-          <TabsList className="w-full grid grid-cols-4 h-auto p-1 gap-1">
-            <TabsTrigger value="image" className="flex-col gap-1 py-2 px-1 text-xs leading-none">
-              <IconPhoto className="size-[19px]" />
-              <span>图片{project.shared.images.length > 0 ? ` ${project.shared.images.length}` : ''}</span>
+      {/* 顶栏：主视图切换（剧组资产 / 历史作品） + AI 造图 */}
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--studio-border)] px-2.5">
+        <Tabs
+          value={panelView}
+          onValueChange={(v) => setPanelView(v as PanelView)}
+          className="min-w-0 flex-1"
+        >
+          <TabsList className="grid h-8.5 w-full grid-cols-2 p-0.5">
+            <TabsTrigger value="cast" className="gap-1 px-2 text-xs font-semibold">
+              <IconPhoto className="size-3.5 shrink-0" />
+              <span>剧组资产</span>
             </TabsTrigger>
-            <TabsTrigger value="video" className="flex-col gap-1 py-2 px-1 text-xs leading-none">
-              <IconVideo className="size-[19px]" />
-              <span>视频{project.shared.videos.length > 0 ? ` ${project.shared.videos.length}` : ''}</span>
-            </TabsTrigger>
-            <TabsTrigger value="audio" className="flex-col gap-1 py-2 px-1 text-xs leading-none">
-              <IconMusic className="size-[19px]" />
-              <span>音频{project.shared.audios.length > 0 ? ` ${project.shared.audios.length}` : ''}</span>
-            </TabsTrigger>
-            <TabsTrigger value="refmod" className="flex-col gap-1 py-2 px-1 text-xs leading-none">
-              <IconUserCheck className="size-[19px]" />
-              <span>角色卡</span>
+            <TabsTrigger value="history" className="gap-1 px-2 text-xs font-semibold">
+              <IconHistory className="size-3.5 shrink-0" />
+              <span>历史生成</span>
             </TabsTrigger>
           </TabsList>
         </Tabs>
+
+        <Button
+          variant="secondary"
+          size="xs"
+          className="shrink-0 rounded-full px-2.5"
+          onClick={() => onOpenWorkshop('sharedCast')}
+        >
+          <IconSparkles className="size-3.5 text-[var(--studio-accent)]" />
+          造图
+        </Button>
       </div>
+
+      {panelView === 'history' ? (
+        <MediaHistoryGallery
+          items={galleryItems}
+          loading={loadingHistory}
+          emptyText="暂无历史生成作品（快去生成分镜或快速创作吧）"
+          refreshTitle="刷新历史生成资产"
+          onRefresh={() => void loadHistory()}
+          onAddToShared={handleAddHistoryToShared}
+          onSendToShot={handleSendHistoryToShot}
+          onUseAsSourceVideo={handleUseHistoryVideoAsSource}
+          onAddAudioToTimeline={handleAddHistoryAudioToTimeline}
+        />
+      ) : (
+        <>
+          {/* 图标 + 完整文字分类 Tabs */}
+          <div className="border-b border-[var(--studio-border)] p-2.5">
+            <Tabs value={tab} onValueChange={(v) => setTab(v as BinTab)}>
+              <TabsList className="w-full grid grid-cols-4 h-auto p-1 gap-1">
+                <TabsTrigger value="image" className="flex-col gap-1 py-2 px-1 text-xs leading-none">
+                  <IconPhoto className="size-[19px]" />
+                  <span>图片{project.shared.images.length > 0 ? ` ${project.shared.images.length}` : ''}</span>
+                </TabsTrigger>
+                <TabsTrigger value="video" className="flex-col gap-1 py-2 px-1 text-xs leading-none">
+                  <IconVideo className="size-[19px]" />
+                  <span>视频{project.shared.videos.length > 0 ? ` ${project.shared.videos.length}` : ''}</span>
+                </TabsTrigger>
+                <TabsTrigger value="audio" className="flex-col gap-1 py-2 px-1 text-xs leading-none">
+                  <IconMusic className="size-[19px]" />
+                  <span>音频{project.shared.audios.length > 0 ? ` ${project.shared.audios.length}` : ''}</span>
+                </TabsTrigger>
+                <TabsTrigger value="refmod" className="flex-col gap-1 py-2 px-1 text-xs leading-none">
+                  <IconUserCheck className="size-[19px]" />
+                  <span>角色卡</span>
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          </div>
 
       {/* 资产卡片网格 */}
       <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-3">
@@ -603,6 +803,8 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           </button>
         )}
       </div>
+        </>
+      )}
 
       {/* 素材预览弹窗（图/视/音全支持） */}
       <Dialog open={Boolean(previewAsset)} onOpenChange={(v) => !v && setPreviewAsset(null)}>

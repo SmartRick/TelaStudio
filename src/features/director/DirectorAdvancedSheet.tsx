@@ -262,8 +262,12 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
                 <SelectContent>
                   <SelectGroup>
                     <SelectItem value="none">不放大</SelectItem>
-                    <SelectItem value="relayvsr">RelayVSR 极速 2x 超清</SelectItem>
-                    <SelectItem value="seedvr2">SeedVR2 电影级 2x 超清</SelectItem>
+                    <SelectItem value="relayvsr" disabled={Boolean(doctor && !doctor.inventory.hasRelayvsr)}>
+                      RelayVSR 极速 2x 超清{doctor && !doctor.inventory.hasRelayvsr ? '（未安装）' : ''}
+                    </SelectItem>
+                    <SelectItem value="seedvr2" disabled={Boolean(doctor && !doctor.inventory.hasSeedvr2)}>
+                      SeedVR2 电影级 2x 超清{doctor && !doctor.inventory.hasSeedvr2 ? '（未安装）' : ''}
+                    </SelectItem>
                   </SelectGroup>
                 </SelectContent>
               </Select>
