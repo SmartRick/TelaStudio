@@ -7,10 +7,10 @@ export const BRAND_CONFIG = {
   appVersion: '0.1.0',
   appTagline: '零命令行、零 Python 依赖的本地 AI 视频导演工作台',
 
-  // 预留的开源仓库地址（正式开源后替换为真实 GitHub URL，并将 githubOpenSoon 设为 false）
-  githubUrl: 'https://github.com/your-org/tela-studio',
-  githubDisplayText: 'github.com/your-org/tela-studio',
-  githubOpenSoon: true,
+  // 开源仓库地址
+  githubUrl: 'https://github.com/SmartRick/TelaStudio',
+  githubDisplayText: 'github.com/SmartRick/TelaStudio',
+  githubOpenSoon: false,
 
   // 上游裸金属推理引擎
   upstreamTelaUrl: 'https://github.com/sfumato-ai/tela',
