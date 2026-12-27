@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { TooltipProvider } from '@/components/ui/popover'
 import { StudioToaster } from '@/components/ui/sonner'
+import { MediaLightbox } from '@pixlab-studio/studio'
 import { StudioTitlebar } from '@/components/studio/StudioTitlebar'
 import { HomeShell } from '@/features/home/HomeShell'
 import { DirectorStudioView } from '@/features/director/DirectorStudioView'
@@ -26,6 +27,18 @@ export const App: React.FC = () => {
     }, 6000)
     return () => clearInterval(timer)
   }, [bootstrap, refreshEngineStatus])
+
+  // 桌面端全局禁用系统浏览器自带右键菜单（不影响 Radix 自定义 ContextMenu，也不影响可编辑输入框的粘贴/剪贴板快捷键）
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest('[data-allow-native-menu="true"]')) return
+      e.preventDefault()
+    }
+    window.addEventListener('contextmenu', onContextMenu)
+    return () => window.removeEventListener('contextmenu', onContextMenu)
+  }, [])
 
   const inImmersiveProject = viewMode === 'project' && Boolean(activeProject)
 
@@ -56,6 +69,7 @@ export const App: React.FC = () => {
         )}
 
         <OnboardingModal />
+        <MediaLightbox />
         <StudioToaster theme={theme} />
       </div>
     </TooltipProvider>

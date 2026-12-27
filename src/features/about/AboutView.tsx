@@ -144,7 +144,7 @@ export const AboutView: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                <div className="allow-select mt-0.5 truncate font-mono text-xs text-muted-foreground">
                   {BRAND_CONFIG.githubUrl}
                 </div>
               </div>
@@ -174,7 +174,7 @@ export const AboutView: React.FC = () => {
                 <div className="text-sm font-semibold text-foreground">
                   上游核心推理引擎 · sfumato-ai / tela
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                <div className="allow-select mt-0.5 truncate font-mono text-xs text-muted-foreground">
                   {BRAND_CONFIG.upstreamTelaUrl}
                 </div>
               </div>

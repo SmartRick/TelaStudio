@@ -17,8 +17,10 @@
     "noFallthroughCasesInSwitch": true,
     "baseUrl": ".",
     "paths": {
-      "@/*": ["src/*"]
+      "@/*": ["src/*"],
+      "@pixlab-studio": ["../pixlab-studio-ui/src/index.ts"],
+      "@pixlab-studio/*": ["../pixlab-studio-ui/src/*"]
     }
   },
-  "include": ["src"]
+  "include": ["src", "../pixlab-studio-ui/src"]
 }
