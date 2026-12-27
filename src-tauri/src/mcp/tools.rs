@@ -794,9 +794,20 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 "required": ["sourcePath"],
                 "properties": {
                     "sourcePath": { "type": "string", "description": "待超清视频或图片的绝对路径、受控相对路径或 URL" },
-                    "upscaler": { "type": "string", "enum": ["relayvsr", "relayvsr-x4", "seedvr2", "seedvr2-7b", "taomate_refvsr"], "description": "默认 relayvsr（图片仅支持 relayvsr/seedvr2）" },
+                    "upscaler": { "type": "string", "enum": ["relayvsr", "relayvsr-x4", "seedvr2", "seedvr2-7b", "taomate_refvsr"], "description": "默认 relayvsr（图片支持 relayvsr/relayvsr-x4/seedvr2/seedvr2-7b；taomate_refvsr 仅视频）" },
+                    "scale": { "type": "number", "description": "可选：SeedVR2 目标倍率（1.5 / 2 / 3 / 4），默认 2" },
+                    "detail": { "type": "number", "description": "可选：RelayVSR 细节锐化强度（0.0-1.0）" },
+                    "interval": { "type": "integer", "description": "可选：RelayVSR 视频关键帧刷新间隔（仅视频）" },
+                    "colorFix": { "type": "string", "enum": ["lab", "wavelet", "adain", "off"], "description": "可选：SeedVR2 色彩保真算法" },
+                    "noise": { "type": "number", "description": "可选：SeedVR2 纹理细节注入强度（0.0-0.5）" },
+                    "tile": { "type": "integer", "description": "可选：SeedVR2 显存分块尺寸（像素，如 512/768/1024）" },
+                    "tileOverlap": { "type": "integer", "description": "可选：SeedVR2 分块重叠像素（如 32/64/96）" },
+                    "batch": { "type": "integer", "description": "可选：SeedVR2 视频时序批帧数（4k+1，如 5/9/13/17；仅视频）" },
+                    "overlap": { "type": "integer", "description": "可选：SeedVR2 视频时序重叠帧数（0-4；仅视频）" },
+                    "seed": { "type": "integer", "description": "可选：固定随机种子" },
                     "prompt": { "type": "string", "description": "可选：TaoMate-RefVSR 视频引导超分描述提示词" },
                     "denoise": { "type": "number", "description": "可选：TaoMate-RefVSR 精修重绘幅度（0.15-0.85），默认 0.5" },
+                    "steps": { "type": "integer", "enum": [1, 2], "description": "可选：TaoMate-RefVSR 步数（1 或 2），默认 2" },
                     "async": { "type": "boolean", "description": "云端防反代 504 推荐：设为 true 立即返回 taskId 后台执行，默认 false" }
                 }
             }),
@@ -3356,8 +3367,24 @@ async fn tool_quick_upscale_video(ctx: &McpContext, args: &Value) -> AppResult<M
         .await?
         .unwrap_or_default();
     let upscaler = opt_str(args, "upscaler").unwrap_or_else(|| "relayvsr".to_string());
-    let prompt = opt_str(args, "prompt");
-    let denoise = args.get("denoise").and_then(|v| v.as_f64());
+    let options = quick_lab::QuickUpscaleOptions {
+        scale: args.get("scale").and_then(|v| v.as_f64()),
+        detail: args.get("detail").and_then(|v| v.as_f64()),
+        interval: args.get("interval").and_then(|v| v.as_u64()).map(|n| n as u32),
+        color_fix: opt_str(args, "colorFix"),
+        noise: args.get("noise").and_then(|v| v.as_f64()),
+        tile: args.get("tile").and_then(|v| v.as_u64()).map(|n| n as u32),
+        tile_overlap: args
+            .get("tileOverlap")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32),
+        batch: args.get("batch").and_then(|v| v.as_u64()).map(|n| n as u32),
+        overlap: args.get("overlap").and_then(|v| v.as_u64()).map(|n| n as u32),
+        seed: args.get("seed").and_then(|v| v.as_i64()),
+        prompt: opt_str(args, "prompt"),
+        denoise: args.get("denoise").and_then(|v| v.as_f64()),
+        steps: args.get("steps").and_then(|v| v.as_u64()).map(|n| n as u32),
+    };
     let cfg = ctx.config.read().await.clone();
     let item = quick_lab::run_quick_upscale_with_source(
         app,
@@ -3368,8 +3395,7 @@ async fn tool_quick_upscale_video(ctx: &McpContext, args: &Value) -> AppResult<M
         &cfg,
         &source_path,
         &upscaler,
-        prompt.as_deref(),
-        denoise,
+        options,
         "mcp",
     )
     .await?;

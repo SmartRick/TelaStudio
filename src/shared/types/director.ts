@@ -603,6 +603,22 @@ export interface QuickImageRequest {
   model?: string | null
 }
 
+export interface QuickUpscaleOptions {
+  scale?: number | null
+  detail?: number | null
+  interval?: number | null
+  colorFix?: 'lab' | 'wavelet' | 'adain' | 'off' | null
+  noise?: number | null
+  tile?: number | null
+  tileOverlap?: number | null
+  batch?: number | null
+  overlap?: number | null
+  seed?: number | null
+  prompt?: string | null
+  denoise?: number | null
+  steps?: number | null
+}
+
 export interface GenerationRecord {
   id: string
   source: string

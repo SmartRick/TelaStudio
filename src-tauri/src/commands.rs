@@ -257,7 +257,7 @@ pub mod ops {
 
     pub async fn get_bootstrap_info(state: &AppState) -> AppResult<BootstrapInfo> {
         let cfg = state.config.read().await.clone();
-        let doc = doctor::run_doctor(&state.paths, &cfg).await?;
+        let doc = doctor::run_doctor_cached(&state.paths, &cfg).await?;
         let engine = state.supervisor.status().await;
         Ok(BootstrapInfo {
             paths: state.paths.info(&cfg),
@@ -1572,8 +1572,16 @@ pub mod ops {
         upscaler: String,
         prompt: Option<String>,
         denoise: Option<f64>,
+        options: Option<quick_lab::QuickUpscaleOptions>,
     ) -> AppResult<QuickOutputItem> {
         let cfg = state.config.read().await.clone();
+        let mut opts = options.unwrap_or_default();
+        if opts.prompt.is_none() {
+            opts.prompt = prompt;
+        }
+        if opts.denoise.is_none() {
+            opts.denoise = denoise;
+        }
         quick_lab::run_quick_upscale(
             &state.events,
             &state.paths,
@@ -1583,8 +1591,7 @@ pub mod ops {
             &cfg,
             &source_path,
             &upscaler,
-            prompt.as_deref(),
-            denoise,
+            opts,
         )
         .await
     }
@@ -2040,8 +2047,9 @@ mod tauri_cmds {
         upscaler: String,
         prompt: Option<String>,
         denoise: Option<f64>,
+        options: Option<quick_lab::QuickUpscaleOptions>,
     ) -> AppResult<QuickOutputItem> {
-        ops::quick_upscale_video(&state, source_path, upscaler, prompt, denoise).await
+        ops::quick_upscale_video(&state, source_path, upscaler, prompt, denoise, options).await
     }
     #[tauri::command]
     pub async fn promote_quick_to_project(

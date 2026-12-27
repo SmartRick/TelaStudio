@@ -1,17 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  Loader2,
-  Maximize2,
-  Pause,
-  Play,
-  RotateCcw,
-  SkipBack,
-  SkipForward,
-  Volume2,
-  VolumeX,
-  ZoomIn,
-  ZoomOut
-} from 'lucide-react'
+import { Loader2, Maximize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react'
+import { VideoTransportBar } from './VideoTransportBar'
 
 export interface MediaZoomViewerProps {
   kind: 'image' | 'video'
@@ -34,11 +23,15 @@ function appendCompatParam(url: string): string {
   return `${url}&compat=1`
 }
 
-function formatTimecode(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '00:00.0'
-  const m = Math.floor(sec / 60)
-  const s = sec - m * 60
-  return `${String(m).padStart(2, '0')}:${s < 10 ? '0' : ''}${s.toFixed(1)}`
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true
+  if (tag === 'INPUT') {
+    const type = (target as HTMLInputElement).type?.toLowerCase()
+    return type !== 'range' && type !== 'button' && type !== 'checkbox'
+  }
+  return false
 }
 
 function clampPan(
@@ -58,8 +51,8 @@ function clampPan(
 }
 
 /**
- * 增强型单画面审片舞台：支持图片与视频鼠标滚轮缩放、放大后拖拽平移观察、
- * 视频统一时间轴逐帧步进与 4K/8K 浏览器解码异常自动切换兼容预览流。
+ * 增强型单画面审片舞台（亮/暗双主题自适应）：
+ * 支持图片与视频滚轮缩放、拖拽平移观察、空格播放/暂停、逐帧步进与 4K/8K 自动兼容预览降级。
  */
 export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
   kind,
@@ -192,35 +185,70 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
     return () => cancelAnimationFrame(rafId)
   }, [kind])
 
-  const togglePlay = () => {
+  const togglePlay = useCallback(() => {
     const v = vidRef.current
     if (!v) return
     if (v.paused) {
-      void v.play()
+      void v.play().catch(() => {})
     } else {
       v.pause()
     }
-  }
+  }, [])
 
-  const seekTo = (t: number) => {
-    const v = vidRef.current
-    if (!v) return
-    const maxDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration
-    const clamped = Math.max(0, Math.min(maxDur || t, t))
-    setCurrentTime(clamped)
-    try {
-      v.currentTime = clamped
-    } catch {
-      // ignore
+  const seekTo = useCallback(
+    (t: number) => {
+      const v = vidRef.current
+      if (!v) return
+      const maxDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration
+      const clamped = Math.max(0, Math.min(maxDur || t, t))
+      setCurrentTime(clamped)
+      try {
+        v.currentTime = clamped
+      } catch {
+        // ignore
+      }
+    },
+    [duration]
+  )
+
+  const stepFrame = useCallback(
+    (delta: number) => {
+      const v = vidRef.current
+      if (!v) return
+      v.pause()
+      seekTo((v.currentTime || 0) + delta * FRAME_STEP_SEC)
+    },
+    [seekTo]
+  )
+
+  // 全局空格键播放/暂停 & 左右方向键逐帧步进
+  useEffect(() => {
+    if (kind !== 'video') return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (isEditableKeyboardTarget(e.target)) return
+      if (e.code === 'Space' || e.key === ' ') {
+        if (e.repeat) return
+        e.preventDefault()
+        e.stopPropagation()
+        togglePlay()
+        return
+      }
+      if (e.code === 'ArrowLeft') {
+        e.preventDefault()
+        e.stopPropagation()
+        stepFrame(-1)
+        return
+      }
+      if (e.code === 'ArrowRight') {
+        e.preventDefault()
+        e.stopPropagation()
+        stepFrame(1)
+      }
     }
-  }
-
-  const stepFrame = (delta: number) => {
-    const v = vidRef.current
-    if (!v) return
-    v.pause()
-    seekTo((v.currentTime || 0) + delta * FRAME_STEP_SEC)
-  }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [kind, togglePlay, stepFrame])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.button !== 1) return
@@ -244,7 +272,9 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
     const rect = el?.getBoundingClientRect()
     const w = rect?.width || 800
     const h = rect?.height || 450
-    setPan(clampPan(d.origX + (e.clientX - d.startX), d.origY + (e.clientY - d.startY), zoomRef.current, w, h))
+    setPan(
+      clampPan(d.origX + (e.clientX - d.startX), d.origY + (e.clientY - d.startY), zoomRef.current, w, h)
+    )
   }
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -277,7 +307,9 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
         e.preventDefault()
         e.stopPropagation()
       }}
-      className={`relative flex h-full w-full max-h-full max-w-full flex-col overflow-hidden bg-black shadow-2xl select-none${rounded ? ' rounded-2xl' : ''}`}
+      className={`relative flex h-full w-full max-h-full max-w-full flex-col overflow-hidden border border-[var(--studio-border-strong)] bg-[var(--studio-surface)] shadow-xl select-none${
+        rounded ? ' rounded-2xl' : ' rounded-xl'
+      }`}
     >
       <div
         ref={stageRef}
@@ -286,7 +318,7 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onDoubleClick={handleDoubleClick}
-        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden touch-none ${
+        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[var(--studio-surface-2)]/85 dark:bg-[#090b0f] touch-none ${
           zoom > 1.001 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
         }`}
       >
@@ -331,35 +363,44 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
           />
         )}
 
-        {/* 顶部悬浮缩放控制胶囊 */}
+        {/* 顶部悬浮缩放控制胶囊（亮/暗自适应） */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
-          className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/15 bg-black/70 px-1.5 py-1 text-xs text-white shadow-lg backdrop-blur-md"
+          className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/92 px-1.5 py-1 text-xs text-foreground shadow-lg backdrop-blur-md"
         >
           <button
             type="button"
             title="缩小"
-            onClick={() => applyZoom(zoom / 1.35)}
+            onClick={(e) => {
+              e.currentTarget.blur()
+              applyZoom(zoom / 1.35)
+            }}
             disabled={zoom <= MIN_ZOOM + 0.01}
-            className="flex size-6 items-center justify-center rounded-full text-white/80 hover:bg-white/15 hover:text-white disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+            className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition hover:bg-[var(--studio-surface-2)] hover:text-foreground disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
           >
             <ZoomOut className="size-3.5" />
           </button>
           <button
             type="button"
             title="点击重置 100%"
-            onClick={resetView}
-            className="min-w-[44px] rounded-full px-1.5 py-0.5 text-center font-mono text-[11.5px] tabular-nums text-white/95 hover:bg-white/15 cursor-pointer"
+            onClick={(e) => {
+              e.currentTarget.blur()
+              resetView()
+            }}
+            className="min-w-[44px] rounded-full px-1.5 py-0.5 text-center font-mono text-[11.5px] font-medium tabular-nums text-foreground transition hover:bg-[var(--studio-surface-2)] cursor-pointer"
           >
             {Math.round(zoom * 100)}%
           </button>
           <button
             type="button"
             title="放大"
-            onClick={() => applyZoom(zoom * 1.35)}
+            onClick={(e) => {
+              e.currentTarget.blur()
+              applyZoom(zoom * 1.35)
+            }}
             disabled={zoom >= MAX_ZOOM - 0.01}
-            className="flex size-6 items-center justify-center rounded-full text-white/80 hover:bg-white/15 hover:text-white disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+            className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition hover:bg-[var(--studio-surface-2)] hover:text-foreground disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
           >
             <ZoomIn className="size-3.5" />
           </button>
@@ -367,20 +408,26 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
             <button
               type="button"
               title="重置视角"
-              onClick={resetView}
-              className="flex size-6 items-center justify-center rounded-full text-white/80 hover:bg-white/15 hover:text-white cursor-pointer"
+              onClick={(e) => {
+                e.currentTarget.blur()
+                resetView()
+              }}
+              className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
             >
               <RotateCcw className="size-3.5" />
             </button>
           )}
           {onOpenLightbox && (
             <>
-              <span className="mx-0.5 h-3.5 w-px bg-white/20" />
+              <span className="mx-0.5 h-3.5 w-px bg-[var(--studio-border-strong)]" />
               <button
                 type="button"
                 title="全屏大图"
-                onClick={onOpenLightbox}
-                className="flex size-6 items-center justify-center rounded-full text-white/85 hover:bg-white/15 hover:text-white cursor-pointer"
+                onClick={(e) => {
+                  e.currentTarget.blur()
+                  onOpenLightbox()
+                }}
+                className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
               >
                 <Maximize2 className="size-3.5" />
               </button>
@@ -389,19 +436,21 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
         </div>
 
         {(compatHint || compatFallback) && kind === 'video' && (
-          <span className="pointer-events-none absolute right-3 top-3 z-20 rounded-full bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white/90 backdrop-blur-xs">
+          <span className="pointer-events-none absolute right-3 top-3 z-20 rounded-full border border-[var(--studio-border)] bg-[var(--studio-surface)]/90 px-2.5 py-1 text-[11px] font-medium text-foreground shadow-sm backdrop-blur-md">
             {compatHint || '兼容预览 · 下载为原画'}
           </span>
         )}
 
         {kind === 'video' && (buffering || loadError) && (
           <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center">
-            <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/80 px-3.5 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md">
+            <div className="inline-flex items-center gap-2 rounded-full border border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/92 px-3.5 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur-md">
               {loadError ? (
-                <span className="text-amber-300">视频流解码受限，请点击右上角下载查看原片</span>
+                <span className="text-amber-600 dark:text-amber-300">
+                  视频流解码受限，请点击右上角下载查看原片
+                </span>
               ) : (
                 <>
-                  <Loader2 className="size-3.5 animate-spin text-sky-400" />
+                  <Loader2 className="size-3.5 animate-spin text-[var(--studio-accent)]" />
                   <span>{compatFallback ? '正在准备高分辨率兼容预览流…' : '视频缓冲中…'}</span>
                 </>
               )}
@@ -411,76 +460,24 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
       </div>
 
       {kind === 'video' && (
-        <div
-          onPointerDown={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-          className="z-20 flex h-11 shrink-0 items-center gap-2.5 border-t border-white/10 bg-[#0d0e11]/95 px-3.5 text-xs text-white"
-        >
-          <button
-            type="button"
-            onClick={togglePlay}
-            title={isPlaying ? '暂停' : '播放'}
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-white/12 text-white hover:bg-white/22 cursor-pointer"
-          >
-            {isPlaying ? <Pause className="size-3.5" /> : <Play className="size-3.5 translate-x-[0.5px]" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => stepFrame(-1)}
-            title="上一帧"
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-white/75 hover:bg-white/12 hover:text-white cursor-pointer"
-          >
-            <SkipBack className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => stepFrame(1)}
-            title="下一帧"
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-white/75 hover:bg-white/12 hover:text-white cursor-pointer"
-          >
-            <SkipForward className="size-3.5" />
-          </button>
-
-          <span className="w-[96px] shrink-0 font-mono text-[11px] tabular-nums text-white/80">
-            {formatTimecode(currentTime)} / {formatTimecode(duration)}
-          </span>
-
-          <input
-            type="range"
-            min={0}
-            max={Math.max(duration, 0.01)}
-            step={0.01}
-            value={Math.min(currentTime, Math.max(duration, 0.01))}
-            onPointerDown={() => {
-              scrubbingRef.current = true
-            }}
-            onPointerUp={() => {
-              scrubbingRef.current = false
-            }}
-            onChange={(e) => seekTo(Number(e.target.value))}
-            className="h-1.5 flex-1 cursor-pointer accent-white"
-            aria-label="播放进度"
-          />
-
-          <button
-            type="button"
-            onClick={() => setPlaybackRate((r) => (r === 1 ? 0.5 : 1))}
-            title="切换播放倍速"
-            className="h-6 shrink-0 rounded-md bg-white/10 px-2 font-mono text-[11px] font-medium text-white/90 hover:bg-white/20 cursor-pointer"
-          >
-            {playbackRate}x
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsMuted((m) => !m)}
-            title={isMuted ? '取消静音' : '静音'}
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-white/80 hover:bg-white/12 hover:text-white cursor-pointer"
-          >
-            {isMuted ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
-          </button>
-        </div>
+        <VideoTransportBar
+          isPlaying={isPlaying}
+          currentTime={currentTime}
+          duration={duration}
+          playbackRate={playbackRate}
+          isMuted={isMuted}
+          onTogglePlay={togglePlay}
+          onStepFrame={stepFrame}
+          onSeek={seekTo}
+          onScrubStart={() => {
+            scrubbingRef.current = true
+          }}
+          onScrubEnd={() => {
+            scrubbingRef.current = false
+          }}
+          onToggleRate={() => setPlaybackRate((r) => (r === 1 ? 0.5 : 1))}
+          onToggleMute={() => setIsMuted((m) => !m)}
+        />
       )}
     </div>
   )

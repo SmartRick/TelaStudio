@@ -2,6 +2,12 @@ import { create } from 'zustand'
 import { toast } from 'sonner'
 import { configureMediaServer, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { createAssetId, createEmptyShot, getNextSlotIndex } from '@/shared/lib/directorHelpers'
+import {
+  parseStudioRoute,
+  syncStudioUrl,
+  updateDocumentTitle,
+  type StudioRoute
+} from '@/shared/lib/studioRouter'
 import type {
   AppConfig,
   AppPathsInfo,
@@ -82,6 +88,7 @@ interface StudioState {
   clearQuickPrefill: () => void
   setHomeSection: (section: HomeSection) => void
   goHome: (section?: HomeSection) => Promise<void>
+  syncFromUrl: (route: StudioRoute) => Promise<void>
   saveConfig: (patch: Partial<AppConfig>, options?: { skipEngineRestart?: boolean }) => Promise<void>
   startEngine: () => Promise<void>
   restartEngine: () => Promise<void>
@@ -124,11 +131,13 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null
 let listenersBound = false
 let lastUndoPushAt = 0
 
+const INITIAL_ROUTE = parseStudioRoute()
+
 export const useStudioStore = create<StudioState>((set, get) => ({
   initialized: false,
   initializing: false,
   viewMode: 'home',
-  homeSection: 'projects',
+  homeSection: INITIAL_ROUTE.viewMode === 'home' ? INITIAL_ROUTE.homeSection : 'projects',
   paths: null,
   config: null,
   doctor: null,
@@ -168,6 +177,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   applyQuickPrefill: (prefill) => {
+    syncStudioUrl(
+      {
+        viewMode: 'home',
+        homeSection: 'quick',
+        quickTab: prefill.tab
+      },
+      'push'
+    )
     set({
       quickPrefill: { ...prefill, nonce: Date.now() },
       viewMode: 'home',
@@ -177,21 +194,91 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   clearQuickPrefill: () => set({ quickPrefill: null }),
 
-  setHomeSection: (section) => set({ homeSection: section }),
+  setHomeSection: (section) => {
+    set({ viewMode: 'home', homeSection: section })
+    syncStudioUrl({ viewMode: 'home', homeSection: section }, 'push')
+  },
 
   goHome: async (section) => {
     await get().flushSave()
     const projects = await telaApi.listProjects().catch(() => get().projects)
-    set((s) => ({
+    const nextSection = section ?? get().homeSection
+    syncStudioUrl({ viewMode: 'home', homeSection: nextSection }, 'push')
+    set({
       viewMode: 'home',
-      homeSection: section ?? s.homeSection,
+      homeSection: nextSection,
       projects,
       activeProject: null,
       activeShotId: null,
       undoStack: [],
       redoStack: [],
       dirty: false
-    }))
+    })
+  },
+
+  syncFromUrl: async (route) => {
+    const cur = get()
+    if (!cur.initialized) return
+    if (route.viewMode === 'project') {
+      if (cur.viewMode === 'project' && cur.activeProject?.id === route.projectId) {
+        if (route.shotId && cur.activeProject.shots.some((s) => s.id === route.shotId)) {
+          set({ activeShotId: route.shotId })
+        }
+        updateDocumentTitle(route, cur.activeProject.title)
+        return
+      }
+      await cur.flushSave()
+      try {
+        const proj = await telaApi.getProject(route.projectId)
+        const targetShotId =
+          route.shotId && proj.shots.some((s) => s.id === route.shotId)
+            ? route.shotId
+            : proj.shots[0]?.id ?? null
+        lastUndoPushAt = 0
+        updateDocumentTitle({ viewMode: 'project', projectId: proj.id, shotId: targetShotId }, proj.title)
+        set({
+          activeProject: proj,
+          activeShotId: targetShotId,
+          viewMode: 'project',
+          undoStack: [],
+          redoStack: [],
+          dirty: false
+        })
+      } catch {
+        syncStudioUrl({ viewMode: 'home', homeSection: 'projects' }, 'replace')
+        set({
+          viewMode: 'home',
+          homeSection: 'projects',
+          activeProject: null,
+          activeShotId: null,
+          dirty: false
+        })
+        get().pushToast('info', '该项目已不存在，已返回项目列表')
+      }
+      return
+    }
+
+    if (cur.viewMode === 'project') {
+      await cur.flushSave()
+      const projects = await telaApi.listProjects().catch(() => get().projects)
+      updateDocumentTitle(route)
+      set({
+        viewMode: 'home',
+        homeSection: route.homeSection,
+        projects,
+        activeProject: null,
+        activeShotId: null,
+        undoStack: [],
+        redoStack: [],
+        dirty: false
+      })
+      return
+    }
+
+    updateDocumentTitle(route)
+    if (cur.homeSection !== route.homeSection) {
+      set({ homeSection: route.homeSection })
+    }
   },
 
   bootstrap: async () => {
@@ -286,32 +373,76 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         })
       }
 
-      const [projects, packs, refmods, historyPage, runtimeState] = await Promise.all([
-        telaApi.listProjects().catch(() => []),
-        telaApi.listModelPacks().catch(() => []),
-        telaApi.listRefmods().catch(() => []),
-        telaApi.listGenerationHistory({ limit: 1 }).catch(() => null),
-        telaApi.getWebRuntimeState().catch(() => null)
-      ])
+      const initialRoute = parseStudioRoute()
+      const [projects, packs, refmods, historyPage, runtimeState, restoredProject] =
+        await Promise.all([
+          telaApi.listProjects().catch(() => []),
+          telaApi.listModelPacks().catch(() => []),
+          telaApi.listRefmods().catch(() => []),
+          telaApi.listGenerationHistory({ limit: 1 }).catch(() => null),
+          telaApi.getWebRuntimeState().catch(() => null),
+          initialRoute.viewMode === 'project'
+            ? telaApi.getProject(initialRoute.projectId).catch(() => null)
+            : Promise.resolve(null)
+        ])
 
-      set((s) => ({
-        projects,
-        activeProject: null,
-        activeShotId: null,
-        viewMode: 'home',
-        homeSection: 'projects',
-        modelPacks: packs,
-        refmods,
-        historyCount: historyPage?.total ?? 0,
-        liveJobs: runtimeState?.liveJobs
-          ? { ...runtimeState.liveJobs, ...s.liveJobs }
-          : s.liveJobs,
-        downloads: runtimeState?.downloads
-          ? { ...runtimeState.downloads, ...s.downloads }
-          : s.downloads,
-        initialized: true,
-        initializing: false
-      }))
+      if (initialRoute.viewMode === 'project' && restoredProject) {
+        const restoredShotId =
+          initialRoute.shotId &&
+          restoredProject.shots.some((sh) => sh.id === initialRoute.shotId)
+            ? initialRoute.shotId
+            : restoredProject.shots[0]?.id ?? null
+        syncStudioUrl(
+          { viewMode: 'project', projectId: restoredProject.id, shotId: restoredShotId },
+          'replace',
+          restoredProject.title
+        )
+        set((s) => ({
+          projects,
+          activeProject: restoredProject,
+          activeShotId: restoredShotId,
+          viewMode: 'project',
+          homeSection: 'projects',
+          modelPacks: packs,
+          refmods,
+          historyCount: historyPage?.total ?? 0,
+          liveJobs: runtimeState?.liveJobs
+            ? { ...runtimeState.liveJobs, ...s.liveJobs }
+            : s.liveJobs,
+          downloads: runtimeState?.downloads
+            ? { ...runtimeState.downloads, ...s.downloads }
+            : s.downloads,
+          initialized: true,
+          initializing: false
+        }))
+      } else {
+        const targetSection: HomeSection =
+          initialRoute.viewMode === 'home' ? initialRoute.homeSection : 'projects'
+        if (initialRoute.viewMode === 'project') {
+          syncStudioUrl({ viewMode: 'home', homeSection: 'projects' }, 'replace')
+          get().pushToast('info', '上次打开的项目已不存在，已返回项目列表')
+        } else {
+          syncStudioUrl(initialRoute, 'replace')
+        }
+        set((s) => ({
+          projects,
+          activeProject: null,
+          activeShotId: null,
+          viewMode: 'home',
+          homeSection: targetSection,
+          modelPacks: packs,
+          refmods,
+          historyCount: historyPage?.total ?? 0,
+          liveJobs: runtimeState?.liveJobs
+            ? { ...runtimeState.liveJobs, ...s.liveJobs }
+            : s.liveJobs,
+          downloads: runtimeState?.downloads
+            ? { ...runtimeState.downloads, ...s.downloads }
+            : s.downloads,
+          initialized: true,
+          initializing: false
+        }))
+      }
 
       if (boot.doctor.ok && !boot.engine.running) {
         void get().startEngine()
@@ -427,10 +558,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().flushSave()
     try {
       const proj = await telaApi.getProject(projectId)
+      const firstShot = proj.shots[0]?.id ?? null
       lastUndoPushAt = 0
+      syncStudioUrl(
+        { viewMode: 'project', projectId: proj.id, shotId: firstShot },
+        'push',
+        proj.title
+      )
       set({
         activeProject: proj,
-        activeShotId: proj.shots[0]?.id ?? null,
+        activeShotId: firstShot,
         viewMode: 'project',
         undoStack: [],
         redoStack: [],
@@ -446,11 +583,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const proj = await telaApi.createProject(title, template, aspectRatio)
       const projects = await telaApi.listProjects()
+      const firstShot = proj.shots[0]?.id ?? null
       lastUndoPushAt = 0
+      syncStudioUrl(
+        { viewMode: 'project', projectId: proj.id, shotId: firstShot },
+        'push',
+        proj.title
+      )
       set({
         projects,
         activeProject: proj,
-        activeShotId: proj.shots[0]?.id ?? null,
+        activeShotId: firstShot,
         viewMode: 'project',
         undoStack: [],
         redoStack: [],
@@ -466,6 +609,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const summary = await telaApi.renameProject(projectId, title)
       const projects = await telaApi.listProjects()
+      if (get().activeProject?.id === projectId) {
+        updateDocumentTitle(
+          { viewMode: 'project', projectId, shotId: get().activeShotId },
+          summary.title
+        )
+      }
       set((s) => ({
         projects,
         activeProject:
@@ -495,6 +644,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       await telaApi.deleteProject(projectId)
       const projects = await telaApi.listProjects()
       const wasActive = get().activeProject?.id === projectId
+      if (wasActive) {
+        syncStudioUrl({ viewMode: 'home', homeSection: 'projects' }, 'replace')
+      }
       set((s) => ({
         projects,
         activeProject: wasActive ? null : s.activeProject,
@@ -517,10 +669,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       await get().flushSave()
       const imported = await telaApi.importProjectPack(zip)
       const projects = await telaApi.listProjects()
+      const firstShot = imported.shots[0]?.id ?? null
+      syncStudioUrl(
+        { viewMode: 'project', projectId: imported.id, shotId: firstShot },
+        'push',
+        imported.title
+      )
       set({
         projects,
         activeProject: imported,
-        activeShotId: imported.shots[0]?.id ?? null,
+        activeShotId: firstShot,
         viewMode: 'project',
         undoStack: [],
         redoStack: [],
@@ -537,10 +695,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       await get().flushSave()
       const proj = await telaApi.promoteQuickToProject(itemId)
       const projects = await telaApi.listProjects()
+      const firstShot = proj.shots[0]?.id ?? null
+      syncStudioUrl(
+        { viewMode: 'project', projectId: proj.id, shotId: firstShot },
+        'push',
+        proj.title
+      )
       set({
         projects,
         activeProject: proj,
-        activeShotId: proj.shots[0]?.id ?? null,
+        activeShotId: firstShot,
         viewMode: 'project',
         undoStack: [],
         redoStack: [],
@@ -706,7 +870,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  setActiveShotId: (shotId) => set({ activeShotId: shotId }),
+  setActiveShotId: (shotId) => {
+    set({ activeShotId: shotId })
+    const proj = get().activeProject
+    if (get().viewMode === 'project' && proj) {
+      syncStudioUrl(
+        { viewMode: 'project', projectId: proj.id, shotId },
+        'replace',
+        proj.title
+      )
+    }
+  },
 
   updateActiveShot: (updater) => {
     const sid = get().activeShotId

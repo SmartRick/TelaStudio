@@ -10,6 +10,7 @@ import { HomeShell } from '@/features/home/HomeShell'
 import { DirectorStudioView } from '@/features/director/DirectorStudioView'
 import { OnboardingModal } from '@/features/onboarding/OnboardingModal'
 import { useTheme } from '@/hooks/useTheme'
+import { subscribeStudioRoute } from '@/shared/lib/studioRouter'
 import { isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 
@@ -19,6 +20,7 @@ export const App: React.FC = () => {
   const viewMode = useStudioStore((s) => s.viewMode)
   const activeProject = useStudioStore((s) => s.activeProject)
   const bootstrap = useStudioStore((s) => s.bootstrap)
+  const syncFromUrl = useStudioStore((s) => s.syncFromUrl)
   const refreshEngineStatus = useStudioStore((s) => s.refreshEngineStatus)
 
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -62,6 +64,13 @@ export const App: React.FC = () => {
       cancelled = true
     }
   }, [bootstrap])
+
+  useEffect(() => {
+    if (!initialized) return
+    return subscribeStudioRoute((route) => {
+      void syncFromUrl(route)
+    })
+  }, [initialized, syncFromUrl])
 
   useEffect(() => {
     if (authLocked || !authChecked) return

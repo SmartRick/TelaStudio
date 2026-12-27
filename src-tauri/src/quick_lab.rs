@@ -23,8 +23,9 @@ use crate::paths::{AppConfig, AppPaths};
 use crate::project::store::{self, now_ms};
 use crate::project::types::{DirectorAsset, DirectorMediaRef, DirectorProject, DirectorShotTake};
 use crate::tela::client::{
-    extract_tela_error, is_ledger_gate_bug, is_vram_oom_error, run_tela_cli_render,
-    translate_common_error, JobProgressEvent, RenderController,
+    extract_tela_error, is_http_option_disallowed, is_ledger_gate_bug, is_vram_oom_error,
+    requires_cli_render, run_tela_cli_render, translate_common_error, JobProgressEvent,
+    RenderController,
 };
 use crate::tela::compiler::{
     compute_canvas_dimensions, compute_image_dimensions, is_4bit_model, is_fasth3_model,
@@ -588,6 +589,148 @@ pub async fn run_quick_video_with_source(
     .await
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickUpscaleOptions {
+    /// 目标放大倍率（SeedVR2 支持 1.5 / 2.0 / 3.0 / 4.0；RelayVSR 由权重决定 2x 或 4x）
+    #[serde(default)]
+    pub scale: Option<f64>,
+    /// RelayVSR 细节锐化强度（0.0..=1.0）
+    #[serde(default)]
+    pub detail: Option<f64>,
+    /// RelayVSR 视频刷新间隔帧数（>= 1，仅视频有效）
+    #[serde(default)]
+    pub interval: Option<u32>,
+    /// SeedVR2 色彩校正算法："lab" | "wavelet" | "adain" | "off"
+    #[serde(default)]
+    pub color_fix: Option<String>,
+    /// SeedVR2 纹理细节注入幅度（0.0..=0.5）
+    #[serde(default)]
+    pub noise: Option<f64>,
+    /// SeedVR2 显存分块尺寸（像素，如 512 / 768 / 1024）
+    #[serde(default)]
+    pub tile: Option<u32>,
+    /// SeedVR2 分块重叠像素（如 32 / 64 / 96）
+    #[serde(default)]
+    pub tile_overlap: Option<u32>,
+    /// SeedVR2 视频时序批帧数（自动对齐 4k+1，如 5 / 9 / 13 / 17；仅视频有效）
+    #[serde(default)]
+    pub batch: Option<u32>,
+    /// SeedVR2 视频时序重叠帧数（0..=4；仅视频有效）
+    #[serde(default)]
+    pub overlap: Option<u32>,
+    /// 随机种子（> 0 时固定）
+    #[serde(default)]
+    pub seed: Option<i64>,
+    /// TaoMate-RefVSR 引导精修提示词（仅视频）
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// TaoMate-RefVSR 精修重绘幅度（0.15..=0.85）
+    #[serde(default)]
+    pub denoise: Option<f64>,
+    /// TaoMate-RefVSR 步数（1 或 2）
+    #[serde(default)]
+    pub steps: Option<u32>,
+}
+
+fn format_scale_token(scale: f64) -> String {
+    let clamped = scale.clamp(1.2, 4.0);
+    if (clamped - clamped.round()).abs() < 0.05 {
+        format!("{}", clamped.round() as u32)
+    } else {
+        let s = format!("{clamped:.1}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// 根据 TELA 0.6.1 各超分引擎实测支持的修饰符白名单，构造精确的 `--upscaler` 规格串与展示倍率标签
+pub fn build_upscaler_spec(
+    base_spec: &str,
+    is_still_image: bool,
+    opts: &QuickUpscaleOptions,
+) -> (String, String) {
+    let trimmed = base_spec.trim();
+    let base_low = trimmed
+        .split(':')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+
+    if base_low == "taomate_refvsr" {
+        return ("taomate_refvsr".to_string(), "RefVSR 2x".to_string());
+    }
+
+    let mut parts: Vec<String> = vec![trimmed.to_string()];
+
+    if base_low.starts_with("relayvsr") {
+        // RelayVSR 实测支持：x2, x4, detail=, interval=, vae=, quant=, seed=
+        if let Some(detail) = opts.detail.filter(|v| v.is_finite()) {
+            let d = detail.clamp(0.0, 1.0);
+            parts.push(format!("detail={d:.2}"));
+        }
+        if !is_still_image {
+            if let Some(interval) = opts.interval.filter(|&v| v >= 1) {
+                parts.push(format!("interval={}", interval.clamp(1, 64)));
+            }
+        }
+        if let Some(seed) = opts.seed.filter(|&s| s > 0) {
+            parts.push(format!("seed={seed}"));
+        }
+        let scale_label = if base_low.contains("x4") { "4x" } else { "2x" }.to_string();
+        return (parts.join(":"), scale_label);
+    }
+
+    if base_low.starts_with("seedvr2") {
+        // SeedVR2 实测支持：x<scale>, vae=, quant=, color-fix=, batch=, overlap=, tile=, tile-overlap=, noise=, seed=
+        let mut scale_label = "2x".to_string();
+        if let Some(scale) = opts.scale.filter(|v| v.is_finite() && *v > 1.05) {
+            let tok = format_scale_token(scale);
+            scale_label = format!("{tok}x");
+            if !trimmed.contains(":x") {
+                parts.push(format!("x{tok}"));
+            }
+        }
+        if let Some(cf) = opts
+            .color_fix
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|s| matches!(s.as_str(), "lab" | "wavelet" | "adain" | "off"))
+        {
+            parts.push(format!("color-fix={cf}"));
+        }
+        if let Some(noise) = opts.noise.filter(|v| v.is_finite() && *v >= 0.0) {
+            let n = noise.clamp(0.0, 0.5);
+            parts.push(format!("noise={n:.2}"));
+        }
+        if let Some(tile) = opts.tile.filter(|&v| v >= 256) {
+            let t = tile.clamp(256, 2048);
+            parts.push(format!("tile={t}"));
+            if let Some(tov) = opts.tile_overlap.filter(|&v| v > 0) {
+                parts.push(format!("tile-overlap={}", tov.clamp(16, t / 2)));
+            }
+        }
+        if !is_still_image {
+            if let Some(batch) = opts.batch.filter(|&v| v >= 5) {
+                // SeedVR2 要求 batch_frames = 4n + 1
+                let snapped = ((((batch.clamp(5, 33) - 1) as f64 / 4.0).round() as u32) * 4 + 1)
+                    .clamp(5, 33);
+                parts.push(format!("batch={snapped}"));
+            }
+            if let Some(ov) = opts.overlap {
+                parts.push(format!("overlap={}", ov.min(4)));
+            }
+        }
+        if let Some(seed) = opts.seed.filter(|&s| s > 0) {
+            parts.push(format!("seed={seed}"));
+        }
+        return (parts.join(":"), scale_label);
+    }
+
+    let scale_label = if base_low.contains("x4") { "4x" } else { "2x" }.to_string();
+    (parts.join(":"), scale_label)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_quick_upscale(
     app: &AppEventSink,
@@ -598,8 +741,7 @@ pub async fn run_quick_upscale(
     cfg: &AppConfig,
     source_path: &str,
     upscaler: &str,
-    prompt: Option<&str>,
-    denoise: Option<f64>,
+    options: QuickUpscaleOptions,
 ) -> AppResult<QuickOutputItem> {
     run_quick_upscale_with_source(
         app,
@@ -610,8 +752,7 @@ pub async fn run_quick_upscale(
         cfg,
         source_path,
         upscaler,
-        prompt,
-        denoise,
+        options,
         "quick_lab",
     )
     .await
@@ -627,23 +768,24 @@ pub async fn run_quick_upscale_with_source(
     cfg: &AppConfig,
     source_path: &str,
     upscaler: &str,
-    prompt: Option<&str>,
-    denoise: Option<f64>,
+    options: QuickUpscaleOptions,
     history_source: &str,
 ) -> AppResult<QuickOutputItem> {
     let src_abs = resolve_input_path(paths, source_path)?;
     let is_still_image = is_image_file_path(&src_abs);
     // 先校验目标超分引擎及配套 VAE 是否完整安装，避免复制大文件或触发服务端误报 prompt 缺失
     let inv = scan_model_inventory(paths, cfg);
-    let up_name = validate_upscaler_ready(&inv, upscaler)?;
+    let up_base = validate_upscaler_ready(&inv, upscaler)?;
 
-    if up_name == "taomate_refvsr" && is_still_image {
+    if up_base == "taomate_refvsr" && is_still_image {
         return Err(AppError::msg(
             "TaoMate-RefVSR 为视频潜空间引导超分引擎，静图超清放大请选择 RelayVSR 或 SeedVR2",
         ));
     }
 
-    // 拷贝一份轻量副本到 outputs/quick/sources 以便在前端 A/B 卷帘对比；若提交/渲染失败立即回收
+    let (up_spec, scale_label) = build_upscaler_spec(&up_base, is_still_image, &options);
+
+    // 拷贝一份轻量副本到 outputs/quick/sources 以便在前端 A/B 对比；若提交/渲染失败立即回收
     let src_dir = quick_dir(paths).join("sources");
     fs::create_dir_all(&src_dir)?;
     let uid = &Uuid::new_v4().simple().to_string()[..10];
@@ -661,15 +803,8 @@ pub async fn run_quick_upscale_with_source(
         .and_then(|s| s.to_str())
         .unwrap_or(if is_still_image { "本地图片" } else { "本地视频" })
         .to_string();
-    let scale_label = if up_name.to_ascii_lowercase().contains("x4") {
-        "4x"
-    } else if up_name == "taomate_refvsr" {
-        "RefVSR 2x"
-    } else {
-        "2x"
-    };
 
-    // 分支 A：静图超清放大（RelayVSR 2x/4x / SeedVR2 3B/7B 原生直出 PNG）
+    // 分支 A：静图超清放大（RelayVSR 2x/4x / SeedVR2 3B/7B 原生直出 PNG，支持完整细节/倍率/色彩校正/分块参数）
     if is_still_image {
         let submitted_at = now_ms();
         let started = Instant::now();
@@ -682,7 +817,7 @@ pub async fn run_quick_upscale_with_source(
 
         let body = json!({
             "refs": [copied_src.to_string_lossy().to_string()],
-            "upscaler": up_name,
+            "upscaler": up_spec,
             "options": []
         });
 
@@ -750,8 +885,8 @@ pub async fn run_quick_upscale_with_source(
                         quick_item_id: None,
                         prompt: prompt_label,
                         negative_prompt: None,
-                        model: Some(up_name.clone()),
-                        preset: Some(format!("upscale:{up_name}")),
+                        model: Some(up_base.clone()),
+                        preset: Some(format!("upscale:{up_spec}")),
                         aspect_ratio: None,
                         width: None,
                         height: None,
@@ -761,9 +896,9 @@ pub async fn run_quick_upscale_with_source(
                         steps: None,
                         cfg: None,
                         sampler: None,
-                        seed: None,
+                        seed: options.seed,
                         audio_mode: None,
-                        upscaler: Some(up_name),
+                        upscaler: Some(up_spec.clone()),
                         ref_mode: None,
                         first_frame_rel: None,
                         last_frame_rel: None,
@@ -778,6 +913,8 @@ pub async fn run_quick_upscale_with_source(
                         execution_path: Some("cli_image_upscale".into()),
                         error: if is_cancel { None } else { Some(msg.clone()) },
                         extra_params: json!({
+                            "upscaler": up_spec,
+                            "upscaleOptions": options,
                             "vramBudget": cfg.vram_budget,
                             "quantProfile": cfg.quant_profile,
                         }),
@@ -819,9 +956,9 @@ pub async fn run_quick_upscale_with_source(
                 width: probed.as_ref().map(|p| p.width),
                 height: probed.as_ref().map(|p| p.height),
                 duration_sec: None,
-                preset: Some(format!("upscale:{up_name}")),
-                model: Some(up_name.clone()),
-                seed: None,
+                preset: Some(format!("upscale:{up_spec}")),
+                model: Some(up_base.clone()),
+                seed: options.seed,
                 wall_ms: Some(wall_ms),
                 created_at: now_ms(),
             },
@@ -848,8 +985,8 @@ pub async fn run_quick_upscale_with_source(
                 quick_item_id: Some(item_id.clone()),
                 prompt: prompt_label,
                 negative_prompt: None,
-                model: Some(up_name.clone()),
-                preset: Some(format!("upscale:{up_name}")),
+                model: Some(up_base.clone()),
+                preset: Some(format!("upscale:{up_spec}")),
                 aspect_ratio: None,
                 width: probed.as_ref().map(|p| p.width),
                 height: probed.as_ref().map(|p| p.height),
@@ -859,9 +996,9 @@ pub async fn run_quick_upscale_with_source(
                 steps: None,
                 cfg: None,
                 sampler: None,
-                seed: None,
+                seed: options.seed,
                 audio_mode: None,
-                upscaler: Some(up_name.clone()),
+                upscaler: Some(up_spec.clone()),
                 ref_mode: None,
                 first_frame_rel: None,
                 last_frame_rel: None,
@@ -876,7 +1013,8 @@ pub async fn run_quick_upscale_with_source(
                 execution_path: Some("cli_image_upscale".into()),
                 error: None,
                 extra_params: json!({
-                    "upscaler": up_name,
+                    "upscaler": up_spec,
+                    "upscaleOptions": options,
                     "vramBudget": cfg.vram_budget,
                     "quantProfile": cfg.quant_profile,
                 }),
@@ -902,7 +1040,7 @@ pub async fn run_quick_upscale_with_source(
     }
 
     // 分支 B：TaoMate-RefVSR 提示词引导潜空间 2x 视频超分
-    if up_name == "taomate_refvsr" {
+    if up_base == "taomate_refvsr" {
         let base_model = inv
             .default_ref2va
             .clone()
@@ -923,10 +1061,18 @@ pub async fn run_quick_upscale_with_source(
         let bw = (((src_w.max(256) as f64) / 32.0).round() as u32 * 32).clamp(256, 1280);
         let bh = (((src_h.max(256) as f64) / 32.0).round() as u32 * 32).clamp(256, 1280);
         let frames = snap_minimax_frames(src_dur.clamp(0.5, 15.0), 24);
-        let eff_denoise = denoise.unwrap_or(0.5).clamp(0.15, 0.85);
-        let user_prompt = prompt.map(str::trim).filter(|s| !s.is_empty());
+        let eff_denoise = options.denoise.unwrap_or(0.5).clamp(0.15, 0.85);
+        let eff_steps = options.steps.unwrap_or(2).clamp(1, 2);
+        let user_prompt = options
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let eff_prompt = user_prompt.unwrap_or("high detail, sharp textures, crisp cinematic footage");
-        let seed = (rand::random::<u32>() as i64 % 2_000_000_000) + 1;
+        let seed = options
+            .seed
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| (rand::random::<u32>() as i64 % 2_000_000_000) + 1);
 
         let body = json!({
             "model": base_model,
@@ -935,7 +1081,7 @@ pub async fn run_quick_upscale_with_source(
             "height": bh,
             "frames": frames,
             "seed": seed,
-            "steps": 2,
+            "steps": eff_steps,
             "cfg": 1.0,
             "sampler": "euler",
             "preview": "auto",
@@ -944,7 +1090,7 @@ pub async fn run_quick_upscale_with_source(
             "options": [
                 format!("canvas={}", copied_src.to_string_lossy()),
                 format!("lora={adapter}:1.00:fold"),
-                format!("latent-upscaler={upsampler_file}:denoise={eff_denoise:.2}")
+                format!("latent-upscaler={upsampler_file}:denoise={eff_denoise:.2}:steps={eff_steps}")
             ]
         });
 
@@ -989,10 +1135,10 @@ pub async fn run_quick_upscale_with_source(
         return res;
     }
 
-    // 分支 C：标准像素视频超清放大（RelayVSR 2x/4x / SeedVR2 3B/7B）
+    // 分支 C：标准像素视频超清放大（RelayVSR 2x/4x / SeedVR2 3B/7B，支持完整细节/倍率/色彩校正/分块/时序批次参数）
     let body = json!({
         "videos": [copied_src.to_string_lossy().to_string()],
-        "options": [format!("upscaler={up_name}")],
+        "options": [format!("upscaler={up_spec}")],
         "pix_fmt": "yuv420p"
     });
 
@@ -1010,9 +1156,9 @@ pub async fn run_quick_upscale_with_source(
         &format!("{scale_label} 超清 · {file_label}"),
         &body,
         src_rel,
-        None,
-        Some(format!("upscale:{up_name}")),
-        Some(up_name.clone()),
+        options.seed.filter(|&s| s > 0),
+        Some(format!("upscale:{up_spec}")),
+        Some(up_base),
         &format!("{scale_label} 超清增强"),
         QuickHistoryCtx {
             task_kind: "upscale".into(),
@@ -1023,7 +1169,7 @@ pub async fn run_quick_upscale_with_source(
             ref_image_rels: Vec::new(),
             ref_video_rels: Vec::new(),
             ref_audio_rels: Vec::new(),
-            upscaler: Some(up_name),
+            upscaler: Some(up_spec),
             turbo_engine: None,
             latent_upscale: None,
             codec_opsd: None,
@@ -1134,221 +1280,234 @@ async fn submit_quick_video_job(
         );
     };
 
-    let (port, api_key) = supervisor.ensure_started(cfg).await?;
     let http = supervisor.http();
-    let payload_bytes = serde_json::to_vec(body)?;
-    let submit_url = format!("http://127.0.0.1:{port}/v1/videos");
+    let mut use_cli_fallback = requires_cli_render(body);
+    let mut job_id = format!("cli_{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let mut final_wall_ms: Option<f64> = None;
+    let mut port: u16 = 0;
+    let mut api_key = String::new();
 
-    let resp = http
-        .post(&submit_url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .header("Content-Length", payload_bytes.len().to_string())
-        .body(payload_bytes)
-        .send()
-        .await?;
-    let st = resp.status();
-    let txt = resp.text().await.unwrap_or_default();
-    if !st.is_success() {
-        let friendly = extract_tela_error(&txt);
-        record_failure("failed", Some(friendly.clone()), "serve");
-        let _ = app.emit(
-            "tela://job-progress",
-            JobProgressEvent {
-                job_id: String::new(),
-                project_id: "quick_lab".into(),
-                shot_id: "quick_lab".into(),
-                shot_title: shot_title.into(),
-                status: "failed".into(),
-                progress: 0,
-                phase_label: "提交失败".into(),
-                elapsed_s: 0.0,
-                preview_url: None,
-                preview_seq: 0,
-                error: Some(friendly.clone()),
-            },
-        );
-        return Err(AppError::msg(friendly));
-    }
+    if !use_cli_fallback {
+        let (p, k) = supervisor.ensure_started(cfg).await?;
+        port = p;
+        api_key = k;
+        let payload_bytes = serde_json::to_vec(body)?;
+        let submit_url = format!("http://127.0.0.1:{port}/v1/videos");
 
-    let created: Value = serde_json::from_str(&txt)?;
-    let job_id = created
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::msg("引擎未返回任务 ID"))?
-        .to_string();
-    controller.set_active_job(Some(job_id.clone())).await;
+        let resp = http
+            .post(&submit_url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .header("Content-Length", payload_bytes.len().to_string())
+            .body(payload_bytes)
+            .send()
+            .await?;
+        let st = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        if !st.is_success() {
+            if is_http_option_disallowed(&txt) {
+                use_cli_fallback = true;
+            } else {
+                let friendly = extract_tela_error(&txt);
+                record_failure("failed", Some(friendly.clone()), "serve");
+                let _ = app.emit(
+                    "tela://job-progress",
+                    JobProgressEvent {
+                        job_id: String::new(),
+                        project_id: "quick_lab".into(),
+                        shot_id: "quick_lab".into(),
+                        shot_title: shot_title.into(),
+                        status: "failed".into(),
+                        progress: 0,
+                        phase_label: "提交失败".into(),
+                        elapsed_s: 0.0,
+                        preview_url: None,
+                        preview_seq: 0,
+                        error: Some(friendly.clone()),
+                    },
+                );
+                return Err(AppError::msg(friendly));
+            }
+        } else {
+            let created: Value = serde_json::from_str(&txt)?;
+            job_id = created
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| AppError::msg("引擎未返回任务 ID"))?
+                .to_string();
+            controller.set_active_job(Some(job_id.clone())).await;
 
-    let _ = app.emit(
-        "tela://job-progress",
-        JobProgressEvent {
-            job_id: job_id.clone(),
-            project_id: "quick_lab".into(),
-            shot_id: "quick_lab".into(),
-            shot_title: shot_title.into(),
-            status: "queued".into(),
-            progress: 1,
-            phase_label: "已进入队列，正在准备权重…".into(),
-            elapsed_s: 0.0,
-            preview_url: None,
-            preview_seq: 0,
-            error: None,
-        },
-    );
-
-    let status_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
-    let preview_endpoint = format!("http://127.0.0.1:{port}/v1/videos/{job_id}/preview");
-    let preview_file = paths.live_preview_dir.join(format!("{job_id}.png"));
-    let preview_rel = format!("data/live_preview/{job_id}.png");
-
-    let mut last_preview_seq = 0u64;
-    let final_wall_ms: Option<f64>;
-    let mut use_cli_fallback = false;
-
-    loop {
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        if controller.is_cancelled() {
-            let del_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
-            let _ = http
-                .delete(&del_url)
-                .header("Authorization", format!("Bearer {api_key}"))
-                .send()
-                .await;
-            let _ = tokio::fs::remove_file(&preview_file).await;
-            controller.set_active_job(None).await;
-            record_failure("cancelled", None, "serve");
             let _ = app.emit(
                 "tela://job-progress",
                 JobProgressEvent {
-                    job_id,
+                    job_id: job_id.clone(),
                     project_id: "quick_lab".into(),
                     shot_id: "quick_lab".into(),
                     shot_title: shot_title.into(),
-                    status: "cancelled".into(),
-                    progress: 0,
-                    phase_label: "已停止生成".into(),
+                    status: "queued".into(),
+                    progress: 1,
+                    phase_label: "已进入队列，正在准备权重…".into(),
                     elapsed_s: 0.0,
                     preview_url: None,
+                    preview_seq: 0,
+                    error: None,
+                },
+            );
+        }
+    }
+
+    let preview_file = paths.live_preview_dir.join(format!("{job_id}.png"));
+    let mut last_preview_seq = 0u64;
+    if !use_cli_fallback {
+        let status_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
+        let preview_endpoint = format!("http://127.0.0.1:{port}/v1/videos/{job_id}/preview");
+        let preview_rel = format!("data/live_preview/{job_id}.png");
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            if controller.is_cancelled() {
+                let del_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
+                let _ = http
+                    .delete(&del_url)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .send()
+                    .await;
+                let _ = tokio::fs::remove_file(&preview_file).await;
+                controller.set_active_job(None).await;
+                record_failure("cancelled", None, "serve");
+                let _ = app.emit(
+                    "tela://job-progress",
+                    JobProgressEvent {
+                        job_id,
+                        project_id: "quick_lab".into(),
+                        shot_id: "quick_lab".into(),
+                        shot_title: shot_title.into(),
+                        status: "cancelled".into(),
+                        progress: 0,
+                        phase_label: "已停止生成".into(),
+                        elapsed_s: 0.0,
+                        preview_url: None,
+                        preview_seq: last_preview_seq,
+                        error: None,
+                    },
+                );
+                return Err(AppError::msg("已取消当前生成任务"));
+            }
+
+            let poll = http
+                .get(&status_url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .send()
+                .await?;
+            if !poll.status().is_success() {
+                let _ = tokio::fs::remove_file(&preview_file).await;
+                controller.set_active_job(None).await;
+                return Err(AppError::msg("查询生成进度失败，请检查引擎状态"));
+            }
+            let info: Value = poll.json().await?;
+            let state = info.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress");
+            let progress = info.get("progress").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let elapsed_s = info.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let preview_avail = info.get("preview_available").and_then(|v| v.as_bool()).unwrap_or(false);
+            let preview_seq = info.get("preview_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+
+            let mut preview_url = None;
+            if preview_avail && preview_seq > last_preview_seq && state == "in_progress" {
+                if let Ok(pr) = http
+                    .get(&preview_endpoint)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .send()
+                    .await
+                {
+                    if pr.status().is_success() {
+                        if let Ok(bytes) = pr.bytes().await {
+                            if tokio::fs::write(&preview_file, &bytes).await.is_ok() {
+                                last_preview_seq = preview_seq;
+                                preview_url = Some(format!(
+                                    "{}&seq={}",
+                                    media_server.media_url(&preview_rel),
+                                    preview_seq
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if last_preview_seq > 0 && state == "in_progress" {
+                preview_url = Some(format!(
+                    "{}&seq={}",
+                    media_server.media_url(&preview_rel),
+                    last_preview_seq
+                ));
+            }
+
+            if state == "failed" {
+                let err_msg = info
+                    .pointer("/error/message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("生成失败")
+                    .to_string();
+                let _ = tokio::fs::remove_file(&preview_file).await;
+                let del_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
+                let _ = http
+                    .delete(&del_url)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .send()
+                    .await;
+
+                if is_ledger_gate_bug(&err_msg) || is_vram_oom_error(&err_msg) {
+                    use_cli_fallback = true;
+                    final_wall_ms = None;
+                    break;
+                }
+
+                let friendly = translate_common_error(&err_msg);
+                controller.set_active_job(None).await;
+                record_failure("failed", Some(friendly.clone()), "serve");
+                let _ = app.emit(
+                    "tela://job-progress",
+                    JobProgressEvent {
+                        job_id,
+                        project_id: "quick_lab".into(),
+                        shot_id: "quick_lab".into(),
+                        shot_title: shot_title.into(),
+                        status: "failed".into(),
+                        progress,
+                        phase_label: "生成失败".into(),
+                        elapsed_s,
+                        preview_url: None,
+                        preview_seq: last_preview_seq,
+                        error: Some(friendly.clone()),
+                    },
+                );
+                return Err(AppError::msg(friendly));
+            }
+
+            if state == "completed" {
+                final_wall_ms = info.pointer("/tela/wall_ms").and_then(|v| v.as_f64());
+                break;
+            }
+
+            let _ = app.emit(
+                "tela://job-progress",
+                JobProgressEvent {
+                    job_id: job_id.clone(),
+                    project_id: "quick_lab".into(),
+                    shot_id: "quick_lab".into(),
+                    shot_title: shot_title.into(),
+                    status: state.into(),
+                    progress,
+                    phase_label: if state == "queued" {
+                        "队列准备中…".into()
+                    } else {
+                        format!("推理生成中 ({progress}%)")
+                    },
+                    elapsed_s,
+                    preview_url,
                     preview_seq: last_preview_seq,
                     error: None,
                 },
             );
-            return Err(AppError::msg("已取消当前生成任务"));
         }
-
-        let poll = http
-            .get(&status_url)
-            .header("Authorization", format!("Bearer {api_key}"))
-            .send()
-            .await?;
-        if !poll.status().is_success() {
-            let _ = tokio::fs::remove_file(&preview_file).await;
-            controller.set_active_job(None).await;
-            return Err(AppError::msg("查询生成进度失败，请检查引擎状态"));
-        }
-        let info: Value = poll.json().await?;
-        let state = info.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress");
-        let progress = info.get("progress").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let elapsed_s = info.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let preview_avail = info.get("preview_available").and_then(|v| v.as_bool()).unwrap_or(false);
-        let preview_seq = info.get("preview_seq").and_then(|v| v.as_u64()).unwrap_or(0);
-
-        let mut preview_url = None;
-        if preview_avail && preview_seq > last_preview_seq && state == "in_progress" {
-            if let Ok(pr) = http
-                .get(&preview_endpoint)
-                .header("Authorization", format!("Bearer {api_key}"))
-                .send()
-                .await
-            {
-                if pr.status().is_success() {
-                    if let Ok(bytes) = pr.bytes().await {
-                        if tokio::fs::write(&preview_file, &bytes).await.is_ok() {
-                            last_preview_seq = preview_seq;
-                            preview_url = Some(format!(
-                                "{}&seq={}",
-                                media_server.media_url(&preview_rel),
-                                preview_seq
-                            ));
-                        }
-                    }
-                }
-            }
-        } else if last_preview_seq > 0 && state == "in_progress" {
-            preview_url = Some(format!(
-                "{}&seq={}",
-                media_server.media_url(&preview_rel),
-                last_preview_seq
-            ));
-        }
-
-        if state == "failed" {
-            let err_msg = info
-                .pointer("/error/message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("生成失败")
-                .to_string();
-            let _ = tokio::fs::remove_file(&preview_file).await;
-            let del_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
-            let _ = http
-                .delete(&del_url)
-                .header("Authorization", format!("Bearer {api_key}"))
-                .send()
-                .await;
-
-            if is_ledger_gate_bug(&err_msg) || is_vram_oom_error(&err_msg) {
-                use_cli_fallback = true;
-                final_wall_ms = None;
-                break;
-            }
-
-            let friendly = translate_common_error(&err_msg);
-            controller.set_active_job(None).await;
-            record_failure("failed", Some(friendly.clone()), "serve");
-            let _ = app.emit(
-                "tela://job-progress",
-                JobProgressEvent {
-                    job_id,
-                    project_id: "quick_lab".into(),
-                    shot_id: "quick_lab".into(),
-                    shot_title: shot_title.into(),
-                    status: "failed".into(),
-                    progress,
-                    phase_label: "生成失败".into(),
-                    elapsed_s,
-                    preview_url: None,
-                    preview_seq: last_preview_seq,
-                    error: Some(friendly.clone()),
-                },
-            );
-            return Err(AppError::msg(friendly));
-        }
-
-        if state == "completed" {
-            final_wall_ms = info.pointer("/tela/wall_ms").and_then(|v| v.as_f64());
-            break;
-        }
-
-        let _ = app.emit(
-            "tela://job-progress",
-            JobProgressEvent {
-                job_id: job_id.clone(),
-                project_id: "quick_lab".into(),
-                shot_id: "quick_lab".into(),
-                shot_title: shot_title.into(),
-                status: state.into(),
-                progress,
-                phase_label: if state == "queued" {
-                    "队列准备中…".into()
-                } else {
-                    format!("推理生成中 ({progress}%)")
-                },
-                elapsed_s,
-                preview_url,
-                preview_seq: last_preview_seq,
-                error: None,
-            },
-        );
     }
 
     let _ = tokio::fs::remove_file(&preview_file).await;
@@ -2609,5 +2768,74 @@ mod tests {
         let o3: Vec<String> = serde_json::from_value(b3["options"].clone()).unwrap();
         assert!(!o3.iter().any(|o| o.starts_with("dwd-adapter=")));
         assert!(o3.iter().any(|o| o == "window-frames=124"));
+    }
+
+    #[test]
+    fn test_build_upscaler_spec_respects_tela_engine_whitelists() {
+        // RelayVSR 静图：仅带 detail & seed，不带 interval/color-fix/tile
+        let (spec_rv_img, label_rv_img) = build_upscaler_spec(
+            "relayvsr",
+            true,
+            &QuickUpscaleOptions {
+                detail: Some(0.75),
+                interval: Some(8),
+                color_fix: Some("lab".into()),
+                tile: Some(512),
+                seed: Some(42),
+                ..Default::default()
+            },
+        );
+        assert_eq!(spec_rv_img, "relayvsr:detail=0.75:seed=42");
+        assert_eq!(label_rv_img, "2x");
+
+        // RelayVSR 4x 视频：支持 interval
+        let (spec_rv_vid, label_rv_vid) = build_upscaler_spec(
+            "relayvsr-x4",
+            false,
+            &QuickUpscaleOptions {
+                detail: Some(0.6),
+                interval: Some(8),
+                ..Default::default()
+            },
+        );
+        assert_eq!(spec_rv_vid, "relayvsr-x4:detail=0.60:interval=8");
+        assert_eq!(label_rv_vid, "4x");
+
+        // SeedVR2 7B 静图 3x：支持 scale/color-fix/noise/tile/tile-overlap/seed，忽略 batch/overlap
+        let (spec_s_img, label_s_img) = build_upscaler_spec(
+            "seedvr2-7b",
+            true,
+            &QuickUpscaleOptions {
+                scale: Some(3.0),
+                color_fix: Some("wavelet".into()),
+                noise: Some(0.06),
+                tile: Some(512),
+                tile_overlap: Some(64),
+                batch: Some(9),
+                overlap: Some(2),
+                seed: Some(123),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            spec_s_img,
+            "seedvr2-7b:x3:color-fix=wavelet:noise=0.06:tile=512:tile-overlap=64:seed=123"
+        );
+        assert_eq!(label_s_img, "3x");
+
+        // SeedVR2 3B 视频 1.5x：自动将 batch=10 对齐为 4k+1 (=9)
+        let (spec_s_vid, label_s_vid) = build_upscaler_spec(
+            "seedvr2",
+            false,
+            &QuickUpscaleOptions {
+                scale: Some(1.5),
+                color_fix: Some("lab".into()),
+                batch: Some(10),
+                overlap: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(spec_s_vid, "seedvr2:x1.5:color-fix=lab:batch=9:overlap=1");
+        assert_eq!(label_s_vid, "1.5x");
     }
 }

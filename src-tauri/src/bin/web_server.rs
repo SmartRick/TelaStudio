@@ -12,7 +12,7 @@
 //! - `GET/POST/DELETE /mcp`：同端口挂载标准 MCP Streamable HTTP 端点（动态受 MCP 开关与 Bearer Token 保护）
 //! - 可选访问鉴权：设置 `TELA_WEB_PASSWORD`（或 `TELA_WEB_TOKEN`）环境变量即可启用登录密码保护
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
@@ -30,6 +30,7 @@ use rand::distributions::Alphanumeric;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -69,16 +70,86 @@ struct WebTaskRecord {
     finished_at: Option<u64>,
 }
 
+const WEB_SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+
 struct WebServerState {
     app: AppState,
     event_tx: broadcast::Sender<AppEventMessage>,
     media_token: String,
     uploads_dir: PathBuf,
+    sessions_file: PathBuf,
     web_password: Option<String>,
-    sessions: RwLock<HashSet<String>>,
+    /// 持久化会话表：key = sha256(session_token), value = 过期 epoch 秒
+    sessions: RwLock<HashMap<String, u64>>,
     tasks: RwLock<HashMap<String, WebTaskRecord>>,
     live_jobs: RwLock<HashMap<String, Value>>,
     downloads: RwLock<HashMap<String, Value>>,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn hash_session_token(raw: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// 加载或创建持久化媒体访问令牌（重启服务后保持稳定，避免已打开页面的媒体流与浏览器缓存失效）
+fn load_or_create_media_token(data_dir: &StdPath) -> String {
+    let token_path = data_dir.join("web_media_token");
+    if let Ok(raw) = std::fs::read_to_string(&token_path) {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 20 && trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return trimmed.to_string();
+        }
+    }
+    let token: String = rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(28)
+        .map(char::from)
+        .collect();
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&token_path, &token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+    }
+    token
+}
+
+fn load_persisted_sessions(path: &StdPath) -> HashMap<String, u64> {
+    let now = now_epoch_secs();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut map: HashMap<String, u64> = serde_json::from_str(&raw).unwrap_or_default();
+    map.retain(|_, &mut exp| exp > now);
+    map
+}
+
+fn save_persisted_sessions(path: &StdPath, sessions: &HashMap<String, u64>) {
+    let now = now_epoch_secs();
+    let live: HashMap<&String, &u64> = sessions.iter().filter(|(_, &exp)| exp > now).collect();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(json) = serde_json::to_string(&live) {
+        if std::fs::write(&tmp, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
 }
 
 fn now_epoch_ms() -> u64 {
@@ -127,7 +198,17 @@ async fn is_web_authorized(
     };
 
     if let Some(sess) = extract_cookie(headers, "tela_session") {
-        if state.sessions.read().await.contains(sess) {
+        let hashed = hash_session_token(sess);
+        let now = now_epoch_secs();
+        if state
+            .sessions
+            .read()
+            .await
+            .get(&hashed)
+            .copied()
+            .map(|exp| exp > now)
+            .unwrap_or(false)
+        {
             return true;
         }
     }
@@ -182,11 +263,9 @@ async fn main() {
     let (event_tx, _) = broadcast::channel::<AppEventMessage>(512);
     let events = AppEventSink::from_broadcast(event_tx.clone());
 
-    let media_token: String = rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(28)
-        .map(char::from)
-        .collect();
+    let media_token = load_or_create_media_token(&paths.data_dir);
+    let sessions_file = paths.data_dir.join("web_sessions.json");
+    let persisted_sessions = load_persisted_sessions(&sessions_file);
     // 同源相对路径 `/media?token=...&path=...`，穿透云端 HTTPS 反代零跨域
     let media_server = LocalMediaServer::from_parts(String::new(), media_token.clone());
 
@@ -240,8 +319,9 @@ async fn main() {
         event_tx: event_tx.clone(),
         media_token: media_token.clone(),
         uploads_dir,
+        sessions_file,
         web_password: web_password.clone(),
-        sessions: RwLock::new(HashSet::new()),
+        sessions: RwLock::new(persisted_sessions),
         tasks: RwLock::new(HashMap::new()),
         live_jobs: RwLock::new(HashMap::new()),
         downloads: RwLock::new(HashMap::new()),
@@ -276,7 +356,7 @@ async fn main() {
     );
 
     let index_html = dist_dir.join("index.html");
-    let static_service = ServeDir::new(&dist_dir).not_found_service(ServeFile::new(&index_html));
+    let static_service = ServeDir::new(&dist_dir).fallback(ServeFile::new(&index_html));
 
     let router = Router::new()
         .merge(api_router)
@@ -491,11 +571,16 @@ async fn handle_auth_login(
         .take(48)
         .map(char::from)
         .collect();
-    state.sessions.write().await.insert(session_token.clone());
+    let exp = now_epoch_secs().saturating_add(WEB_SESSION_TTL_SECS);
+    {
+        let mut sessions = state.sessions.write().await;
+        sessions.insert(hash_session_token(&session_token), exp);
+        save_persisted_sessions(&state.sessions_file, &sessions);
+    }
 
     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     if let Ok(cookie) = HeaderValue::from_str(&format!(
-        "tela_session={session_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800"
+        "tela_session={session_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={WEB_SESSION_TTL_SECS}"
     )) {
         resp.headers_mut().insert(header::SET_COOKIE, cookie);
     }
@@ -507,7 +592,10 @@ async fn handle_auth_logout(
     headers: HeaderMap,
 ) -> Response {
     if let Some(sess) = extract_cookie(&headers, "tela_session") {
-        state.sessions.write().await.remove(sess);
+        let mut sessions = state.sessions.write().await;
+        if sessions.remove(&hash_session_token(sess)).is_some() {
+            save_persisted_sessions(&state.sessions_file, &sessions);
+        }
     }
     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     resp.headers_mut().insert(
@@ -1395,11 +1483,20 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
                 prompt: Option<String>,
                 #[serde(default)]
                 denoise: Option<f64>,
+                #[serde(default)]
+                options: Option<tela_studio_lib::quick_lab::QuickUpscaleOptions>,
             }
             let a: A = parse_args(args)?;
             to_val(
-                ops::quick_upscale_video(state, a.source_path, a.upscaler, a.prompt, a.denoise)
-                    .await?,
+                ops::quick_upscale_video(
+                    state,
+                    a.source_path,
+                    a.upscaler,
+                    a.prompt,
+                    a.denoise,
+                    a.options,
+                )
+                .await?,
             )
         }
         "promote_quick_to_project" => {

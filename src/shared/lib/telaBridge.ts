@@ -27,6 +27,7 @@ import type {
   ProbedAudioInfo,
   QuickImageRequest,
   QuickOutputItem,
+  QuickUpscaleOptions,
   QuickVideoRequest,
   ServerDirListing,
   StorageDiagnostics,
@@ -730,13 +731,14 @@ export const telaApi = {
   quickUpscaleVideo: (
     sourcePath: string,
     upscaler: string,
-    options?: { prompt?: string | null; denoise?: number | null }
+    options?: QuickUpscaleOptions
   ) =>
     rpcInvoke<QuickOutputItem>('quick_upscale_video', {
       sourcePath,
       upscaler,
       prompt: options?.prompt ?? null,
-      denoise: options?.denoise ?? null
+      denoise: options?.denoise ?? null,
+      options: options ?? null
     }),
   promoteQuickToProject: (itemId: string) =>
     rpcInvoke<DirectorProject>('promote_quick_to_project', { itemId }),

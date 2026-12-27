@@ -41,11 +41,23 @@ import { BRAND_CONFIG } from '@/shared/constants/brand'
 import { ServerFolderDialog } from '@/components/studio/ServerFolderDialog'
 import { formatBytes } from '@/shared/lib/directorHelpers'
 import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+import { readLocalJson, writeLocalJson } from '@/shared/lib/studioStorage'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type { ModelFileSpec, ModelsStorageSummary } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
 type PackFilter = 'all' | 'core' | 'image' | 'turbo' | 'upscale' | 'editing' | 'installed'
+
+const MODEL_PREFS_KEY = 'tela-studio:models-prefs:v1'
+const VALID_PACK_FILTERS: ReadonlySet<PackFilter> = new Set([
+  'all',
+  'core',
+  'image',
+  'turbo',
+  'upscale',
+  'editing',
+  'installed'
+])
 
 export const ModelCenterView: React.FC = () => {
   const doctor = useStudioStore((s) => s.doctor)
@@ -61,9 +73,21 @@ export const ModelCenterView: React.FC = () => {
   const cancelDownload = useStudioStore((s) => s.cancelDownload)
   const pushToast = useStudioStore((s) => s.pushToast)
 
-  const [filter, setFilter] = useState<PackFilter>('all')
+  const initialModelPrefs = useMemo(() => {
+    const saved = readLocalJson<{ filter?: PackFilter; onlyMissing?: boolean }>(MODEL_PREFS_KEY, {})
+    return {
+      filter: saved.filter && VALID_PACK_FILTERS.has(saved.filter) ? saved.filter : 'all',
+      onlyMissing: Boolean(saved.onlyMissing)
+    }
+  }, [])
+
+  const [filter, setFilter] = useState<PackFilter>(initialModelPrefs.filter)
   const [search, setSearch] = useState('')
-  const [onlyMissing, setOnlyMissing] = useState(false)
+  const [onlyMissing, setOnlyMissing] = useState(initialModelPrefs.onlyMissing)
+
+  useEffect(() => {
+    writeLocalJson(MODEL_PREFS_KEY, { filter, onlyMissing })
+  }, [filter, onlyMissing])
   const [refreshing, setRefreshing] = useState(false)
   const [storage, setStorage] = useState<ModelsStorageSummary | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ModelFileSpec | null>(null)

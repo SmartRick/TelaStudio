@@ -15,6 +15,7 @@ import { MaskEditorModal } from '@/features/director/MaskEditorModal'
 import { DirectorAdvancedSheet } from '@/features/director/DirectorAdvancedSheet'
 import { ResizerHandle } from '@/components/studio/ResizerHandle'
 import { isTauriRuntime, telaApi, uploadBrowserFiles } from '@/shared/lib/telaBridge'
+import { readLocalJson, writeLocalJson } from '@/shared/lib/studioStorage'
 import { useStudioStore } from '@/stores/useStudioStore'
 
 interface Props {
@@ -44,6 +45,36 @@ function isEditableElement(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
 }
 
+const DIRECTOR_LAYOUT_KEY = 'tela-studio:director-layout:v1'
+
+interface DirectorLayoutPrefs {
+  showAssetBin: boolean
+  showInspector: boolean
+  leftWidth: number
+  rightWidth: number
+  dockHeight: number
+}
+
+function loadDirectorLayoutPrefs(): DirectorLayoutPrefs {
+  const saved = readLocalJson<Partial<DirectorLayoutPrefs>>(DIRECTOR_LAYOUT_KEY, {})
+  return {
+    showAssetBin: typeof saved.showAssetBin === 'boolean' ? saved.showAssetBin : true,
+    showInspector: typeof saved.showInspector === 'boolean' ? saved.showInspector : true,
+    leftWidth:
+      typeof saved.leftWidth === 'number' && Number.isFinite(saved.leftWidth)
+        ? Math.max(240, Math.min(520, saved.leftWidth))
+        : DEFAULT_LEFT,
+    rightWidth:
+      typeof saved.rightWidth === 'number' && Number.isFinite(saved.rightWidth)
+        ? Math.max(300, Math.min(600, saved.rightWidth))
+        : DEFAULT_RIGHT,
+    dockHeight:
+      typeof saved.dockHeight === 'number' && Number.isFinite(saved.dockHeight)
+        ? Math.max(200, Math.min(540, saved.dockHeight))
+        : DEFAULT_DOCK
+  }
+}
+
 export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOpenChange }) => {
   const project = useStudioStore((s) => s.activeProject)
   const activeShotId = useStudioStore((s) => s.activeShotId)
@@ -59,11 +90,25 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
   const playheadBus = useMemo(() => new PlayheadBus(), [])
   const [playback, setPlayback] = useState<DirectorPlaybackState>(INITIAL_PLAYBACK)
 
-  const [showAssetBin, setShowAssetBin] = useState(true)
-  const [showInspector, setShowInspector] = useState(true)
-  const [leftWidth, setLeftWidth] = useState(DEFAULT_LEFT)
-  const [rightWidth, setRightWidth] = useState(DEFAULT_RIGHT)
-  const [dockHeight, setDockHeight] = useState(DEFAULT_DOCK)
+  const initialLayout = useMemo(() => loadDirectorLayoutPrefs(), [])
+  const [showAssetBin, setShowAssetBin] = useState(initialLayout.showAssetBin)
+  const [showInspector, setShowInspector] = useState(initialLayout.showInspector)
+  const [leftWidth, setLeftWidth] = useState(initialLayout.leftWidth)
+  const [rightWidth, setRightWidth] = useState(initialLayout.rightWidth)
+  const [dockHeight, setDockHeight] = useState(initialLayout.dockHeight)
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      writeLocalJson(DIRECTOR_LAYOUT_KEY, {
+        showAssetBin,
+        showInspector,
+        leftWidth,
+        rightWidth,
+        dockHeight
+      })
+    }, 200)
+    return () => clearTimeout(timer)
+  }, [showAssetBin, showInspector, leftWidth, rightWidth, dockHeight])
   const [dragHovering, setDragHovering] = useState(false)
 
   const [workshopOpen, setWorkshopOpen] = useState(false)

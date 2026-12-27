@@ -57,12 +57,18 @@ bash scripts/build-web-linux.sh /root/tela-studio
    - **Viggle Remake**：必须切换专用权重 `viggle_remake_swap`（人物替换，需参考图/定锚/角色卡）或 `viggle_remake_edit`（视频编辑擦除，可无参考图），且严格遵守 `viggle-remake.txt`（`lora=none`, `cfg=1.0`, `sampler=euler`, `knots=1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0`, `spark=on`, 非滑窗加 `keyframe-until=0.9`），绝不可叠加 Pika/FL2V Turbo LoRA。
    - **FastH3-OmniRef-8step**：已内置 8 步蒸馏，必须 `lora=none`, `cfg=1.0`, `steps=8`, `sampler=euler`，不可再叠加 Turbo LoRA。
    - **AnyFlow 2.0 4 步**：必须配 `steps=4`, `sampler=euler`, `cfg=1.0`, `shift=12/3`, `spark=on`。
-   - **π-H3 1.5 DWD**：不是 `--lora`，必须经 `dwd-adapter=<file>` 挂载 + `lora=none` + `cfg=1.0` + `steps=4/2`，且与滑窗 (`--window-frames`) / `--dub` 互斥；不可暴露在风格 LoRA 下拉框中。
+   - **π-H3 1.5 DWD**：不是 `--lora`，必须经 `dwd-adapter=<file>` 挂载 + `lora=none` + `cfg=1.0` + `steps=4/2`，且与滑窗 (`--window-frames`) / `--dub` 互斥；不可暴露在风格 LoRA 下拉框中。**【实测踩坑】`tela serve` v0.6.1 HTTP 接口禁止 `dwd-adapter`（返回 400 `option 'dwd-adapter' is not allowed over HTTP`），而 `tela render --dwd-adapter <bare_file>` 原生支持**；`client.rs` 与 `quick_lab.rs` 已通过 `requires_cli_render` 主动直连 CLI 渲染并在 HTTP 400 `is not allowed over http` 时自动回退（实测 π-H3 2-step 2.33s 仅 24.1s，TaoMate-RefVSR 2x 潜空间视频超分 66.5s）。
    - **CodecOPSD**：必须 `lora=codecopsd_minimax_h3_ref2va.safetensors:1.00:ref`（`:ref` 模式，不可 `:fold`）+ `ref-tokens=codec`，且与 ControlNet / 滑窗互斥。
    - **ControlNet-Union v2**：`controlnet=<file>:<strength>:<start>:<end>` + `control=<path>`；仅支持 INT8/BF16，与滑窗 / `--dub` / `--mask` / `--spectral` / `--step-cache` / CodecOPSD 互斥。
    - **Latent 3D 2x**：`latent-upscaler=minimax_h3_latent_upscaler_3d_v1_bf16.safetensors:x2:denoise=0.5`（`:denoise` 模式兼容滑窗，但与 `--dub` / `--extend` 互斥）。
    - **Video VAE FP16**：必须传 `--quant vae-video-dec=fp16`（同时校验 `minimax_h3_video_vae_fp16.safetensors` 存在）。
+   - **像素超分引擎白名单（图片 + 视频通用，实测 2272×960→4544×1920 仅 3.3s）**：
+     - `relayvsr` / `relayvsr-x4` 仅允许 `detail=<0..1>`、`interval=<n>`（视频）、`seed=<n>`、`vae=`、`quant=`（传入 `color-fix`/`tile` 会被拒）。
+     - `seedvr2` / `seedvr2-7b` 支持自由倍率 `x1.5`/`x2`/`x3`/`x4`、`color-fix=lab|wavelet|adain|off`、`noise=<0..0.5>`、`tile=<px>`、`tile-overlap=<px>`、`batch=<4k+1>`（视频）、`overlap=<n>`（视频）、`seed=<n>`（传入 `detail`/`interval` 会被拒）。
+     - `taomate_refvsr` 专用于视频潜空间 2x 引导超分，支持 `prompt`、`denoise=<0.15..0.85>`、`steps=1|2`、`seed`。
 10. **云端宿主机 CUDA 次版本兼容与浏览器 `<img>` 拖拽坑**：
     - 仙宫云容器复用宿主机物理驱动（不同节点可能调度到 Driver `610.43.03` / CUDA `13.3` 或 `615.78.08` / CUDA `13.4`），容器内不可升级宿主机内核驱动；`tela v0.6.1 cu134` 在 CUDA 13.3 宿主机上通过 CUDA 同大版本次版本兼容原生运行（`kernel_image_ok=true`），性能无差异。`doctor.rs` 仅在跨 CUDA 大版本或 `!kernel_ok` 时报驱动警告。
     - Chromium 拖拽页面内默认 `<img>` 时会在 `dataTransfer.types` 中注入 `'Files'`（表现为拖出一张缩略图 `.jpg`），从而误触全局 WebUI 上传蒙层或导致拖拽「最近创作」视频卡片时变成拖入 `.jpg` 缩略图。必须为对比组件与预览图设置 `draggable={false}` + `pointer-events-none`、为全局拖放监听加 `internalDomDrag`（`dragstart`/`dragend`）守卫，并为「最近创作」卡片配置自定义 `application/x-tela-quick-item` 载荷。
     - **4K/8K 超分视频浏览器黑屏（`4096×7168` H.264 High@L6.0）**：RelayVSR 4x 放大竖屏视频后分辨率可达 `4096×7168`，超出 Chromium 硬件 H.264 Level 5.1/5.2 解码上限（4096px），导致 `<video>` 黑屏或仅单侧播放。`/media?compat=1` 已内置按内容哈希去重的 `data/cache/web_preview/` 按需 FFmpeg 兼容预览代理（H.264 High@L5.1 + `faststart`，长边 ≤ 2560，零 base64），前端在分辨率超限或 `onError`/`videoWidth===0` 时自动降级预览流，原始高清文件下载完全不受影响。
+
+    - **Axum SPA 深度路径刷新返回 `200 OK`**：`tower_http::services::ServeDir::not_found_service(ServeFile)` 会返回 **HTTP 404**，必须使用 **`ServeDir::fallback(ServeFile::new(&index_html))`** 让 `/history`、`/quick`、`/projects/:id` 等深度路由直接返回 **HTTP 200**；同时 `media_token` 持久化至 `data/web_media_token`（`0600`）、登录会话哈希持久化至 `data/web_sessions.json`，并在 `doctor.rs` 缓存进程级硬件体检基线（刷新引导从 1.1s 降至 **2.4ms**）。

@@ -282,7 +282,11 @@ pub async fn render_director_shot_with_source(
     let _gpu_guard = controller
         .acquire_gpu(format!("渲染分镜 · {shot_title}"))
         .await;
-    let (port, api_key) = supervisor.ensure_started(cfg).await?;
+    let (port, api_key) = if requires_cli_render(&compiled.body) {
+        (0u16, String::new())
+    } else {
+        supervisor.ensure_started(cfg).await?
+    };
     let result = submit_and_collect_video_job(
         app,
         paths,
@@ -533,89 +537,58 @@ async fn submit_and_collect_video_job(
     };
 
     let http = supervisor.http();
-    let payload_bytes = serde_json::to_vec(body)?;
-    let submit_url = format!("http://127.0.0.1:{port}/v1/videos");
+    let mut use_cli_fallback = requires_cli_render(body);
+    let mut job_id = format!("cli_{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let mut final_wall_ms: Option<f64> = None;
 
-    let resp = http
-        .post(&submit_url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .header("Content-Length", payload_bytes.len().to_string())
-        .body(payload_bytes)
-        .send()
-        .await?;
+    if !use_cli_fallback {
+        let payload_bytes = serde_json::to_vec(body)?;
+        let submit_url = format!("http://127.0.0.1:{port}/v1/videos");
 
-    let status = resp.status();
-    let resp_text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let friendly = extract_tela_error(&resp_text);
-        record_failure("failed", Some(friendly.clone()), "serve");
-        let _ = app.emit(
-            "tela://job-progress",
-            JobProgressEvent {
-                job_id: String::new(),
-                project_id: project_id.to_string(),
-                shot_id: shot_id.to_string(),
-                shot_title: shot_title.to_string(),
-                status: "failed".to_string(),
-                progress: 0,
-                phase_label: "提交失败".to_string(),
-                elapsed_s: 0.0,
-                preview_url: None,
-                preview_seq: 0,
-                error: Some(friendly.clone()),
-            },
-        );
-        return Err(AppError::msg(friendly));
-    }
+        let resp = http
+            .post(&submit_url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .header("Content-Length", payload_bytes.len().to_string())
+            .body(payload_bytes)
+            .send()
+            .await?;
 
-    let created: Value = serde_json::from_str(&resp_text)?;
-    let job_id = created
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::msg("引擎未返回有效任务 ID"))?
-        .to_string();
-    controller.set_active_job(Some(job_id.clone())).await;
+        let status = resp.status();
+        let resp_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            if is_http_option_disallowed(&resp_text) {
+                use_cli_fallback = true;
+            } else {
+                let friendly = extract_tela_error(&resp_text);
+                record_failure("failed", Some(friendly.clone()), "serve");
+                let _ = app.emit(
+                    "tela://job-progress",
+                    JobProgressEvent {
+                        job_id: String::new(),
+                        project_id: project_id.to_string(),
+                        shot_id: shot_id.to_string(),
+                        shot_title: shot_title.to_string(),
+                        status: "failed".to_string(),
+                        progress: 0,
+                        phase_label: "提交失败".to_string(),
+                        elapsed_s: 0.0,
+                        preview_url: None,
+                        preview_seq: 0,
+                        error: Some(friendly.clone()),
+                    },
+                );
+                return Err(AppError::msg(friendly));
+            }
+        } else {
+            let created: Value = serde_json::from_str(&resp_text)?;
+            job_id = created
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| AppError::msg("引擎未返回有效任务 ID"))?
+                .to_string();
+            controller.set_active_job(Some(job_id.clone())).await;
 
-    let _ = app.emit(
-        "tela://job-progress",
-        JobProgressEvent {
-            job_id: job_id.clone(),
-            project_id: project_id.to_string(),
-            shot_id: shot_id.to_string(),
-            shot_title: shot_title.to_string(),
-            status: "queued".to_string(),
-            progress: 1,
-            phase_label: "已进入队列，正在准备权重...".to_string(),
-            elapsed_s: 0.0,
-            preview_url: None,
-            preview_seq: 0,
-            error: None,
-        },
-    );
-
-    // 轮询任务状态 + 拉取实时 TAE 预览（同时兼容所有 tela serve 版本，稳定不丢状态）
-    let status_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
-    let preview_endpoint = format!("http://127.0.0.1:{port}/v1/videos/{job_id}/preview");
-    let preview_file = paths.live_preview_dir.join(format!("{job_id}.png"));
-    let preview_rel = format!("data/live_preview/{job_id}.png");
-
-    let mut last_preview_seq: u64 = 0;
-    let final_wall_ms: Option<f64>;
-    let mut use_cli_fallback = false;
-
-    loop {
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        if controller.is_cancelled() {
-            let del_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
-            let _ = http
-                .delete(&del_url)
-                .header("Authorization", format!("Bearer {api_key}"))
-                .send()
-                .await;
-            let _ = tokio::fs::remove_file(&preview_file).await;
-            controller.set_active_job(None).await;
-            record_failure("cancelled", None, "serve");
             let _ = app.emit(
                 "tela://job-progress",
                 JobProgressEvent {
@@ -623,145 +596,185 @@ async fn submit_and_collect_video_job(
                     project_id: project_id.to_string(),
                     shot_id: shot_id.to_string(),
                     shot_title: shot_title.to_string(),
-                    status: "cancelled".to_string(),
-                    progress: 0,
-                    phase_label: "已停止生成".to_string(),
+                    status: "queued".to_string(),
+                    progress: 1,
+                    phase_label: "已进入队列，正在准备权重...".to_string(),
                     elapsed_s: 0.0,
                     preview_url: None,
+                    preview_seq: 0,
+                    error: None,
+                },
+            );
+        }
+    }
+
+    // 轮询任务状态 + 拉取实时 TAE 预览（同时兼容所有 tela serve 版本，稳定不丢状态）
+    let preview_file = paths.live_preview_dir.join(format!("{job_id}.png"));
+    let mut last_preview_seq: u64 = 0;
+    if !use_cli_fallback {
+        let status_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
+        let preview_endpoint = format!("http://127.0.0.1:{port}/v1/videos/{job_id}/preview");
+        let preview_rel = format!("data/live_preview/{job_id}.png");
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            if controller.is_cancelled() {
+                let del_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
+                let _ = http
+                    .delete(&del_url)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .send()
+                    .await;
+                let _ = tokio::fs::remove_file(&preview_file).await;
+                controller.set_active_job(None).await;
+                record_failure("cancelled", None, "serve");
+                let _ = app.emit(
+                    "tela://job-progress",
+                    JobProgressEvent {
+                        job_id: job_id.clone(),
+                        project_id: project_id.to_string(),
+                        shot_id: shot_id.to_string(),
+                        shot_title: shot_title.to_string(),
+                        status: "cancelled".to_string(),
+                        progress: 0,
+                        phase_label: "已停止生成".to_string(),
+                        elapsed_s: 0.0,
+                        preview_url: None,
+                        preview_seq: last_preview_seq,
+                        error: None,
+                    },
+                );
+                return Err(AppError::msg("已取消当前生成任务"));
+            }
+
+            let poll = http
+                .get(&status_url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .send()
+                .await?;
+
+            if !poll.status().is_success() {
+                controller.set_active_job(None).await;
+                return Err(AppError::msg("查询渲染进度失败，请检查引擎状态"));
+            }
+            let info: Value = poll.json().await?;
+            let st = info
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("in_progress");
+            let progress = info.get("progress").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let elapsed_s = info.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let preview_avail = info
+                .get("preview_available")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let preview_seq = info.get("preview_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+
+            let mut preview_url: Option<String> = None;
+            if preview_avail && preview_seq > last_preview_seq && st == "in_progress" {
+                if let Ok(p_resp) = http
+                    .get(&preview_endpoint)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .send()
+                    .await
+                {
+                    if p_resp.status().is_success() {
+                        if let Ok(bytes) = p_resp.bytes().await {
+                            if tokio::fs::write(&preview_file, &bytes).await.is_ok() {
+                                last_preview_seq = preview_seq;
+                                preview_url = Some(format!(
+                                    "{}&seq={}",
+                                    media_server.media_url(&preview_rel),
+                                    preview_seq
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else if last_preview_seq > 0 && st == "in_progress" {
+                preview_url = Some(format!(
+                    "{}&seq={}",
+                    media_server.media_url(&preview_rel),
+                    last_preview_seq
+                ));
+            }
+
+            if st == "failed" {
+                let err_msg = info
+                    .pointer("/error/message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("渲染失败")
+                    .to_string();
+                let _ = tokio::fs::remove_file(&preview_file).await;
+                let del_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
+                let _ = http
+                    .delete(&del_url)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .send()
+                    .await;
+
+                // TELA v0.6.1 serve 模式加载参考图/参考视频时存在上游 shared ledger gate 锁升级缺陷，
+                // 或常驻显存紧张导致 OOM 时，自动无缝切换为直连 `tela render` 推理（彻底停服释显存并支持自适应流式显存预算重试）
+                if is_ledger_gate_bug(&err_msg) || is_vram_oom_error(&err_msg) {
+                    use_cli_fallback = true;
+                    final_wall_ms = None;
+                    break;
+                }
+
+                let friendly = translate_common_error(&err_msg);
+                controller.set_active_job(None).await;
+                record_failure("failed", Some(friendly.clone()), "serve");
+                let _ = app.emit(
+                    "tela://job-progress",
+                    JobProgressEvent {
+                        job_id: job_id.clone(),
+                        project_id: project_id.to_string(),
+                        shot_id: shot_id.to_string(),
+                        shot_title: shot_title.to_string(),
+                        status: "failed".to_string(),
+                        progress,
+                        phase_label: "渲染失败".to_string(),
+                        elapsed_s,
+                        preview_url: None,
+                        preview_seq: last_preview_seq,
+                        error: Some(friendly.clone()),
+                    },
+                );
+                return Err(AppError::msg(friendly));
+            }
+
+            if st == "completed" {
+                final_wall_ms = info.pointer("/tela/wall_ms").and_then(|v| v.as_f64());
+                break;
+            }
+
+            let phase_label = if st == "queued" {
+                "队列等待中...".to_string()
+            } else if progress < 12 {
+                "文本与素材编码中...".to_string()
+            } else if progress < 92 {
+                format!("视频与原生音频生成中 ({progress}%)")
+            } else {
+                "正在解码并封装成片...".to_string()
+            };
+
+            let _ = app.emit(
+                "tela://job-progress",
+                JobProgressEvent {
+                    job_id: job_id.clone(),
+                    project_id: project_id.to_string(),
+                    shot_id: shot_id.to_string(),
+                    shot_title: shot_title.to_string(),
+                    status: st.to_string(),
+                    progress,
+                    phase_label,
+                    elapsed_s,
+                    preview_url,
                     preview_seq: last_preview_seq,
                     error: None,
                 },
             );
-            return Err(AppError::msg("已取消当前生成任务"));
         }
-
-        let poll = http
-            .get(&status_url)
-            .header("Authorization", format!("Bearer {api_key}"))
-            .send()
-            .await?;
-
-        if !poll.status().is_success() {
-            controller.set_active_job(None).await;
-            return Err(AppError::msg("查询渲染进度失败，请检查引擎状态"));
-        }
-        let info: Value = poll.json().await?;
-        let st = info
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("in_progress");
-        let progress = info.get("progress").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let elapsed_s = info.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let preview_avail = info
-            .get("preview_available")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let preview_seq = info.get("preview_seq").and_then(|v| v.as_u64()).unwrap_or(0);
-
-        let mut preview_url: Option<String> = None;
-        if preview_avail && preview_seq > last_preview_seq && st == "in_progress" {
-            if let Ok(p_resp) = http
-                .get(&preview_endpoint)
-                .header("Authorization", format!("Bearer {api_key}"))
-                .send()
-                .await
-            {
-                if p_resp.status().is_success() {
-                    if let Ok(bytes) = p_resp.bytes().await {
-                        if tokio::fs::write(&preview_file, &bytes).await.is_ok() {
-                            last_preview_seq = preview_seq;
-                            preview_url = Some(format!(
-                                "{}&seq={}",
-                                media_server.media_url(&preview_rel),
-                                preview_seq
-                            ));
-                        }
-                    }
-                }
-            }
-        } else if last_preview_seq > 0 && st == "in_progress" {
-            preview_url = Some(format!(
-                "{}&seq={}",
-                media_server.media_url(&preview_rel),
-                last_preview_seq
-            ));
-        }
-
-        if st == "failed" {
-            let err_msg = info
-                .pointer("/error/message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("渲染失败")
-                .to_string();
-            let _ = tokio::fs::remove_file(&preview_file).await;
-            let del_url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
-            let _ = http
-                .delete(&del_url)
-                .header("Authorization", format!("Bearer {api_key}"))
-                .send()
-                .await;
-
-            // TELA v0.6.1 serve 模式加载参考图/参考视频时存在上游 shared ledger gate 锁升级缺陷，
-            // 或常驻显存紧张导致 OOM 时，自动无缝切换为直连 `tela render` 推理（彻底停服释显存并支持自适应流式显存预算重试）
-            if is_ledger_gate_bug(&err_msg) || is_vram_oom_error(&err_msg) {
-                use_cli_fallback = true;
-                final_wall_ms = None;
-                break;
-            }
-
-            let friendly = translate_common_error(&err_msg);
-            controller.set_active_job(None).await;
-            record_failure("failed", Some(friendly.clone()), "serve");
-            let _ = app.emit(
-                "tela://job-progress",
-                JobProgressEvent {
-                    job_id: job_id.clone(),
-                    project_id: project_id.to_string(),
-                    shot_id: shot_id.to_string(),
-                    shot_title: shot_title.to_string(),
-                    status: "failed".to_string(),
-                    progress,
-                    phase_label: "渲染失败".to_string(),
-                    elapsed_s,
-                    preview_url: None,
-                    preview_seq: last_preview_seq,
-                    error: Some(friendly.clone()),
-                },
-            );
-            return Err(AppError::msg(friendly));
-        }
-
-        if st == "completed" {
-            final_wall_ms = info.pointer("/tela/wall_ms").and_then(|v| v.as_f64());
-            break;
-        }
-
-        let phase_label = if st == "queued" {
-            "队列等待中...".to_string()
-        } else if progress < 12 {
-            "文本与素材编码中...".to_string()
-        } else if progress < 92 {
-            format!("视频与原生音频生成中 ({progress}%)")
-        } else {
-            "正在解码并封装成片...".to_string()
-        };
-
-        let _ = app.emit(
-            "tela://job-progress",
-            JobProgressEvent {
-                job_id: job_id.clone(),
-                project_id: project_id.to_string(),
-                shot_id: shot_id.to_string(),
-                shot_title: shot_title.to_string(),
-                status: st.to_string(),
-                progress,
-                phase_label,
-                elapsed_s,
-                preview_url,
-                preview_seq: last_preview_seq,
-                error: None,
-            },
-        );
     }
 
     // 清理临时预览帧
@@ -1501,6 +1514,25 @@ pub fn is_vram_oom_error(msg: &str) -> bool {
         || low.contains("oom")
 }
 
+/// 检测请求中是否包含仅 `tela render` CLI 支持、而 `tela serve` HTTP 接口禁止的选项（如 `dwd-adapter=`）。
+pub fn requires_cli_render(body: &Value) -> bool {
+    body.get("options")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|opt| opt.trim().to_ascii_lowercase().starts_with("dwd-adapter="))
+        })
+        .unwrap_or(false)
+}
+
+/// 检测 `tela serve` HTTP 400 明确拒绝某原生选项的错误，便于无感回退至 `tela render` CLI。
+pub fn is_http_option_disallowed(err_text: &str) -> bool {
+    err_text
+        .to_ascii_lowercase()
+        .contains("is not allowed over http")
+}
+
 /// 解析显存预算字符串为 GB 数值（如 "12gb" -> Some(12)，"auto" -> None）
 fn parse_vram_budget_gb(spec: &str) -> Option<u32> {
     let s = spec.trim().to_ascii_lowercase();
@@ -2201,6 +2233,17 @@ mod tests {
             Some("8gb"),
         );
         assert!(override_args.windows(2).any(|w| w == ["--vram-budget", "8gb"]));
+
+        assert!(!requires_cli_render(&body));
+        let dwd_body = json!({
+            "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            "options": ["dwd-adapter=pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors"]
+        });
+        assert!(requires_cli_render(&dwd_body));
+        assert!(is_http_option_disallowed(
+            r#"{"error":{"message":"option 'dwd-adapter' is not allowed over HTTP"}}"#
+        ));
+        assert!(!is_http_option_disallowed("invalid request"));
     }
 
     #[tokio::test]

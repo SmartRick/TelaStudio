@@ -5,12 +5,42 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
 use crate::paths::{AppConfig, AppPaths};
+
+/// 进程级硬件体检缓存：页面刷新时复用已探测的显卡/驱动/内存基线，仅实时重扫模型清单（~2ms）
+static CACHED_DOCTOR_BASE: OnceLock<Mutex<Option<DoctorReport>>> = OnceLock::new();
+
+fn doctor_cache_slot() -> &'static Mutex<Option<DoctorReport>> {
+    CACHED_DOCTOR_BASE.get_or_init(|| Mutex::new(None))
+}
+
+/// 供启动引导（页面刷新）使用的快速体检：命中缓存时免重复拉起 `tela doctor` 子进程，但始终实时重扫本地模型目录
+pub async fn run_doctor_cached(paths: &AppPaths, cfg: &AppConfig) -> AppResult<DoctorReport> {
+    let tela_bin = paths.effective_tela_bin(cfg);
+    if tela_bin.exists() {
+        let cached = doctor_cache_slot()
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(mut rep) = cached {
+            if rep.has_tela_bin && rep.gpu_supported {
+                let inventory = scan_model_inventory(paths, cfg);
+                let has_ffmpeg = paths.ffmpeg_bin.exists() && paths.ffprobe_bin.exists();
+                rep.has_ffmpeg = has_ffmpeg;
+                rep.ok = rep.gpu_supported && inventory.video_ready && has_ffmpeg;
+                rep.inventory = inventory;
+                return Ok(rep);
+            }
+        }
+    }
+    run_doctor(paths, cfg).await
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -273,7 +303,7 @@ pub async fn run_doctor(paths: &AppPaths, cfg: &AppConfig) -> AppResult<DoctorRe
         has_ffmpeg,
     );
 
-    Ok(DoctorReport {
+    let report = DoctorReport {
         tela_version,
         ok: gpu_ok && kernel_image_ok && inventory.video_ready && has_ffmpeg,
         has_tela_bin: true,
@@ -292,7 +322,11 @@ pub async fn run_doctor(paths: &AppPaths, cfg: &AppConfig) -> AppResult<DoctorRe
         ram_avail_mb,
         recommendation,
         inventory,
-    })
+    };
+    if let Ok(mut slot) = doctor_cache_slot().lock() {
+        *slot = Some(report.clone());
+    }
+    Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]

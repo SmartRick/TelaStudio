@@ -26,6 +26,14 @@ import { Badge } from '@/components/ui/badge'
 import { Input, Textarea } from '@/components/ui/input'
 import { Slider, Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
 import { Progress, Switch } from '@/components/ui/primitives'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from '@/components/ui/menus'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
 import { MediaZoomViewer } from '@/components/studio/MediaZoomViewer'
 import {
@@ -41,6 +49,13 @@ import {
   telaApi,
   uploadBrowserFiles
 } from '@/shared/lib/telaBridge'
+import { parseStudioRoute, syncStudioUrl } from '@/shared/lib/studioRouter'
+import {
+  readLocalJson,
+  sanitizePersistedPath,
+  sanitizePersistedPathList,
+  writeLocalJson
+} from '@/shared/lib/studioStorage'
 import {
   AUTO_WINDOW_THRESHOLD_SEC,
   formatRelativeTime,
@@ -54,6 +69,7 @@ import type {
   DirectorAssetKind,
   DirectorQualityPreset,
   QuickOutputItem,
+  QuickUpscaleOptions,
   QuickVideoRefMode
 } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
@@ -61,6 +77,54 @@ import { cn } from '@/lib/utils'
 type QuickMode = 'video' | 'image' | 'upscale'
 
 const QUICK_ITEM_MIME = 'application/x-tela-quick-item'
+const QUICK_DRAFT_STORAGE_KEY = 'tela-studio:quick-draft:v1'
+
+interface QuickDraftStorage {
+  tab?: QuickMode
+  selectedId?: string | null
+  recentCollapsed?: boolean
+  vidPrompt?: string
+  vidRatio?: string
+  vidDuration?: number
+  vidPreset?: DirectorQualityPreset
+  vidTurboEngine?: 'auto' | 'anyflow2' | 'pih3_4step' | 'pih3_2step' | 'fasth3'
+  vidLatentUpscale?: boolean
+  vidCodecOpsd?: boolean
+  vidSeed?: string
+  vidAudio?: 'generate' | 'mute'
+  vidRefMode?: QuickVideoRefMode
+  firstFramePath?: string | null
+  lastFramePath?: string | null
+  refPaths?: string[]
+  refVideoPaths?: string[]
+  refAudioPaths?: string[]
+  imgMode?: 'generate' | 'edit'
+  imgModel?: 'auto' | 'h3_image' | 'ideogram'
+  imgPrompt?: string
+  imgRatio?: string
+  imgMp?: number
+  imgSrcPath?: string | null
+  imgRefPaths?: string[]
+  imgSnapback?: boolean
+  imgSeed?: string
+  upMediaMode?: 'image' | 'video'
+  upImageSourcePath?: string | null
+  upVideoSourcePath?: string | null
+  upscaler?: 'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b' | 'taomate_refvsr'
+  upScale?: number
+  upColorFix?: 'lab' | 'wavelet' | 'adain' | 'off'
+  upNoise?: number
+  upTile?: number
+  upTileOverlap?: number
+  upBatch?: number
+  upOverlap?: number
+  upDetail?: number
+  upInterval?: number
+  upPrompt?: string
+  upDenoise?: number
+  upSteps?: 1 | 2
+  upSeed?: string
+}
 
 function isImagePath(p?: string | null): boolean {
   return Boolean(p && /\.(png|jpe?g|webp|bmp)$/i.test(p.trim()))
@@ -151,12 +215,36 @@ export const QuickCreateView: React.FC = () => {
     hasRelayvsr || hasRelayvsrX4 || hasSeedvr23b || hasSeedvr27b || hasTaomateRefvsr
   const hasExtraTurboEngines = hasAnyflow2 || hasPih34step || hasPih32step || hasFasth3
 
-  const [tab, setTab] = useState<QuickMode>('video')
+  const savedDraft = useMemo(
+    () => readLocalJson<QuickDraftStorage>(QUICK_DRAFT_STORAGE_KEY, {}),
+    []
+  )
+  const initialUrlRoute = useMemo(() => parseStudioRoute(), [])
+  const initialTab: QuickMode =
+    initialUrlRoute.viewMode === 'home' &&
+    initialUrlRoute.homeSection === 'quick' &&
+    initialUrlRoute.quickTab
+      ? initialUrlRoute.quickTab
+      : savedDraft.tab === 'video' || savedDraft.tab === 'image' || savedDraft.tab === 'upscale'
+        ? savedDraft.tab
+        : 'video'
+  const initialUpMode: 'image' | 'video' =
+    initialUrlRoute.viewMode === 'home' &&
+    initialUrlRoute.homeSection === 'quick' &&
+    initialUrlRoute.upscaleMode
+      ? initialUrlRoute.upscaleMode
+      : savedDraft.upMediaMode === 'video' || savedDraft.upMediaMode === 'image'
+        ? savedDraft.upMediaMode
+        : 'image'
+
+  const [tab, setTab] = useState<QuickMode>(initialTab)
   const [history, setHistory] = useState<QuickOutputItem[]>([])
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(
+    typeof savedDraft.selectedId === 'string' ? savedDraft.selectedId : null
+  )
   const [compareOn, setCompareOn] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [recentCollapsed, setRecentCollapsed] = useState(false)
+  const [recentCollapsed, setRecentCollapsed] = useState(Boolean(savedDraft.recentCollapsed))
   const [recentDragHeight, setRecentDragHeight] = useState<number | null>(null)
   const [recentStripEl, setRecentStripEl] = useState<HTMLDivElement | null>(null)
   const [dragHovering, setDragHovering] = useState(false)
@@ -222,50 +310,294 @@ export const QuickCreateView: React.FC = () => {
   }
 
   // 视频参数（首尾帧与全能参考互斥切换，避免同时传参导致底层权重冲突或额外显存开销）
-  const [vidPrompt, setVidPrompt] = useState('')
-  const [vidRatio, setVidRatio] = useState('16:9')
-  const [vidDuration, setVidDuration] = useState(5)
-  const [vidPreset, setVidPreset] = useState<DirectorQualityPreset>('turbo_draft')
+  const [vidPrompt, setVidPrompt] = useState(
+    typeof savedDraft.vidPrompt === 'string' ? savedDraft.vidPrompt : ''
+  )
+  const [vidRatio, setVidRatio] = useState(
+    savedDraft.vidRatio && QUICK_RATIO_VALUES.has(savedDraft.vidRatio) ? savedDraft.vidRatio : '16:9'
+  )
+  const [vidDuration, setVidDuration] = useState(
+    typeof savedDraft.vidDuration === 'number' && Number.isFinite(savedDraft.vidDuration)
+      ? Math.max(3, Math.min(MAX_SHOT_DURATION_SEC, Math.round(savedDraft.vidDuration)))
+      : 5
+  )
+  const [vidPreset, setVidPreset] = useState<DirectorQualityPreset>(
+    savedDraft.vidPreset ?? 'turbo_draft'
+  )
   const [vidTurboEngine, setVidTurboEngine] = useState<
     'auto' | 'anyflow2' | 'pih3_4step' | 'pih3_2step' | 'fasth3'
-  >('auto')
-  const [vidLatentUpscale, setVidLatentUpscale] = useState(false)
-  const [vidCodecOpsd, setVidCodecOpsd] = useState(false)
-  const [vidSeed, setVidSeed] = useState('')
-  const [vidAudio, setVidAudio] = useState<'generate' | 'mute'>('generate')
-  const [vidRefMode, setVidRefMode] = useState<QuickVideoRefMode>('none')
-  const [firstFramePath, setFirstFramePath] = useState<string | null>(null)
-  const [lastFramePath, setLastFramePath] = useState<string | null>(null)
-  const [refPaths, setRefPaths] = useState<string[]>([])
-  const [refVideoPaths, setRefVideoPaths] = useState<string[]>([])
-  const [refAudioPaths, setRefAudioPaths] = useState<string[]>([])
+  >(savedDraft.vidTurboEngine ?? 'auto')
+  const [vidLatentUpscale, setVidLatentUpscale] = useState(Boolean(savedDraft.vidLatentUpscale))
+  const [vidCodecOpsd, setVidCodecOpsd] = useState(Boolean(savedDraft.vidCodecOpsd))
+  const [vidSeed, setVidSeed] = useState(
+    typeof savedDraft.vidSeed === 'string' ? savedDraft.vidSeed : ''
+  )
+  const [vidAudio, setVidAudio] = useState<'generate' | 'mute'>(
+    savedDraft.vidAudio === 'mute' ? 'mute' : 'generate'
+  )
+  const [vidRefMode, setVidRefMode] = useState<QuickVideoRefMode>(
+    savedDraft.vidRefMode === 'keyframes' || savedDraft.vidRefMode === 'omni'
+      ? savedDraft.vidRefMode
+      : 'none'
+  )
+  const [firstFramePath, setFirstFramePath] = useState<string | null>(
+    sanitizePersistedPath(savedDraft.firstFramePath)
+  )
+  const [lastFramePath, setLastFramePath] = useState<string | null>(
+    sanitizePersistedPath(savedDraft.lastFramePath)
+  )
+  const [refPaths, setRefPaths] = useState<string[]>(
+    sanitizePersistedPathList(savedDraft.refPaths, QUICK_OMNI_LIMITS.image)
+  )
+  const [refVideoPaths, setRefVideoPaths] = useState<string[]>(
+    sanitizePersistedPathList(savedDraft.refVideoPaths, QUICK_OMNI_LIMITS.video)
+  )
+  const [refAudioPaths, setRefAudioPaths] = useState<string[]>(
+    sanitizePersistedPathList(savedDraft.refAudioPaths, QUICK_OMNI_LIMITS.audio)
+  )
   const [refLabels, setRefLabels] = useState<Record<string, string>>({})
   const [stagingRefs, setStagingRefs] = useState(false)
   const totalOmniRefs = refPaths.length + refVideoPaths.length + refAudioPaths.length
 
   // 图像参数
-  const [imgMode, setImgMode] = useState<'generate' | 'edit'>('generate')
-  const [imgModel, setImgModel] = useState<'auto' | 'h3_image' | 'ideogram'>('auto')
-  const [imgPrompt, setImgPrompt] = useState('')
-  const [imgRatio, setImgRatio] = useState('16:9')
-  const [imgMp, setImgMp] = useState(1.0)
-  const [imgSrcPath, setImgSrcPath] = useState<string | null>(null)
-  const [imgRefPaths, setImgRefPaths] = useState<string[]>([])
-  const [imgSnapback, setImgSnapback] = useState(true)
-  const [imgSeed, setImgSeed] = useState('')
+  const [imgMode, setImgMode] = useState<'generate' | 'edit'>(
+    savedDraft.imgMode === 'edit' ? 'edit' : 'generate'
+  )
+  const [imgModel, setImgModel] = useState<'auto' | 'h3_image' | 'ideogram'>(
+    savedDraft.imgModel === 'h3_image' || savedDraft.imgModel === 'ideogram'
+      ? savedDraft.imgModel
+      : 'auto'
+  )
+  const [imgPrompt, setImgPrompt] = useState(
+    typeof savedDraft.imgPrompt === 'string' ? savedDraft.imgPrompt : ''
+  )
+  const [imgRatio, setImgRatio] = useState(
+    savedDraft.imgRatio && QUICK_RATIO_VALUES.has(savedDraft.imgRatio) ? savedDraft.imgRatio : '16:9'
+  )
+  const [imgMp, setImgMp] = useState(
+    typeof savedDraft.imgMp === 'number' && Number.isFinite(savedDraft.imgMp) ? savedDraft.imgMp : 1.0
+  )
+  const [imgSrcPath, setImgSrcPath] = useState<string | null>(
+    sanitizePersistedPath(savedDraft.imgSrcPath)
+  )
+  const [imgRefPaths, setImgRefPaths] = useState<string[]>(
+    sanitizePersistedPathList(savedDraft.imgRefPaths, 4)
+  )
+  const [imgSnapback, setImgSnapback] = useState(
+    typeof savedDraft.imgSnapback === 'boolean' ? savedDraft.imgSnapback : true
+  )
+  const [imgSeed, setImgSeed] = useState(
+    typeof savedDraft.imgSeed === 'string' ? savedDraft.imgSeed : ''
+  )
   const effectiveImgIsIdeogram =
     imgModel === 'ideogram' || (imgModel === 'auto' && imgMode === 'edit' && hasIdeogram)
   const effectiveImgIsH3Image =
     imgModel === 'h3_image' || (imgModel === 'auto' && imgMode === 'generate' && hasH3Image)
 
-  // 超清参数（支持视频与静图）
-  const [upSourcePath, setUpSourcePath] = useState<string | null>(null)
+  // 超清参数（支持切换「图片超清 / 视频超清」并保留各自已选素材与细粒度参数）
+  const [upMediaMode, setUpMediaMode] = useState<'image' | 'video'>(initialUpMode)
+  const [upImageSourcePath, setUpImageSourcePath] = useState<string | null>(
+    sanitizePersistedPath(savedDraft.upImageSourcePath)
+  )
+  const [upVideoSourcePath, setUpVideoSourcePath] = useState<string | null>(
+    sanitizePersistedPath(savedDraft.upVideoSourcePath)
+  )
+  const upSourcePath = upMediaMode === 'image' ? upImageSourcePath : upVideoSourcePath
+  const setUpSourcePath = (next: string | null) => {
+    if (!next) {
+      if (upMediaMode === 'image') setUpImageSourcePath(null)
+      else setUpVideoSourcePath(null)
+      return
+    }
+    if (isImagePath(next)) {
+      setUpMediaMode('image')
+      setUpImageSourcePath(next)
+    } else {
+      setUpMediaMode('video')
+      setUpVideoSourcePath(next)
+    }
+  }
   const [upscaler, setUpscaler] = useState<
     'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b' | 'taomate_refvsr'
-  >('relayvsr')
-  const [upPrompt, setUpPrompt] = useState('')
-  const [upDenoise, setUpDenoise] = useState(0.5)
-  const upSourceIsImage = isImagePath(upSourcePath)
+  >(savedDraft.upscaler ?? 'relayvsr')
+  // SeedVR2 参数
+  const [upScale, setUpScale] = useState<number>(
+    typeof savedDraft.upScale === 'number' && [1.5, 2, 3, 4].includes(savedDraft.upScale)
+      ? savedDraft.upScale
+      : 2
+  )
+  const [upColorFix, setUpColorFix] = useState<'lab' | 'wavelet' | 'adain' | 'off'>(
+    savedDraft.upColorFix === 'wavelet' ||
+      savedDraft.upColorFix === 'adain' ||
+      savedDraft.upColorFix === 'off'
+      ? savedDraft.upColorFix
+      : 'lab'
+  )
+  const [upNoise, setUpNoise] = useState<number>(
+    typeof savedDraft.upNoise === 'number' && Number.isFinite(savedDraft.upNoise)
+      ? Math.max(0, Math.min(0.3, savedDraft.upNoise))
+      : 0
+  )
+  const [upTile, setUpTile] = useState<number>(
+    typeof savedDraft.upTile === 'number' && [0, 512, 768, 1024].includes(savedDraft.upTile)
+      ? savedDraft.upTile
+      : 0
+  )
+  const [upTileOverlap, setUpTileOverlap] = useState<number>(
+    typeof savedDraft.upTileOverlap === 'number' && [32, 64, 96].includes(savedDraft.upTileOverlap)
+      ? savedDraft.upTileOverlap
+      : 64
+  )
+  const [upBatch, setUpBatch] = useState<number>(
+    typeof savedDraft.upBatch === 'number' && [0, 5, 9, 13, 17].includes(savedDraft.upBatch)
+      ? savedDraft.upBatch
+      : 0
+  )
+  const [upOverlap, setUpOverlap] = useState<number>(
+    typeof savedDraft.upOverlap === 'number' && [0, 1, 2].includes(savedDraft.upOverlap)
+      ? savedDraft.upOverlap
+      : 0
+  )
+  // RelayVSR 参数
+  const [upDetail, setUpDetail] = useState<number>(
+    typeof savedDraft.upDetail === 'number' && Number.isFinite(savedDraft.upDetail)
+      ? Math.max(0, Math.min(1, savedDraft.upDetail))
+      : 0.5
+  )
+  const [upInterval, setUpInterval] = useState<number>(
+    typeof savedDraft.upInterval === 'number' && [0, 4, 8, 16].includes(savedDraft.upInterval)
+      ? savedDraft.upInterval
+      : 0
+  )
+  // TaoMate-RefVSR 参数（仅视频）
+  const [upPrompt, setUpPrompt] = useState(
+    typeof savedDraft.upPrompt === 'string' ? savedDraft.upPrompt : ''
+  )
+  const [upDenoise, setUpDenoise] = useState(
+    typeof savedDraft.upDenoise === 'number' && Number.isFinite(savedDraft.upDenoise)
+      ? Math.max(0.2, Math.min(0.8, savedDraft.upDenoise))
+      : 0.5
+  )
+  const [upSteps, setUpSteps] = useState<1 | 2>(savedDraft.upSteps === 1 ? 1 : 2)
+  // 通用种子
+  const [upSeed, setUpSeed] = useState(
+    typeof savedDraft.upSeed === 'string' ? savedDraft.upSeed : ''
+  )
+  const upSourceIsImage = upMediaMode === 'image'
+  const isSeedvr2Selected = upscaler === 'seedvr2' || upscaler === 'seedvr2-7b'
+  const isRelayvsrSelected = upscaler === 'relayvsr' || upscaler === 'relayvsr-x4'
+
+  // 同步当前子标签页至 URL 查询串（/quick?tab=upscale&mode=image），刷新后停留在精确子页
+  useEffect(() => {
+    syncStudioUrl(
+      {
+        viewMode: 'home',
+        homeSection: 'quick',
+        quickTab: tab,
+        upscaleMode: tab === 'upscale' ? upMediaMode : undefined
+      },
+      'replace'
+    )
+  }, [tab, upMediaMode])
+
+  // 防抖持久化快速创作草稿与参数（纯文本/标量/路径引用，严格零 base64）
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const payload: QuickDraftStorage = {
+        tab,
+        selectedId,
+        recentCollapsed,
+        vidPrompt,
+        vidRatio,
+        vidDuration,
+        vidPreset,
+        vidTurboEngine,
+        vidLatentUpscale,
+        vidCodecOpsd,
+        vidSeed,
+        vidAudio,
+        vidRefMode,
+        firstFramePath,
+        lastFramePath,
+        refPaths,
+        refVideoPaths,
+        refAudioPaths,
+        imgMode,
+        imgModel,
+        imgPrompt,
+        imgRatio,
+        imgMp,
+        imgSrcPath,
+        imgRefPaths,
+        imgSnapback,
+        imgSeed,
+        upMediaMode,
+        upImageSourcePath,
+        upVideoSourcePath,
+        upscaler,
+        upScale,
+        upColorFix,
+        upNoise,
+        upTile,
+        upTileOverlap,
+        upBatch,
+        upOverlap,
+        upDetail,
+        upInterval,
+        upPrompt,
+        upDenoise,
+        upSteps,
+        upSeed
+      }
+      writeLocalJson(QUICK_DRAFT_STORAGE_KEY, payload)
+    }, 220)
+    return () => clearTimeout(timer)
+  }, [
+    tab,
+    selectedId,
+    recentCollapsed,
+    vidPrompt,
+    vidRatio,
+    vidDuration,
+    vidPreset,
+    vidTurboEngine,
+    vidLatentUpscale,
+    vidCodecOpsd,
+    vidSeed,
+    vidAudio,
+    vidRefMode,
+    firstFramePath,
+    lastFramePath,
+    refPaths,
+    refVideoPaths,
+    refAudioPaths,
+    imgMode,
+    imgModel,
+    imgPrompt,
+    imgRatio,
+    imgMp,
+    imgSrcPath,
+    imgRefPaths,
+    imgSnapback,
+    imgSeed,
+    upMediaMode,
+    upImageSourcePath,
+    upVideoSourcePath,
+    upscaler,
+    upScale,
+    upColorFix,
+    upNoise,
+    upTile,
+    upTileOverlap,
+    upBatch,
+    upOverlap,
+    upDetail,
+    upInterval,
+    upPrompt,
+    upDenoise,
+    upSteps,
+    upSeed
+  ])
 
   useEffect(() => {
     if (
@@ -531,15 +863,26 @@ export const QuickCreateView: React.FC = () => {
     }
   }
 
-  const handleRunUpscale = async (targetPath?: string, allowFallback = false) => {
+  const handleRunUpscale = async (
+    targetPath?: string,
+    allowFallback = false,
+    explicitUpscaler?: UpscalerChoice
+  ) => {
     const src = targetPath || upSourcePath
     if (!src) {
       pushToast('error', '请先选择需要超清放大的视频或图片文件')
       return
     }
     const targetIsImage = isImagePath(src)
-    let chosen: UpscalerChoice = upscaler
+    let chosen: UpscalerChoice = explicitUpscaler ?? upscaler
+    if (explicitUpscaler) {
+      setUpscaler(explicitUpscaler)
+    }
     if (targetIsImage && chosen === 'taomate_refvsr') {
+      if (explicitUpscaler) {
+        pushToast('info', 'TaoMate-RefVSR 仅支持视频，图片超清请选择 RelayVSR 或 SeedVR2')
+        return
+      }
       const fb = resolveReadyUpscaler('relayvsr', true)
       if (!fb) {
         pushToast('error', '图片超清放大需安装 RelayVSR 或 SeedVR2 超分包')
@@ -575,25 +918,47 @@ export const QuickCreateView: React.FC = () => {
     clearJobError('quick_lab')
     setBusy(true)
     try {
-      const item = await telaApi.quickUpscaleVideo(
-        src,
-        chosen,
-        chosen === 'taomate_refvsr'
-          ? { prompt: upPrompt.trim() || null, denoise: upDenoise }
-          : undefined
-      )
+      const seedVal = parseOptionalSeed(upSeed)
+      const upscaleOpts: QuickUpscaleOptions = {}
+      if (chosen === 'taomate_refvsr') {
+        upscaleOpts.prompt = upPrompt.trim() || null
+        upscaleOpts.denoise = upDenoise
+        upscaleOpts.steps = upSteps
+        if (seedVal) upscaleOpts.seed = seedVal
+      } else if (chosen === 'seedvr2' || chosen === 'seedvr2-7b') {
+        // 顶部快捷下拉默认用当前面板配置（若用户未切入该引擎也保持合理默认 2x + lab）
+        upscaleOpts.scale = explicitUpscaler && !isSeedvr2Selected ? 2 : upScale
+        upscaleOpts.colorFix = upColorFix
+        if (upNoise > 0.001) upscaleOpts.noise = upNoise
+        if (upTile > 0) {
+          upscaleOpts.tile = upTile
+          upscaleOpts.tileOverlap = upTileOverlap
+        }
+        if (!targetIsImage) {
+          if (upBatch > 0) upscaleOpts.batch = upBatch
+          if (upOverlap > 0) upscaleOpts.overlap = upOverlap
+        }
+        if (seedVal) upscaleOpts.seed = seedVal
+      } else {
+        upscaleOpts.detail = upDetail
+        if (!targetIsImage && upInterval > 0) upscaleOpts.interval = upInterval
+        if (seedVal) upscaleOpts.seed = seedVal
+      }
+
+      const item = await telaApi.quickUpscaleVideo(src, chosen, upscaleOpts)
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
       setCompareOn(true)
       await refreshEngineStatus()
-      pushToast(
-        'success',
-        chosen === 'relayvsr-x4'
-          ? '4x 超清放大完成'
-          : chosen === 'taomate_refvsr'
-            ? 'RefVSR 引导超清完成'
-            : '2x 超清放大完成'
-      )
+      const doneScale =
+        chosen === 'taomate_refvsr'
+          ? 'RefVSR 引导超清'
+          : chosen === 'relayvsr-x4'
+            ? '4x 超清放大'
+            : chosen === 'seedvr2' || chosen === 'seedvr2-7b'
+              ? `${upscaleOpts.scale ?? 2}x 超清放大`
+              : '2x 超清放大'
+      pushToast('success', `${doneScale}完成`)
     } catch (err) {
       const msg = String(err)
       if (!msg.includes('已取消')) pushToast('error', msg)
@@ -1054,7 +1419,7 @@ export const QuickCreateView: React.FC = () => {
               </TabsTrigger>
               <TabsTrigger value="upscale" className="gap-1.5">
                 <IconSparkles className="size-4.5" />
-                视频超清
+                超清放大
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -1731,9 +2096,21 @@ export const QuickCreateView: React.FC = () => {
 
           {tab === 'upscale' && (
             <>
+              <Tabs
+                value={upMediaMode}
+                onValueChange={(v) => setUpMediaMode(v as 'image' | 'video')}
+              >
+                <TabsList className="grid w-full grid-cols-2">
+                  <TabsTrigger value="image">图片超清</TabsTrigger>
+                  <TabsTrigger value="video">视频超清</TabsTrigger>
+                </TabsList>
+              </Tabs>
+
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-foreground">待超清视频 / 图片</span>
+                  <span className="text-sm font-semibold text-foreground">
+                    {upMediaMode === 'image' ? '待超清图片' : '待超清视频'}
+                  </span>
                   {upSourcePath && (
                     <button
                       type="button"
@@ -1747,7 +2124,7 @@ export const QuickCreateView: React.FC = () => {
                 {upSourcePath && previewUrlForPath(upSourcePath) ? (
                   <div
                     className={cn(
-                      'group relative aspect-video overflow-hidden rounded-2xl border bg-black transition',
+                      'group relative aspect-video overflow-hidden rounded-2xl border bg-[var(--studio-surface-2)] dark:bg-black transition',
                       quickDropHover && draggingQuickItem
                         ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/25'
                         : 'border-[var(--studio-border)]'
@@ -1786,11 +2163,14 @@ export const QuickCreateView: React.FC = () => {
                         size="xs"
                         variant="secondary"
                         onClick={async () => {
-                          const files = await telaApi.pickMediaFiles('visual', false)
+                          const files = await telaApi.pickMediaFiles(
+                            upMediaMode === 'image' ? 'image' : 'video',
+                            false
+                          )
                           if (files[0]) setUpSourcePath(await stagePickedMedia(files[0]))
                         }}
                       >
-                        更换素材
+                        {upMediaMode === 'image' ? '更换图片' : '更换视频'}
                       </Button>
                       <button
                         type="button"
@@ -1806,11 +2186,14 @@ export const QuickCreateView: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      const files = await telaApi.pickMediaFiles('visual', false)
+                      const files = await telaApi.pickMediaFiles(
+                        upMediaMode === 'image' ? 'image' : 'video',
+                        false
+                      )
                       if (files[0]) setUpSourcePath(await stagePickedMedia(files[0]))
                     }}
                     className={cn(
-                      'flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed px-4 py-9 text-center transition cursor-pointer',
+                      'flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed px-4 py-8 text-center transition cursor-pointer',
                       quickDropHover && draggingQuickItem
                         ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
                         : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
@@ -1822,10 +2205,12 @@ export const QuickCreateView: React.FC = () => {
                         ? '松开载入此素材'
                         : upSourcePath
                           ? shortName(upSourcePath)
-                          : '点击选择或拖入视频 / 图片'}
+                          : upMediaMode === 'image'
+                            ? '点击选择或拖入 PNG / JPG / WebP 图片'
+                            : '点击选择或拖入 MP4 / MOV 视频'}
                     </div>
                     <div className="text-xs text-muted-foreground">
-                      支持 MP4/MOV 视频与 PNG/JPG/WebP 图片，或直接拖入下方作品
+                      支持本地上传或直接拖入下方「最近快速创作」作品
                     </div>
                   </button>
                 )}
@@ -1833,7 +2218,7 @@ export const QuickCreateView: React.FC = () => {
 
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-foreground">超分引擎</span>
+                  <span className="text-sm font-semibold text-foreground">放大模型</span>
                   <button
                     type="button"
                     onClick={() => setHomeSection('models')}
@@ -1848,115 +2233,403 @@ export const QuickCreateView: React.FC = () => {
                       {
                         key: 'relayvsr' as const,
                         label: 'RelayVSR 2x',
-                        desc: '极速 2 倍放大，视频/静图通用',
+                        desc: '极速 2 倍放大，低显存友好',
                         ready: hasRelayvsr,
-                        disabledForImage: false
+                        show: true
                       },
                       {
                         key: 'relayvsr-x4' as const,
                         label: 'RelayVSR 4x',
-                        desc: '1 步直出 4 倍高清，视频/静图通用',
+                        desc: '1 步直出 4 倍高清画质',
                         ready: hasRelayvsrX4,
-                        disabledForImage: false
+                        show: true
                       },
                       {
                         key: 'seedvr2' as const,
                         label: 'SeedVR2 3B',
-                        desc: '质感超分，纹理自然',
+                        desc: '自然纹理 · 支持 1.5x–4x',
                         ready: hasSeedvr23b,
-                        disabledForImage: false
+                        show: true
                       },
                       {
                         key: 'seedvr2-7b' as const,
                         label: 'SeedVR2 7B',
-                        desc: '旗舰锐化，细节拉满',
+                        desc: '旗舰锐化 · 支持 1.5x–4x',
                         ready: hasSeedvr27b,
-                        disabledForImage: false
+                        show: true
                       },
                       {
                         key: 'taomate_refvsr' as const,
                         label: 'TaoMate-RefVSR',
-                        desc: '提示词引导潜空间 2x（仅视频）',
+                        desc: '提示词引导潜空间 2x 超清',
                         ready: hasTaomateRefvsr,
-                        disabledForImage: upSourceIsImage
+                        show: upMediaMode === 'video'
                       }
                     ] as const
-                  ).map((opt) => {
-                    const blocked = (Boolean(doctor) && !opt.ready) || opt.disabledForImage
-                    return (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        onClick={() => {
-                          if (opt.disabledForImage) {
-                            pushToast('info', 'TaoMate-RefVSR 仅支持视频，图片超清请选择 RelayVSR 或 SeedVR2')
-                            return
-                          }
-                          if (doctor && !opt.ready) {
-                            pushToast(
-                              'info',
-                              `未安装「${opt.label}」权重，请前往「模型中心 → 高清放大」一键下载`
-                            )
-                            return
-                          }
-                          setUpscaler(opt.key)
-                        }}
-                        className={cn(
-                          'flex flex-col gap-1 rounded-xl border p-3 text-left transition',
-                          opt.key === 'taomate_refvsr' && 'col-span-2',
-                          blocked
-                            ? 'cursor-not-allowed border-[var(--studio-border)] bg-[var(--studio-surface-2)]/30 opacity-55'
-                            : upscaler === opt.key
-                              ? 'cursor-pointer border-[var(--studio-accent)] bg-blue-500/8'
-                              : 'cursor-pointer border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-border-strong)]'
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[13.5px] font-semibold text-foreground">{opt.label}</span>
-                          {doctor && (
-                            <Badge variant={opt.ready ? 'success' : 'secondary'}>
-                              {opt.disabledForImage ? '仅视频' : opt.ready ? '已就绪' : '未安装'}
-                            </Badge>
+                  )
+                    .filter((opt) => opt.show)
+                    .map((opt) => {
+                      const blocked = Boolean(doctor) && !opt.ready
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => {
+                            if (doctor && !opt.ready) {
+                              pushToast(
+                                'info',
+                                `未安装「${opt.label}」权重，请前往「模型中心 → 高清放大」一键下载`
+                              )
+                              return
+                            }
+                            setUpscaler(opt.key)
+                          }}
+                          className={cn(
+                            'flex flex-col gap-1 rounded-xl border p-3 text-left transition',
+                            opt.key === 'taomate_refvsr' && 'col-span-2',
+                            blocked
+                              ? 'cursor-not-allowed border-[var(--studio-border)] bg-[var(--studio-surface-2)]/30 opacity-55'
+                              : upscaler === opt.key
+                                ? 'cursor-pointer border-[var(--studio-accent)] bg-blue-500/8 ring-1 ring-blue-500/20'
+                                : 'cursor-pointer border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-border-strong)]'
                           )}
-                        </div>
-                        <span className="text-[11.5px] text-muted-foreground">{opt.desc}</span>
-                      </button>
-                    )
-                  })}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[13.5px] font-semibold text-foreground">{opt.label}</span>
+                            {doctor && (
+                              <Badge variant={opt.ready ? 'success' : 'secondary'}>
+                                {opt.ready ? '已就绪' : '未安装'}
+                              </Badge>
+                            )}
+                          </div>
+                          <span className="text-[11.5px] text-muted-foreground">{opt.desc}</span>
+                        </button>
+                      )
+                    })}
                 </div>
 
-                {upscaler === 'taomate_refvsr' && !upSourceIsImage && (
-                  <div className="mt-1 flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-3">
-                    <div className="flex flex-col gap-1">
-                      <span className="text-xs font-medium text-foreground">引导精修描述（选填）</span>
-                      <Textarea
-                        resizable
-                        defaultHeight={72}
-                        minHeight={56}
-                        maxHeight={240}
-                        value={upPrompt}
-                        onChange={(e) => setUpPrompt(e.target.value)}
-                        placeholder="留空自动强化清晰度，也可指定补充纹理，例如：清晰发丝、电影胶片质感"
-                        className="text-xs"
-                      />
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      <div className="flex justify-between text-xs text-muted-foreground">
-                        <span>精修重绘幅度</span>
-                        <span className="font-mono tabular-nums text-foreground">
-                          {upDenoise.toFixed(2)}
-                        </span>
-                      </div>
-                      <Slider
-                        min={0.2}
-                        max={0.8}
-                        step={0.05}
-                        value={[upDenoise]}
-                        onValueChange={([v]) => setUpDenoise(v)}
-                      />
-                    </div>
+                {/* 精细化放大参数配置区（按当前所选引擎与图片/视频模式动态适配） */}
+                <div className="mt-1 flex flex-col gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-foreground">放大参数</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUpScale(2)
+                        setUpColorFix('lab')
+                        setUpNoise(0)
+                        setUpTile(0)
+                        setUpTileOverlap(64)
+                        setUpBatch(0)
+                        setUpOverlap(0)
+                        setUpDetail(0.5)
+                        setUpInterval(0)
+                        setUpDenoise(0.5)
+                        setUpSteps(2)
+                        setUpSeed('')
+                      }}
+                      className="text-[11.5px] text-muted-foreground hover:text-foreground cursor-pointer"
+                    >
+                      恢复默认
+                    </button>
                   </div>
-                )}
+
+                  {isSeedvr2Selected && (
+                    <>
+                      {/* 放大倍率 */}
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">放大倍率</span>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {[1.5, 2, 3, 4].map((s) => (
+                            <button
+                              key={s}
+                              type="button"
+                              onClick={() => setUpScale(s)}
+                              className={cn(
+                                'rounded-lg py-1.5 text-xs font-semibold tabular-nums transition cursor-pointer',
+                                upScale === s
+                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                  : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                              )}
+                            >
+                              {s}x
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* 色彩保真算法 */}
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">色彩保真</span>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {(
+                            [
+                              { key: 'lab' as const, label: 'Lab' },
+                              { key: 'wavelet' as const, label: '小波' },
+                              { key: 'adain' as const, label: 'AdaIN' },
+                              { key: 'off' as const, label: '关闭' }
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => setUpColorFix(opt.key)}
+                              className={cn(
+                                'rounded-lg py-1.5 text-xs font-medium transition cursor-pointer',
+                                upColorFix === opt.key
+                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                  : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* 纹理细节注入 */}
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex justify-between text-xs">
+                          <span className="font-medium text-muted-foreground">纹理细节增强</span>
+                          <span className="font-mono tabular-nums text-foreground">
+                            {upNoise === 0 ? '关闭' : upNoise.toFixed(2)}
+                          </span>
+                        </div>
+                        <Slider
+                          min={0}
+                          max={0.3}
+                          step={0.02}
+                          value={[upNoise]}
+                          onValueChange={([v]) => setUpNoise(v)}
+                        />
+                      </div>
+
+                      {/* 显存分块尺寸 */}
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">分块显存保护</span>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {[
+                            { val: 0, label: '自动' },
+                            { val: 512, label: '512' },
+                            { val: 768, label: '768' },
+                            { val: 1024, label: '1024' }
+                          ].map((opt) => (
+                            <button
+                              key={opt.val}
+                              type="button"
+                              onClick={() => setUpTile(opt.val)}
+                              className={cn(
+                                'rounded-lg py-1.5 text-xs font-medium tabular-nums transition cursor-pointer',
+                                upTile === opt.val
+                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                  : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        {upTile > 0 && (
+                          <div className="mt-0.5 flex items-center justify-between gap-2 text-xs">
+                            <span className="text-muted-foreground">分块重叠像素</span>
+                            <div className="flex gap-1">
+                              {[32, 64, 96].map((ov) => (
+                                <button
+                                  key={ov}
+                                  type="button"
+                                  onClick={() => setUpTileOverlap(ov)}
+                                  className={cn(
+                                    'rounded-md px-2 py-0.5 font-mono text-[11px] tabular-nums transition cursor-pointer',
+                                    upTileOverlap === ov
+                                      ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                      : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                                  )}
+                                >
+                                  {ov}px
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 视频专属：时序批帧与重叠 */}
+                      {upMediaMode === 'video' && (
+                        <div className="flex flex-col gap-2 border-t border-[var(--studio-border)]/70 pt-2.5">
+                          <div className="flex flex-col gap-1.5">
+                            <span className="text-xs font-medium text-muted-foreground">时序批帧数</span>
+                            <div className="grid grid-cols-5 gap-1">
+                              {[
+                                { val: 0, label: '自动' },
+                                { val: 5, label: '5帧' },
+                                { val: 9, label: '9帧' },
+                                { val: 13, label: '13帧' },
+                                { val: 17, label: '17帧' }
+                              ].map((opt) => (
+                                <button
+                                  key={opt.val}
+                                  type="button"
+                                  onClick={() => setUpBatch(opt.val)}
+                                  className={cn(
+                                    'rounded-lg py-1 text-[11.5px] font-medium tabular-nums transition cursor-pointer',
+                                    upBatch === opt.val
+                                      ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                      : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="text-muted-foreground">批次重叠帧</span>
+                            <div className="flex gap-1">
+                              {[
+                                { val: 0, label: '自动' },
+                                { val: 1, label: '1帧' },
+                                { val: 2, label: '2帧' }
+                              ].map((opt) => (
+                                <button
+                                  key={opt.val}
+                                  type="button"
+                                  onClick={() => setUpOverlap(opt.val)}
+                                  className={cn(
+                                    'rounded-md px-2.5 py-0.5 text-[11px] font-medium tabular-nums transition cursor-pointer',
+                                    upOverlap === opt.val
+                                      ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                      : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {isRelayvsrSelected && (
+                    <>
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex justify-between text-xs">
+                          <span className="font-medium text-muted-foreground">细节锐化强度</span>
+                          <span className="font-mono tabular-nums text-foreground">
+                            {upDetail.toFixed(2)}
+                          </span>
+                        </div>
+                        <Slider
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={[upDetail]}
+                          onValueChange={([v]) => setUpDetail(v)}
+                        />
+                      </div>
+
+                      {upMediaMode === 'video' && (
+                        <div className="flex flex-col gap-1.5">
+                          <span className="text-xs font-medium text-muted-foreground">关键帧刷新间隔</span>
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {[
+                              { val: 0, label: '自动' },
+                              { val: 4, label: '4帧' },
+                              { val: 8, label: '8帧' },
+                              { val: 16, label: '16帧' }
+                            ].map((opt) => (
+                              <button
+                                key={opt.val}
+                                type="button"
+                                onClick={() => setUpInterval(opt.val)}
+                                className={cn(
+                                  'rounded-lg py-1.5 text-xs font-medium tabular-nums transition cursor-pointer',
+                                  upInterval === opt.val
+                                    ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                    : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                                )}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {upscaler === 'taomate_refvsr' && upMediaMode === 'video' && (
+                    <>
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">引导精修描述（选填）</span>
+                        <Textarea
+                          resizable
+                          defaultHeight={76}
+                          minHeight={56}
+                          maxHeight={240}
+                          value={upPrompt}
+                          onChange={(e) => setUpPrompt(e.target.value)}
+                          placeholder="留空自动强化清晰度，也可指定补充纹理，例如：清晰发丝、电影胶片质感"
+                          className="text-xs"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">精修步数</span>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {(
+                            [
+                              { val: 1 as const, label: '1 步极速' },
+                              { val: 2 as const, label: '2 步精细' }
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.val}
+                              type="button"
+                              onClick={() => setUpSteps(opt.val)}
+                              className={cn(
+                                'rounded-lg py-1.5 text-xs font-semibold transition cursor-pointer',
+                                upSteps === opt.val
+                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                  : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex justify-between text-xs">
+                          <span className="font-medium text-muted-foreground">精修重绘幅度</span>
+                          <span className="font-mono tabular-nums text-foreground">
+                            {upDenoise.toFixed(2)}
+                          </span>
+                        </div>
+                        <Slider
+                          min={0.2}
+                          max={0.8}
+                          step={0.05}
+                          value={[upDenoise]}
+                          onValueChange={([v]) => setUpDenoise(v)}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {/* 随机种子 */}
+                  <div className="flex items-center justify-between gap-3 border-t border-[var(--studio-border)]/70 pt-2.5 text-xs">
+                    <span className="shrink-0 font-medium text-muted-foreground">随机种子</span>
+                    <Input
+                      type="number"
+                      min={1}
+                      value={upSeed}
+                      onChange={(e) => setUpSeed(e.target.value)}
+                      placeholder="留空每次随机"
+                      className="h-7.5 w-36 text-right font-mono text-xs tabular-nums"
+                    />
+                  </div>
+                </div>
 
                 {doctor && !anyUpscalerReady && (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
@@ -2007,11 +2680,15 @@ export const QuickCreateView: React.FC = () => {
               ) : (
                 <>
                   <IconSparkles className="size-5" />
-                  {upscaler === 'relayvsr-x4'
-                    ? '开始 4x 超清放大'
-                    : upscaler === 'taomate_refvsr'
-                      ? '开始 RefVSR 引导超清'
-                      : '开始 2x 超清放大'}
+                  {upscaler === 'taomate_refvsr'
+                    ? '开始 RefVSR 引导超清'
+                    : `开始 ${
+                        upscaler === 'relayvsr-x4'
+                          ? '4x'
+                          : isSeedvr2Selected
+                            ? `${upScale}x`
+                            : '2x'
+                      } ${upMediaMode === 'image' ? '图片超清' : '视频超清'}`}
                 </>
               )}
             </Button>
@@ -2051,17 +2728,101 @@ export const QuickCreateView: React.FC = () => {
                   对比预览
                 </Button>
               )}
-              {(selectedItem.kind === 'video' || selectedItem.kind === 'image') && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={isLiveRunning}
-                  onClick={() => void handleRunUpscale(selectedItem.relPath, true)}
-                >
-                  <IconSparkles className="size-4 text-[var(--studio-accent)]" />
-                  超清放大
-                </Button>
-              )}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="secondary" size="sm" disabled={isLiveRunning} className="gap-1.5">
+                    <IconSparkles className="size-4 text-[var(--studio-accent)]" />
+                    超清放大
+                    <IconChevronDown className="size-3.5 opacity-70" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-68">
+                  <DropdownMenuLabel>
+                    {selectedIsImage ? '选择图片超清模型' : '选择视频超清模型'}
+                  </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  {(
+                    [
+                      {
+                        key: 'relayvsr' as const,
+                        label: 'RelayVSR 2x',
+                        desc: '极速 2 倍放大，低显存友好',
+                        ready: hasRelayvsr,
+                        show: true
+                      },
+                      {
+                        key: 'relayvsr-x4' as const,
+                        label: 'RelayVSR 4x',
+                        desc: '1 步直出 4 倍高清画质',
+                        ready: hasRelayvsrX4,
+                        show: true
+                      },
+                      {
+                        key: 'seedvr2' as const,
+                        label: 'SeedVR2 3B',
+                        desc: '质感超分，纹理自然',
+                        ready: hasSeedvr23b,
+                        show: true
+                      },
+                      {
+                        key: 'seedvr2-7b' as const,
+                        label: 'SeedVR2 7B',
+                        desc: '旗舰锐化，特写细节拉满',
+                        ready: hasSeedvr27b,
+                        show: true
+                      },
+                      {
+                        key: 'taomate_refvsr' as const,
+                        label: 'TaoMate-RefVSR',
+                        desc: '潜空间 2x 引导超清（仅视频）',
+                        ready: hasTaomateRefvsr,
+                        show: !selectedIsImage
+                      }
+                    ] as const
+                  )
+                    .filter((opt) => opt.show)
+                    .map((opt) => {
+                      const targetPath =
+                        selectedItem.kind === 'upscale' && selectedItem.sourceRelPath
+                          ? selectedItem.sourceRelPath
+                          : selectedItem.relPath
+                      return (
+                        <DropdownMenuItem
+                          key={opt.key}
+                          onSelect={() => {
+                            if (doctor && !opt.ready) {
+                              pushToast(
+                                'info',
+                                `未安装「${opt.label}」权重，请前往「模型中心 → 高清放大」下载`
+                              )
+                              return
+                            }
+                            void handleRunUpscale(targetPath, false, opt.key)
+                          }}
+                          className={cn(
+                            'flex items-center justify-between gap-2 py-2',
+                            doctor && !opt.ready && 'opacity-55'
+                          )}
+                        >
+                          <div className="flex min-w-0 flex-col">
+                            <span className="font-medium text-foreground">{opt.label}</span>
+                            <span className="truncate text-[11px] text-muted-foreground">
+                              {opt.desc}
+                            </span>
+                          </div>
+                          {doctor && (
+                            <Badge
+                              variant={opt.ready ? 'success' : 'secondary'}
+                              className="shrink-0 text-[10.5px]"
+                            >
+                              {opt.ready ? '已就绪' : '未安装'}
+                            </Badge>
+                          )}
+                        </DropdownMenuItem>
+                      )
+                    })}
+                </DropdownMenuContent>
+              </DropdownMenu>
               <Button
                 variant="default"
                 size="sm"
@@ -2140,11 +2901,15 @@ export const QuickCreateView: React.FC = () => {
                 leftLabel={selectedIsImage ? '处理前原图' : '处理前原片'}
                 rightLabel={
                   selectedItem.kind === 'upscale'
-                    ? selectedItem.preset?.includes('x4')
-                      ? '4x 超清结果'
-                      : selectedItem.preset?.includes('taomate')
-                        ? 'RefVSR 超清结果'
-                        : '2x 超清结果'
+                    ? selectedItem.preset?.includes('taomate')
+                      ? 'RefVSR 超清结果'
+                      : selectedItem.preset?.includes('x4')
+                        ? '4x 超清结果'
+                        : selectedItem.preset?.includes('x3')
+                          ? '3x 超清结果'
+                          : selectedItem.preset?.includes('x1.5')
+                            ? '1.5x 超清结果'
+                            : '2x 超清结果'
                     : '编辑结果'
                 }
                 muted={false}
@@ -2310,7 +3075,11 @@ export const QuickCreateView: React.FC = () => {
                         : item.kind === 'upscale'
                           ? item.preset?.includes('x4')
                             ? '4x超清'
-                            : '超清'
+                            : item.preset?.includes('x3')
+                              ? '3x超清'
+                              : item.preset?.includes('x1.5')
+                                ? '1.5x超清'
+                                : '超清'
                           : '视频'}
                     </span>
                     <span className="pointer-events-none absolute bottom-1 right-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10.5px] text-white/85">

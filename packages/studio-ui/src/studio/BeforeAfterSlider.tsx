@@ -3,17 +3,12 @@ import {
   Columns2,
   Loader2,
   MoveHorizontal,
-  Pause,
-  Play,
   RotateCcw,
-  SkipBack,
-  SkipForward,
   SlidersHorizontal,
-  Volume2,
-  VolumeX,
   ZoomIn,
   ZoomOut
 } from 'lucide-react'
+import { VideoTransportBar } from './VideoTransportBar'
 
 export type CompareViewMode = 'curtain' | 'split'
 
@@ -39,11 +34,15 @@ function appendCompatParam(url: string): string {
   return `${url}&compat=1`
 }
 
-function formatTimecode(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '00:00.0'
-  const m = Math.floor(sec / 60)
-  const s = sec - m * 60
-  return `${String(m).padStart(2, '0')}:${s < 10 ? '0' : ''}${s.toFixed(1)}`
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true
+  if (tag === 'INPUT') {
+    const type = (target as HTMLInputElement).type?.toLowerCase()
+    return type !== 'range' && type !== 'button' && type !== 'checkbox'
+  }
+  return false
 }
 
 function clampPan(
@@ -62,6 +61,19 @@ function clampPan(
   }
 }
 
+const COMPARE_MODE_STORAGE_KEY = 'tela-studio:compare-mode:v1'
+
+function readSavedCompareMode(fallback: CompareViewMode): CompareViewMode {
+  if (typeof window === 'undefined') return fallback
+  try {
+    const raw = window.localStorage.getItem(COMPARE_MODE_STORAGE_KEY)
+    if (raw === 'curtain' || raw === 'split') return raw
+  } catch {
+    // ignore
+  }
+  return fallback
+}
+
 export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
   leftUrl,
   rightUrl,
@@ -76,7 +88,15 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
   const leftVidRef = useRef<HTMLVideoElement | null>(null)
   const rightVidRef = useRef<HTMLVideoElement | null>(null)
 
-  const [mode, setMode] = useState<CompareViewMode>(defaultMode)
+  const [mode, setMode] = useState<CompareViewMode>(() => readSavedCompareMode(defaultMode))
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(COMPARE_MODE_STORAGE_KEY, mode)
+    } catch {
+      // ignore
+    }
+  }, [mode])
   const [split, setSplit] = useState(50)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
@@ -168,7 +188,6 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
       const paneH = rect.height
 
       if (focusClientX !== undefined && focusClientY !== undefined) {
-        // 计算鼠标相对于当前半屏中心的偏移，实现以光标为锚点的自然缩放
         let relX = focusClientX - rect.left
         if (modeRef.current === 'split' && relX > paneW) {
           relX -= paneW
@@ -193,7 +212,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     setPan({ x: 0, y: 0 })
   }, [])
 
-  // 切换对比模式时按新面板尺寸重新钳制平移边界
+  // 切换对比模式时按新面板尺寸重新钳制平移边界，并保持视频流畅播放
   useEffect(() => {
     const { w, h } = getActivePaneSize()
     setPan((prev) => clampPan(prev.x, prev.y, zoomRef.current, w, h))
@@ -240,10 +259,10 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     [leftUrl, rightUrl, leftCompatFallback, rightCompatFallback, leftSrc, rightSrc]
   )
 
-  // 视频双轨同步：等待双边就绪、任一侧缓冲时暂停另一侧、播放中逐帧校准时间轴
   const bothReady = kind === 'video' ? leftReady && rightReady : true
   const anyBuffering = kind === 'video' ? !leftReady || !rightReady || leftWaiting || rightWaiting : false
 
+  // 视频双轨同步：等待双边就绪、任一侧缓冲时暂停另一侧、处理未静音自动播放被拒的回退
   useEffect(() => {
     if (kind !== 'video') return
     const l = leftVidRef.current
@@ -260,7 +279,6 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
       return
     }
 
-    // 播放启动前对齐时间戳
     const targetT = Number.isFinite(l.currentTime) ? l.currentTime : 0
     if (Math.abs(r.currentTime - targetT) > 0.05) {
       try {
@@ -271,15 +289,23 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     }
 
     let cancelled = false
-    Promise.allSettled([l.play(), r.play()]).then(() => {
-      if (!cancelled) {
+    Promise.allSettled([l.play(), r.play()]).then((results) => {
+      if (cancelled) return
+      const anyRejected = results.some((res) => res.status === 'rejected')
+      if (anyRejected && (l.paused || r.paused)) {
+        // 若浏览器拦截首次非静音自动播放，重置 wantPlay=false，确保首次按空格立刻起播
+        l.pause()
+        r.pause()
+        setIsPlaying(false)
+        setWantPlay(false)
+      } else {
         setIsPlaying(!l.paused && !r.paused)
       }
     })
     return () => {
       cancelled = true
     }
-  }, [kind, wantPlay, leftReady, rightReady, leftWaiting, rightWaiting, playbackRate, leftSrc, rightSrc])
+  }, [kind, wantPlay, leftReady, rightReady, leftWaiting, rightWaiting, playbackRate, leftSrc, rightSrc, mode])
 
   // 高频时间轴同步与防漂移校准
   useEffect(() => {
@@ -346,8 +372,30 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
 
   const togglePlay = useCallback(() => {
     if (kind !== 'video') return
-    setWantPlay((v) => !v)
-  }, [kind])
+    const l = leftVidRef.current
+    const r = rightVidRef.current
+    const actuallyPlaying = Boolean(l && r && !l.paused && !r.paused)
+    if (actuallyPlaying) {
+      l?.pause()
+      r?.pause()
+      setWantPlay(false)
+      setIsPlaying(false)
+    } else {
+      setWantPlay(true)
+      if (l && r && leftReady && rightReady) {
+        if (Math.abs(r.currentTime - l.currentTime) > 0.05) {
+          try {
+            r.currentTime = l.currentTime
+          } catch {
+            // ignore
+          }
+        }
+        Promise.allSettled([l.play(), r.play()]).then(() => {
+          setIsPlaying(!l.paused && !r.paused)
+        })
+      }
+    }
+  }, [kind, leftReady, rightReady])
 
   const stepFrame = useCallback(
     (deltaFrames: number) => {
@@ -363,6 +411,35 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     },
     [kind, currentTime, seekBoth]
   )
+
+  // 全局空格键播放/暂停 & 左右方向键逐帧步进（capture 阶段截获，防止按钮焦点吞掉空格）
+  useEffect(() => {
+    if (kind !== 'video') return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (isEditableKeyboardTarget(e.target)) return
+      if (e.code === 'Space' || e.key === ' ') {
+        if (e.repeat) return
+        e.preventDefault()
+        e.stopPropagation()
+        togglePlay()
+        return
+      }
+      if (e.code === 'ArrowLeft') {
+        e.preventDefault()
+        e.stopPropagation()
+        stepFrame(-1)
+        return
+      }
+      if (e.code === 'ArrowRight') {
+        e.preventDefault()
+        e.stopPropagation()
+        stepFrame(1)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [kind, togglePlay, stepFrame])
 
   const updateSplitFromClientX = (clientX: number) => {
     const el = stageRef.current
@@ -401,7 +478,6 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
       return
     }
 
-    // 卷帘模式 100% 缩放下，直接拖动画面即可平滑拉动卷帘
     dragActionRef.current = { type: 'curtain' }
     updateSplitFromClientX(e.clientX)
   }
@@ -448,7 +524,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     transformOrigin: 'center center'
   }
 
-  const renderLeftMedia = () =>
+  const leftMediaEl =
     kind === 'video' ? (
       <video
         ref={leftVidRef}
@@ -495,7 +571,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
       />
     )
 
-  const renderRightMedia = () =>
+  const rightMediaEl =
     kind === 'video' ? (
       <video
         ref={rightVidRef}
@@ -551,9 +627,11 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         e.preventDefault()
         e.stopPropagation()
       }}
-      className={`relative flex h-full w-full max-h-full max-w-full flex-col overflow-hidden bg-black shadow-2xl select-none${rounded ? ' rounded-2xl' : ''}`}
+      className={`relative flex h-full w-full max-h-full max-w-full flex-col overflow-hidden border border-[var(--studio-border-strong)] bg-[var(--studio-surface)] shadow-xl select-none${
+        rounded ? ' rounded-2xl' : ' rounded-xl'
+      }`}
     >
-      {/* 主画面对比舞台 */}
+      {/* 主画面对比舞台（亮色柔和画布 / 暗色影院底色） */}
       <div
         ref={stageRef}
         onPointerDown={handleStagePointerDown}
@@ -561,56 +639,59 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         onPointerUp={handleStagePointerUp}
         onPointerCancel={handleStagePointerUp}
         onDoubleClick={handleStageDoubleClick}
-        className={`relative min-h-0 flex-1 overflow-hidden touch-none ${stageCursorClass}`}
+        className={`relative min-h-0 flex-1 overflow-hidden bg-[var(--studio-surface-2)]/85 dark:bg-[#090b0f] touch-none ${stageCursorClass}`}
       >
+        {/*
+          重要：通过布局样式而非条件卸载切换卷帘/分屏，
+          保持 <video> DOM 实例不断裂，切换模式时播放进度与解码缓冲零中断！
+        */}
+        <div
+          className={
+            mode === 'split'
+              ? 'pointer-events-none absolute inset-y-0 right-0 w-1/2 overflow-hidden'
+              : 'pointer-events-none absolute inset-0 overflow-hidden'
+          }
+        >
+          {rightMediaEl}
+        </div>
+
+        <div
+          className={
+            mode === 'split'
+              ? 'pointer-events-none absolute inset-y-0 left-0 w-1/2 overflow-hidden'
+              : 'pointer-events-none absolute inset-0 overflow-hidden'
+          }
+          style={mode === 'curtain' ? { clipPath: `inset(0 ${100 - split}% 0 0)` } : undefined}
+        >
+          {leftMediaEl}
+        </div>
+
         {mode === 'curtain' ? (
-          <>
-            {/* 右侧（处理后）底层 */}
-            <div className="pointer-events-none absolute inset-0 overflow-hidden">
-              {renderRightMedia()}
+          /* 卷帘中线与独立拖拽热区（缩放状态下依然可随时拖动卷帘线） */
+          <div
+            onPointerDown={handleDividerPointerDown}
+            onDoubleClick={(e) => e.stopPropagation()}
+            style={{ left: `${split}%` }}
+            className="absolute inset-y-0 z-20 -ml-4 flex w-8 cursor-ew-resize items-center justify-center"
+            title="左右拖动对比卷帘"
+          >
+            <div className="h-full w-0.5 bg-white shadow-[0_0_0_1px_rgba(15,23,42,0.22),0_0_12px_rgba(0,0,0,0.45)]" />
+            <div className="absolute left-1/2 top-1/2 flex size-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--studio-border-strong)] bg-[var(--studio-surface)] text-foreground shadow-lg">
+              <MoveHorizontal className="size-4" />
             </div>
-
-            {/* 左侧（处理前）上层按卷帘百分比裁切视口，保证缩放平移时与底层 1:1 像素对齐 */}
-            <div
-              className="pointer-events-none absolute inset-0 overflow-hidden"
-              style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
-            >
-              {renderLeftMedia()}
-            </div>
-
-            {/* 卷帘中线与独立拖拽热区（缩放状态下依然可随时拖动卷帘线） */}
-            <div
-              onPointerDown={handleDividerPointerDown}
-              onDoubleClick={(e) => e.stopPropagation()}
-              style={{ left: `${split}%` }}
-              className="absolute inset-y-0 z-20 -ml-4 flex w-8 cursor-ew-resize items-center justify-center"
-              title="左右拖动对比卷帘"
-            >
-              <div className="h-full w-0.5 bg-white shadow-[0_0_12px_rgba(0,0,0,0.8)]" />
-              <div className="absolute left-1/2 top-1/2 flex size-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-white text-slate-900 shadow-lg ring-1 ring-black/15">
-                <MoveHorizontal className="size-4.5" />
-              </div>
-            </div>
-          </>
-        ) : (
-          /* 中线分屏并排对比：左右同时播放、缩放和平移完全同步 */
-          <div className="relative grid size-full grid-cols-2">
-            <div className="pointer-events-none relative size-full overflow-hidden">
-              {renderLeftMedia()}
-            </div>
-            <div className="pointer-events-none relative size-full overflow-hidden">
-              {renderRightMedia()}
-            </div>
-            {/* 中央竖向分割线 */}
-            <div className="pointer-events-none absolute inset-y-0 left-1/2 z-10 w-[2px] -translate-x-1/2 bg-white/85 shadow-[0_0_10px_rgba(0,0,0,0.85)]" />
           </div>
+        ) : (
+          /* 分屏中央竖向分割线（亮/暗背景均清晰可见） */
+          <div className="pointer-events-none absolute inset-y-0 left-1/2 z-10 w-[2px] -translate-x-1/2 bg-[var(--studio-border-strong)] dark:bg-white/40 shadow-[0_0_8px_rgba(0,0,0,0.25)]" />
         )}
 
-        {/* 左右身份角标 */}
-        <span className="pointer-events-none absolute left-3 top-3 z-20 rounded-full bg-black/75 px-3 py-1 text-xs font-semibold text-white backdrop-blur-xs">
+        {/* 左右身份角标（亮/暗双主题磨砂卡片） */}
+        <span className="pointer-events-none absolute left-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-border)] bg-[var(--studio-surface)]/90 px-3 py-1 text-xs font-semibold text-foreground shadow-sm backdrop-blur-md">
+          <span className="size-1.5 rounded-full bg-muted-foreground/70" />
           {leftLabel}
         </span>
-        <span className="pointer-events-none absolute right-3 top-3 z-20 rounded-full bg-black/75 px-3 py-1 text-xs font-semibold text-white backdrop-blur-xs">
+        <span className="pointer-events-none absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-border)] bg-[var(--studio-surface)]/90 px-3 py-1 text-xs font-semibold text-foreground shadow-sm backdrop-blur-md">
+          <span className="size-1.5 rounded-full bg-[var(--studio-accent)]" />
           {rightLabel}
         </span>
 
@@ -618,15 +699,18 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
-          className="absolute left-1/2 top-3 z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/15 bg-black/75 px-1.5 py-1 text-xs text-white shadow-lg backdrop-blur-md"
+          className="absolute left-1/2 top-3 z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/92 px-1.5 py-1 text-xs text-foreground shadow-lg backdrop-blur-md"
         >
           <button
             type="button"
-            onClick={() => setMode('curtain')}
+            onClick={(e) => {
+              e.currentTarget.blur()
+              setMode('curtain')
+            }}
             className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition cursor-pointer ${
               mode === 'curtain'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-white/75 hover:bg-white/10 hover:text-white'
+                ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)] shadow-xs'
+                : 'text-muted-foreground hover:bg-[var(--studio-surface-2)] hover:text-foreground'
             }`}
           >
             <SlidersHorizontal className="size-3.5" />
@@ -634,42 +718,54 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setMode('split')}
+            onClick={(e) => {
+              e.currentTarget.blur()
+              setMode('split')
+            }}
             className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition cursor-pointer ${
               mode === 'split'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-white/75 hover:bg-white/10 hover:text-white'
+                ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)] shadow-xs'
+                : 'text-muted-foreground hover:bg-[var(--studio-surface-2)] hover:text-foreground'
             }`}
           >
             <Columns2 className="size-3.5" />
             分屏
           </button>
 
-          <span className="mx-1 h-3.5 w-px bg-white/20" />
+          <span className="mx-1 h-3.5 w-px bg-[var(--studio-border-strong)]" />
 
           <button
             type="button"
             title="缩小"
-            onClick={() => applyZoom(zoom / 1.35)}
+            onClick={(e) => {
+              e.currentTarget.blur()
+              applyZoom(zoom / 1.35)
+            }}
             disabled={zoom <= MIN_ZOOM + 0.01}
-            className="flex size-6 items-center justify-center rounded-full text-white/80 hover:bg-white/15 hover:text-white disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+            className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition hover:bg-[var(--studio-surface-2)] hover:text-foreground disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
           >
             <ZoomOut className="size-3.5" />
           </button>
           <button
             type="button"
             title="点击重置 100%"
-            onClick={resetView}
-            className="min-w-[44px] rounded-full px-1.5 py-0.5 text-center font-mono text-[11.5px] tabular-nums text-white/95 hover:bg-white/15 cursor-pointer"
+            onClick={(e) => {
+              e.currentTarget.blur()
+              resetView()
+            }}
+            className="min-w-[44px] rounded-full px-1.5 py-0.5 text-center font-mono text-[11.5px] font-medium tabular-nums text-foreground transition hover:bg-[var(--studio-surface-2)] cursor-pointer"
           >
             {Math.round(zoom * 100)}%
           </button>
           <button
             type="button"
             title="放大"
-            onClick={() => applyZoom(zoom * 1.35)}
+            onClick={(e) => {
+              e.currentTarget.blur()
+              applyZoom(zoom * 1.35)
+            }}
             disabled={zoom >= MAX_ZOOM - 0.01}
-            className="flex size-6 items-center justify-center rounded-full text-white/80 hover:bg-white/15 hover:text-white disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+            className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition hover:bg-[var(--studio-surface-2)] hover:text-foreground disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
           >
             <ZoomIn className="size-3.5" />
           </button>
@@ -677,8 +773,11 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
             <button
               type="button"
               title="重置视角"
-              onClick={resetView}
-              className="flex size-6 items-center justify-center rounded-full text-white/80 hover:bg-white/15 hover:text-white cursor-pointer"
+              onClick={(e) => {
+                e.currentTarget.blur()
+                resetView()
+              }}
+              className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
             >
               <RotateCcw className="size-3.5" />
             </button>
@@ -688,12 +787,14 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         {/* 双轨加载 / 4K 兼容预览转码缓冲提示 */}
         {kind === 'video' && (anyBuffering || leftErr || rightErr) && (
           <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center">
-            <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/80 px-3.5 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md">
+            <div className="inline-flex items-center gap-2 rounded-full border border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/92 px-3.5 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur-md">
               {leftErr || rightErr ? (
-                <span className="text-amber-300">视频流解码受限，请直接下载查看原始高清文件</span>
+                <span className="text-amber-600 dark:text-amber-300">
+                  视频流解码受限，请直接下载查看原始高清文件
+                </span>
               ) : (
                 <>
-                  <Loader2 className="size-3.5 animate-spin text-sky-400" />
+                  <Loader2 className="size-3.5 animate-spin text-[var(--studio-accent)]" />
                   <span>
                     {leftCompatFallback || rightCompatFallback
                       ? '正在准备高分辨率兼容预览流…'
@@ -708,80 +809,24 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
 
       {/* 底部统一同步时间轴控制条（仅视频对比） */}
       {kind === 'video' && (
-        <div
-          onPointerDown={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-          className="z-30 flex h-11 shrink-0 items-center gap-2.5 border-t border-white/10 bg-[#0d0e11]/95 px-3.5 text-xs text-white"
-        >
-          <button
-            type="button"
-            onClick={togglePlay}
-            title={wantPlay ? '暂停同步播放' : '同步播放'}
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-white/12 text-white hover:bg-white/22 cursor-pointer"
-          >
-            {isPlaying || (wantPlay && !bothReady) ? (
-              <Pause className="size-3.5" />
-            ) : (
-              <Play className="size-3.5 translate-x-[0.5px]" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => stepFrame(-1)}
-            title="上一帧"
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-white/75 hover:bg-white/12 hover:text-white cursor-pointer"
-          >
-            <SkipBack className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => stepFrame(1)}
-            title="下一帧"
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-white/75 hover:bg-white/12 hover:text-white cursor-pointer"
-          >
-            <SkipForward className="size-3.5" />
-          </button>
-
-          <span className="w-[96px] shrink-0 font-mono text-[11px] tabular-nums text-white/80">
-            {formatTimecode(currentTime)} / {formatTimecode(duration)}
-          </span>
-
-          <input
-            type="range"
-            min={0}
-            max={Math.max(duration, 0.01)}
-            step={0.01}
-            value={Math.min(currentTime, Math.max(duration, 0.01))}
-            onPointerDown={() => {
-              scrubbingRef.current = true
-            }}
-            onPointerUp={() => {
-              scrubbingRef.current = false
-            }}
-            onChange={(e) => seekBoth(Number(e.target.value))}
-            className="h-1.5 flex-1 cursor-pointer accent-white"
-            aria-label="同步对比播放进度"
-          />
-
-          <button
-            type="button"
-            onClick={() => setPlaybackRate((r) => (r === 1 ? 0.5 : 1))}
-            title="切换播放倍速"
-            className="h-6 shrink-0 rounded-md bg-white/10 px-2 font-mono text-[11px] font-medium text-white/90 hover:bg-white/20 cursor-pointer"
-          >
-            {playbackRate}x
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsMuted((m) => !m)}
-            title={isMuted ? '取消静音' : '静音'}
-            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-white/80 hover:bg-white/12 hover:text-white cursor-pointer"
-          >
-            {isMuted ? <VolumeX className="size-3.5" /> : <Volume2 className="size-3.5" />}
-          </button>
-        </div>
+        <VideoTransportBar
+          isPlaying={isPlaying || (wantPlay && !bothReady)}
+          currentTime={currentTime}
+          duration={duration}
+          playbackRate={playbackRate}
+          isMuted={isMuted}
+          onTogglePlay={togglePlay}
+          onStepFrame={stepFrame}
+          onSeek={seekBoth}
+          onScrubStart={() => {
+            scrubbingRef.current = true
+          }}
+          onScrubEnd={() => {
+            scrubbingRef.current = false
+          }}
+          onToggleRate={() => setPlaybackRate((r) => (r === 1 ? 0.5 : 1))}
+          onToggleMute={() => setIsMuted((m) => !m)}
+        />
       )}
     </div>
   )

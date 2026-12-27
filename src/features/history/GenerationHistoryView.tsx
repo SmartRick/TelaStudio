@@ -50,6 +50,7 @@ import {
   needsBrowserCompatVideo,
   telaApi
 } from '@/shared/lib/telaBridge'
+import { readLocalJson, writeLocalJson } from '@/shared/lib/studioStorage'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type {
   DirectorQualityPreset,
@@ -135,16 +136,40 @@ function statusMeta(status: GenerationRecord['status']): {
   return { label: '已取消', variant: 'secondary' }
 }
 
+const HISTORY_PREFS_KEY = 'tela-studio:history-prefs:v1'
+
+interface HistoryFilterPrefs {
+  mediaFilter: 'all' | 'video' | 'image'
+  sourceFilter: string
+  statusFilter: 'all' | 'succeeded' | 'failed' | 'cancelled'
+}
+
 export const GenerationHistoryView: React.FC = () => {
   const historyRevision = useStudioStore((s) => s.historyRevision)
   const openProject = useStudioStore((s) => s.openProject)
   const applyQuickPrefill = useStudioStore((s) => s.applyQuickPrefill)
   const pushToast = useStudioStore((s) => s.pushToast)
 
-  const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'image'>('all')
-  const [sourceFilter, setSourceFilter] = useState<string>('all')
-  const [statusFilter, setStatusFilter] = useState<'all' | 'succeeded' | 'failed' | 'cancelled'>('all')
+  const initialPrefs = useMemo(
+    () =>
+      readLocalJson<HistoryFilterPrefs>(HISTORY_PREFS_KEY, {
+        mediaFilter: 'all',
+        sourceFilter: 'all',
+        statusFilter: 'all'
+      }),
+    []
+  )
+
+  const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'image'>(initialPrefs.mediaFilter)
+  const [sourceFilter, setSourceFilter] = useState<string>(initialPrefs.sourceFilter)
+  const [statusFilter, setStatusFilter] = useState<'all' | 'succeeded' | 'failed' | 'cancelled'>(
+    initialPrefs.statusFilter
+  )
   const [search, setSearch] = useState('')
+
+  useEffect(() => {
+    writeLocalJson(HISTORY_PREFS_KEY, { mediaFilter, sourceFilter, statusFilter })
+  }, [mediaFilter, sourceFilter, statusFilter])
 
   const [page, setPage] = useState<GenerationHistoryPage | null>(null)
   const [loading, setLoading] = useState(true)
@@ -594,7 +619,7 @@ export const GenerationHistoryView: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(265px,1fr))] gap-4">
             {page.items.map((rec) => {
               const sm = statusMeta(rec.status)
               const previewUrl =
@@ -745,10 +770,10 @@ export const GenerationHistoryView: React.FC = () => {
             <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[minmax(0,1.15fr)_minmax(340px,0.85fr)]">
               {/* 左侧：媒体预览与快捷操作 */}
               <div className="flex min-h-0 min-w-0 flex-col border-b border-[var(--studio-border)] bg-[var(--studio-bg)] lg:border-b-0 lg:border-r">
-                <div className="relative flex min-h-[260px] flex-1 items-center justify-center overflow-hidden bg-black">
+                <div className="relative flex min-h-[260px] flex-1 items-center justify-center overflow-hidden bg-[var(--studio-stage)] p-2">
                   {selected.status === 'succeeded' && selected.outputRelPath ? (
                     compareOn && selected.sourceRelPath ? (
-                      <div className="size-full p-2">
+                      <div className="size-full">
                         <BeforeAfterSlider
                           kind={selected.mediaKind}
                           leftUrl={

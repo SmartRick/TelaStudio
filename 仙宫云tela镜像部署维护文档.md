@@ -1,6 +1,6 @@
 # 仙宫云 TELA Studio 镜像部署与维护文档
 
-> 文档版本：v2.2（全套 18/23 高配模型能力 100% 适配 + 30 秒滑窗长镜 + 云端 WebUI & MCP 全链路）  
+> 文档版本：v2.3（全套 33/33 高配模型 100% 适配 + TaoMate-RefVSR / 静图超清 / Ideogram 多图 / 41 项 MCP 异步架构 + 30 秒滑窗长镜）  
 > 部署日期：2026-12-27（更新于 2026-12-28）  
 > 适用项目：`TELA Studio`（`G:\project\project\web\tela-studio` / `L:\pack\TelaStudio-Portable`）  
 > 目标平台：仙宫云（Xiangongyun / XGC）Linux GPU 容器镜像（对外提供 WebUI + 同端口 MCP 访问入口）
@@ -105,10 +105,10 @@
 - `src-tauri/Cargo.toml` & `src-tauri/build.rs`：将 `tauri` / `tauri-plugin-*` 归入默认 `desktop` feature，新增零 GUI 依赖的 `web` feature 与二进制目标 `tela-studio-web`。
 - `src-tauri/src/events.rs`：抽象 `AppEventSink`，桌面端转发至 Tauri `AppHandle::emit`，WebUI 模式转发至 Tokio `broadcast` 供 `/api/events` SSE 推送。
 - `src-tauri/src/commands.rs`：抽离平台无关 `pub mod ops` 业务层，并新增 `get_storage_diagnostics`、`cleanup_temp_caches`、`browse_server_dir` 及上传暂存文件自动清理。
-- `src-tauri/src/mcp/access.rs` & `server.rs` & `tools.rs`：新增 `McpService::new_embedded` 云端同端口 `/mcp` 挂载、同源/无 Origin 校验、动态开关门控（关闭时返回 `503`），为资产/音轨/快创/超清 MCP 工具新增 `mediaUrl` / `http(s)://` 远程流式拉取落盘（零 base64，导入后自动清理暂存），同步开放 30s 时长、`turboEngine`、`latentUpscaler`、`codecOpsd`、`relayvsr-x4`、`remakeMode`、`controlRelPath` 与静帧 `model` 选择。
+- `src-tauri/src/mcp/access.rs` & `server.rs` & `tasks.rs` & `tools.rs`：新增 `McpService::new_embedded` 云端同端口 `/mcp` 挂载、同源/无 Origin 校验、动态开关门控（关闭时返回 `503`）、`McpTaskRegistry` 异步后台任务（`async: true` + `tela_get_task_status`，8 个耗时工具防 504 超时）与 `Accept: text/event-stream` 15 秒 SSE 保活流；共提供 **41 项 MCP 工具**（新增 `tela_get_task_status`、`tela_get_storage_diagnostics`、`tela_cleanup_caches`、`tela_delete_refmod`），支持 `mediaUrl` / `http(s)://` 远程流式拉取落盘、全部高级分镜字段、源视频时间轴与全套新模型能力。
 - `src-tauri/src/tela/doctor.rs` & `compiler.rs` & `quick_lab.rs` & `client.rs` & `supervisor.rs`：
   - **30 秒单镜滑窗长镜**：MiniMax-H3 `17k+5` 帧上限扩展至 **30s（736 帧 @ 24fps）**；超过 15s（362 帧）自动经原生 `options[]` 注入 `window-frames=124`、`window-overlap=22`，自动强制 `cfg=1.0`、零历史采样器、屏蔽互斥加速项、首尾帧补齐 `keyframe-until=0`，并在原预设依赖 `cfg > 1.0` 时自动挂载 CFG-Free 蒸馏 Turbo LoRA。
-  - **全套高配模型能力闭环**：完整适配 **Viggle Remake 双模式**（自动切换 `viggle_remake_swap` / `viggle_remake_edit` 并应用官方 6 步 `knots` 与 `lora=none`）、**FastH3-OmniRef 8 步一体化**（防重复叠 LoRA）、**AnyFlow 2.0 4 步极速**（`steps=4, shift=12/3, euler`）、**π-H3 1.5 4步/2步 DWD 适配器**（经 `dwd-adapter=` 挂载并在 >15s 滑窗自动安全回退）、**ControlNet-Union v2 结构控制**（含 4-bit/滑窗/蒙版/配音互斥防护）、**H3 Latent 3D 潜空间 2x 精修**、**CodecOPSD 参考视频词元加速**（`:ref` LoRA + `ref-tokens=codec`）、**Ideogram 4.6 dev 与 H3 Image 16MP 双旗舰自由切换**、以及 **Video VAE FP16 高精解码**（`--quant vae-video-dec=fp16`）；同时过滤非风格适配器与仅生图权重防止误选崩溃。
+  - **全套高配模型能力闭环与 GPU 互斥队列**：内置异步 GPU 互斥锁（`RenderController::acquire_gpu`），所有生片/生图/超清/RefMod 任务串行排队不互相抢占；完整适配 **Viggle Remake 双模式**（`swap` / `edit`）、**FastH3-OmniRef 8 步**、**AnyFlow 2.0 4 步**、**π-H3 1.5 4步/2步 DWD**（自动识别 `dwd-adapter` 被 `tela serve` HTTP 禁止并无感直连 `tela render` CLI）、**ControlNet-Union v2**（含作用区间 `controlStart`/`controlEnd` 与互斥防护）、**H3 Latent 3D 潜空间 2x 精修**（防像素超分/Remake/Facefix/Dub 冲突）、**TaoMate-RefVSR 视频提示词引导潜空间 2x 超分**、**静帧图片像素超清（RelayVSR 2x/4x & SeedVR2 3B/7B）**、**CodecOPSD**、**Ideogram 4.6 多参考图编辑**、**H3-Image 最高 16MP 直出**、**参考图尺寸档位 `refImageSize`** 与 **Video VAE FP16**。
 - `src-tauri/src/bin/web_server.rs`：无头 WebUI 服务主程序（集成静态 SPA、同端口 `/mcp`、长任务 `?async=1` 异步队列防反代 504 超时、`/api/runtime-state` 刷新状态恢复、可选 `TELA_WEB_PASSWORD` 密码登录与同源安全 CORS、流式上传/下载与 `/media` 206 Range 播放）。
 - `src-tauri/src/models/manager.rs`：支持环境变量 `TELA_HF_MIRROR`（仙宫云指向 `http://hf.x-gpu.com`），修复 `fl2v_turbo_8step` 上游 404 文件名，并修正 `compute_models_storage` 使用 `std::fs::metadata` 跟随仙宫云去重软链统计真实权重体积。
 - `src-tauri/src/paths.rs`：Linux 路径解析、`LD_LIBRARY_PATH` 注入、`videoVaePrecision` 配置字段，以及 `data/uploads/` 暂存文件即时清理与开机 24h 孤儿清扫。
@@ -269,7 +269,8 @@ export TELA_WEB_PASSWORD="你的高强度访问密码"
 | 静帧生成（`704×704` / 0.47 MP） | 纯推理 **4.1s**（DiT `0.8s` + 编码 `1.3s` + Ostris 2D VAE 解码 `0.7s`），峰值显存 **20.82 GiB**，输出 `686 KB` PNG |
 | 视频生成（3.0s / `896×512` / 原生音画 / Pika 6 步） | 纯推理 **11.1s**（**3.6 秒/秒成片**，DiT `6.9s` + 编码 `1.1s` + Video VAE `2.7s`，50/50 全块常驻，CUDA Graph ON），峰值显存 **22.96 GiB**，输出 `1.63 MB` MP4 |
 | 滑窗长镜视频（20.04s / 481 帧 / `1120×640` / 原生立体声） | 快捷创作台选 `standard`（0.72MP）+ 20s，自动切换 `window-frames=124` + `window-overlap=22` + `cfg=1.0` + `fl2v_turbo_8step`，端到端耗时 **231.9s**（含冷启模型加载），输出 `10.45 MB` H.264 + AAC 32kHz 立体声 MP4，**零 OOM、零 spill** |
-| 全模型能力实测（Ideogram 4.6 / H3-Image / AnyFlow 2.0） | `run_doctor` 21 项高配能力全部检出；Ideogram 4.6 文生图（`992×992`）耗时 **13.4s**、MiniMax-H3 Image 16MP 文生图（`1344×736`）耗时 **33.4s**、AnyFlow 2.0 4 步视频（3.04s）耗时 **20.8s**，均一次性通过 |
+| 全模型能力实测（Ideogram 4.6 / H3-Image / AnyFlow 2.0） | `run_doctor` 全部高配能力检出；Ideogram 4.6 文生图（`992×992`）耗时 **12.7s**、Ideogram 多图参考编辑（2 图）耗时 **14.0s**、MiniMax-H3 Image 16MP 文生图（`1344×736`）耗时 **33.4s**、AnyFlow 2.0 4 步视频（3.04s）耗时 **20.8s** |
+| v2.3 新增模型与 MCP 异步全链路实测 | MCP 41 项工具 + `async: true` 轮询 + `text/event-stream` SSE 保活全通过；**RelayVSR 2x 静图超清**（`992→1984` PNG）耗时 **6.0s**；**SeedVR2-7B 静图超清**（`4544×1920` PNG）耗时 **10.9s**；**π-H3 1.5 2-step**（2.33s `896×512`，自动直连 CLI 渲染）耗时 **24.1s**；**TaoMate-RefVSR 引导潜空间 2x 视频超分**（`896×512→1792×1024`）耗时 **66.5s** |
 | 流式播放与下载 | `/media` 返回 `206 Partial Content`；`/api/download` 返回 `200 OK` + `Content-Disposition: attachment`；`/api/upload` 返回落盘路径（导入后立即自动回收）；`/api/events` SSE 长连接正常 |
 | 浏览器外网实测 | 访问 `https://gp5sv006mv2gn0ug-8188.container.x-gpu.com/`，首页、快捷创作（3–30s 滑块 + `长镜滑窗` 标识）、模型中心（33/33 高配权重、215.8 GiB、服务器目录浏览器）、系统设置（`/mcp` 远程端点 + 存储空间清理）全部渲染正常，**0 个控制台报错，44/44 网络请求均返回 200** |
 
