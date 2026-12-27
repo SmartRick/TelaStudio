@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'node:path'
 
-const sharedUiRoot = path.resolve(__dirname, '../pixlab-studio-ui')
+const sharedUiRoot = path.resolve(__dirname, 'packages/studio-ui')
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],

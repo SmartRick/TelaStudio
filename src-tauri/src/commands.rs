@@ -84,6 +84,173 @@ pub struct LicenseBundle {
     pub third_party_notices: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageDiagnostics {
+    pub disk_total_bytes: Option<u64>,
+    pub disk_avail_bytes: Option<u64>,
+    pub models_bytes: u64,
+    pub spill_bytes: u64,
+    pub cache_bytes: u64,
+    pub preview_bytes: u64,
+    pub uploads_bytes: u64,
+    pub reclaimable_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupCachesResult {
+    pub freed_bytes: u64,
+    pub stopped_engine: bool,
+    pub skipped_active_spill: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDirEntry {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDirListing {
+    pub current: String,
+    pub parent: Option<String>,
+    pub dirs: Vec<ServerDirEntry>,
+    pub presets: Vec<ServerDirEntry>,
+}
+
+fn dir_size_bytes(dir: &std::path::Path, follow_symlinks: bool) -> u64 {
+    fn walk(p: &std::path::Path, depth: usize, follow: bool, total: &mut u64) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(p) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let ep = entry.path();
+            let meta = if follow {
+                std::fs::metadata(&ep)
+            } else {
+                std::fs::symlink_metadata(&ep)
+            };
+            let Ok(m) = meta else {
+                continue;
+            };
+            if m.is_dir() {
+                walk(&ep, depth + 1, follow, total);
+            } else if m.is_file() {
+                *total += m.len();
+            }
+        }
+    }
+    let mut total = 0u64;
+    walk(dir, 0, follow_symlinks, &mut total);
+    total
+}
+
+fn clear_dir_children(dir: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut freed = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let sz = dir_size_bytes(&p, false);
+            if std::fs::remove_dir_all(&p).is_ok() {
+                freed += sz;
+            }
+        } else if p.is_file() {
+            let sz = std::fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&p).is_ok() {
+                freed += sz;
+            }
+        }
+    }
+    freed
+}
+
+fn query_fs_space(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("df")
+            .args(["-B1", "--output=size,avail"])
+            .arg(path)
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = txt.lines().nth(1) {
+                    let mut parts = line.split_whitespace();
+                    let total = parts.next().and_then(|s| s.parse::<u64>().ok());
+                    let avail = parts.next().and_then(|s| s.parse::<u64>().ok());
+                    return (total, avail);
+                }
+            }
+        }
+        (None, None)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        (None, None)
+    }
+}
+
+pub(crate) fn compute_storage_diagnostics(
+    paths: &AppPaths,
+    cfg: &AppConfig,
+) -> StorageDiagnostics {
+    let models_bytes = compute_models_storage(paths, cfg).local_bytes;
+    let spill_bytes = dir_size_bytes(&paths.spill_dir, false);
+    let cache_bytes = dir_size_bytes(&paths.cache_dir, false);
+    let preview_bytes = dir_size_bytes(&paths.live_preview_dir, false);
+    let uploads_bytes = dir_size_bytes(&paths.uploads_dir(), false);
+    let (disk_total_bytes, disk_avail_bytes) = query_fs_space(&paths.root_dir);
+    StorageDiagnostics {
+        disk_total_bytes,
+        disk_avail_bytes,
+        models_bytes,
+        spill_bytes,
+        cache_bytes,
+        preview_bytes,
+        uploads_bytes,
+        reclaimable_bytes: spill_bytes + cache_bytes + preview_bytes + uploads_bytes,
+    }
+}
+
+pub(crate) async fn cleanup_temp_caches_impl(
+    paths: &AppPaths,
+    supervisor: &TelaSupervisor,
+    stop_engine_first: bool,
+) -> CleanupCachesResult {
+    let mut stopped_engine = false;
+    let was_running = supervisor.status().await.running;
+    if stop_engine_first && was_running {
+        supervisor.stop().await;
+        stopped_engine = true;
+    }
+    let still_running = supervisor.status().await.running;
+    let mut freed_bytes = 0u64;
+    let mut skipped_active_spill = false;
+    if still_running {
+        skipped_active_spill = dir_size_bytes(&paths.spill_dir, false) > 0;
+    } else {
+        freed_bytes += clear_dir_children(&paths.spill_dir);
+    }
+    freed_bytes += clear_dir_children(&paths.cache_dir);
+    freed_bytes += clear_dir_children(&paths.live_preview_dir);
+    freed_bytes += clear_dir_children(&paths.uploads_dir());
+    CleanupCachesResult {
+        freed_bytes,
+        stopped_engine,
+        skipped_active_spill,
+    }
+}
+
 /// 平台无关的核心命令实现（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一份业务代码）
 pub mod ops {
     use super::*;
@@ -241,6 +408,7 @@ pub mod ops {
         let src = PathBuf::from(&source_path);
         let (rel_path, orig_name) =
             store::import_file_into_project(&state.paths, &project_id, &src, "assets")?;
+        state.paths.cleanup_uploaded_temp_file(&src);
         let abs = state.paths.resolve_safe_rel_path(&rel_path)?;
 
         let mut probed: Option<ProbedVideoInfo> = None;
@@ -314,6 +482,7 @@ pub mod ops {
         let src = PathBuf::from(&source_path);
         let (rel_path, orig_name) =
             store::import_file_into_project(&state.paths, &project_id, &src, "assets")?;
+        state.paths.cleanup_uploaded_temp_file(&src);
         let abs = state.paths.resolve_safe_rel_path(&rel_path)?;
         let info = ffmpeg::probe_video(&state.paths, &abs).await?;
 
@@ -705,7 +874,10 @@ pub mod ops {
         state: &AppState,
         zip_path: String,
     ) -> AppResult<DirectorProject> {
-        store::import_project_pack(&state.paths, &PathBuf::from(zip_path))
+        let p = PathBuf::from(zip_path);
+        let res = store::import_project_pack(&state.paths, &p);
+        state.paths.cleanup_uploaded_temp_file(&p);
+        res
     }
 
     pub async fn run_director_shot(
@@ -714,7 +886,6 @@ pub mod ops {
         shot_id: String,
     ) -> AppResult<DirectorProject> {
         let cfg = state.config.read().await.clone();
-        state.render_ctrl.begin_run().await;
         client::render_director_shot(
             &state.events,
             &state.paths,
@@ -734,10 +905,9 @@ pub mod ops {
         shot_ids: Vec<String>,
     ) -> AppResult<DirectorProject> {
         let cfg = state.config.read().await.clone();
-        state.render_ctrl.begin_run().await;
         let mut latest = store::get_project(&state.paths, &project_id)?;
-        for sid in shot_ids {
-            if state.render_ctrl.is_cancelled() {
+        for (idx, sid) in shot_ids.into_iter().enumerate() {
+            if idx > 0 && state.render_ctrl.is_cancelled() {
                 break;
             }
             latest = client::render_director_shot(
@@ -779,7 +949,6 @@ pub mod ops {
         upscaler: String,
     ) -> AppResult<DirectorProject> {
         let cfg = state.config.read().await.clone();
-        state.render_ctrl.begin_run().await;
         client::upscale_shot_take(
             &state.events,
             &state.paths,
@@ -805,6 +974,7 @@ pub mod ops {
             &state.paths,
             &state.media_server,
             &state.supervisor,
+            &state.render_ctrl,
             &cfg,
             request,
         )
@@ -820,6 +990,7 @@ pub mod ops {
         let cfg = state.config.read().await.clone();
         client::create_refmod(
             &state.paths,
+            &state.render_ctrl,
             &cfg,
             &name,
             &ref_rel_paths,
@@ -892,6 +1063,99 @@ pub mod ops {
     pub async fn get_models_storage_summary(state: &AppState) -> AppResult<ModelsStorageSummary> {
         let cfg = state.config.read().await.clone();
         Ok(compute_models_storage(&state.paths, &cfg))
+    }
+
+    pub async fn get_storage_diagnostics(state: &AppState) -> AppResult<StorageDiagnostics> {
+        let cfg = state.config.read().await.clone();
+        Ok(compute_storage_diagnostics(&state.paths, &cfg))
+    }
+
+    pub async fn cleanup_temp_caches(
+        state: &AppState,
+        stop_engine_first: Option<bool>,
+    ) -> AppResult<CleanupCachesResult> {
+        Ok(cleanup_temp_caches_impl(
+            &state.paths,
+            &state.supervisor,
+            stop_engine_first.unwrap_or(false),
+        )
+        .await)
+    }
+
+    pub async fn browse_server_dir(
+        state: &AppState,
+        path: Option<String>,
+    ) -> AppResult<ServerDirListing> {
+        let mut presets: Vec<ServerDirEntry> = Vec::new();
+        let candidate_presets: Vec<(&str, PathBuf)> = vec![
+            ("工作根目录", state.paths.root_dir.clone()),
+            ("本地模型目录", state.paths.models_dir.clone()),
+            ("云盘 /root/cloud", PathBuf::from("/root/cloud")),
+            ("云盘模型 /root/cloud/models", PathBuf::from("/root/cloud/models")),
+            ("共享空间 /root", PathBuf::from("/root")),
+        ];
+        for (label, p) in candidate_presets {
+            if p.is_dir() {
+                presets.push(ServerDirEntry {
+                    name: label.to_string(),
+                    path: p.to_string_lossy().to_string(),
+                });
+            }
+        }
+
+        let target = path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if PathBuf::from("/root/cloud").is_dir() {
+                    PathBuf::from("/root/cloud")
+                } else {
+                    state.paths.root_dir.clone()
+                }
+            });
+
+        if !target.is_dir() {
+            return Err(AppError::msg(format!("目录不存在: {}", target.display())));
+        }
+
+        let canon = target.canonicalize().unwrap_or(target);
+        let parent = canon
+            .parent()
+            .filter(|p| *p != canon.as_path())
+            .map(|p| p.to_string_lossy().to_string());
+
+        let mut dirs: Vec<ServerDirEntry> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&canon) {
+            for entry in rd.flatten() {
+                let ep = entry.path();
+                let Ok(meta) = std::fs::metadata(&ep) else {
+                    continue;
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                let Some(name) = ep.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                dirs.push(ServerDirEntry {
+                    name: name.to_string(),
+                    path: ep.to_string_lossy().to_string(),
+                });
+            }
+        }
+        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        dirs.truncate(200);
+
+        Ok(ServerDirListing {
+            current: canon.to_string_lossy().to_string(),
+            parent,
+            dirs,
+            presets,
+        })
     }
 
     pub async fn read_license_notices(state: &AppState) -> AppResult<LicenseBundle> {
@@ -1261,7 +1525,6 @@ pub mod ops {
         request: QuickVideoRequest,
     ) -> AppResult<QuickOutputItem> {
         let cfg = state.config.read().await.clone();
-        state.render_ctrl.begin_run().await;
         quick_lab::run_quick_video(
             &state.events,
             &state.paths,
@@ -1279,7 +1542,6 @@ pub mod ops {
         request: QuickImageRequest,
     ) -> AppResult<QuickOutputItem> {
         let cfg = state.config.read().await.clone();
-        state.render_ctrl.begin_run().await;
         quick_lab::run_quick_image(
             &state.events,
             &state.paths,
@@ -1297,7 +1559,6 @@ pub mod ops {
         upscaler: String,
     ) -> AppResult<QuickOutputItem> {
         let cfg = state.config.read().await.clone();
-        state.render_ctrl.begin_run().await;
         quick_lab::run_quick_upscale(
             &state.events,
             &state.paths,
@@ -1656,6 +1917,26 @@ mod tauri_cmds {
         state: State<'_, AppState>,
     ) -> AppResult<ModelsStorageSummary> {
         ops::get_models_storage_summary(&state).await
+    }
+    #[tauri::command]
+    pub async fn get_storage_diagnostics(
+        state: State<'_, AppState>,
+    ) -> AppResult<StorageDiagnostics> {
+        ops::get_storage_diagnostics(&state).await
+    }
+    #[tauri::command]
+    pub async fn cleanup_temp_caches(
+        state: State<'_, AppState>,
+        stop_engine_first: Option<bool>,
+    ) -> AppResult<CleanupCachesResult> {
+        ops::cleanup_temp_caches(&state, stop_engine_first).await
+    }
+    #[tauri::command]
+    pub async fn browse_server_dir(
+        state: State<'_, AppState>,
+        path: Option<String>,
+    ) -> AppResult<ServerDirListing> {
+        ops::browse_server_dir(&state, path).await
     }
     #[tauri::command]
     pub async fn read_license_notices(state: State<'_, AppState>) -> AppResult<LicenseBundle> {

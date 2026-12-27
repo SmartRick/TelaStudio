@@ -2,20 +2,25 @@
 //!
 //! 同端口提供：
 //! - 静态前端 SPA（`<root>/web` 或 `TELA_WEB_DIST`）
-//! - `POST /api/invoke/{cmd}`：与桌面端 Tauri IPC 100% 一致的 65 条业务命令
-//! - `GET /api/events`：SSE 实时事件流（渲染进度、预览帧、模型下载进度、历史/项目变更）
-//! - `POST /api/upload`：流式 multipart 文件上传落盘（严禁 base64）
+//! - `POST /api/invoke/{cmd}`：与桌面端 Tauri IPC 100% 一致的全部业务命令；传 `?async=1` 异步执行防反代 504 超时
+//! - `GET /api/tasks/{task_id}`：查询异步长任务执行结果
+//! - `GET /api/runtime-state`：页面刷新后立即恢复正在执行的渲染与模型下载状态
+//! - `GET /api/events`：SSE 实时事件流（渲染进度、预览帧、模型下载进度、历史/项目变更、异步任务完成通知）
+//! - `POST /api/upload`：流式 multipart 文件上传落盘（严禁 base64，导入后自动回收）
 //! - `GET /api/download`：成片 MP4 / 工程包 `.mmxpack.zip` 浏览器下载
 //! - `GET /media`：同源 HTTP 206 Range 流式媒体播放（无缝穿透云平台 HTTPS 反向代理）
+//! - `GET/POST/DELETE /mcp`：同端口挂载标准 MCP Streamable HTTP 端点（动态受 MCP 开关与 Bearer Token 保护）
+//! - 可选访问鉴权：设置 `TELA_WEB_PASSWORD`（或 `TELA_WEB_TOKEN`）环境变量即可启用登录密码保护
 
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,14 +28,13 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use rand::distributions::Alphanumeric;
 use rand::Rng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::io::ReaderStream;
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
@@ -38,7 +42,9 @@ use tela_studio_lib::commands::{ops, AppState};
 use tela_studio_lib::error::{AppError, AppResult};
 use tela_studio_lib::events::{AppEventMessage, AppEventSink};
 use tela_studio_lib::history::GenerationHistoryQuery;
-use tela_studio_lib::mcp::server::McpService;
+use tela_studio_lib::mcp::access::{verify_bearer_token, McpAccessMode};
+use tela_studio_lib::mcp::server::{build_cloud_mcp_router, McpService};
+use tela_studio_lib::mcp::tasks::McpTaskRegistry;
 use tela_studio_lib::mcp::tools::McpContext;
 use tela_studio_lib::media::server::LocalMediaServer;
 use tela_studio_lib::models::manager::ModelDownloadManager;
@@ -48,18 +54,125 @@ use tela_studio_lib::quick_lab::{QuickImageRequest, QuickVideoRequest};
 use tela_studio_lib::tela::client::{RenderController, WorkshopImageRequest};
 use tela_studio_lib::tela::supervisor::TelaSupervisor;
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebTaskRecord {
+    task_id: String,
+    cmd: String,
+    status: String, // "running" | "succeeded" | "failed"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    created_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at: Option<u64>,
+}
+
 struct WebServerState {
     app: AppState,
     event_tx: broadcast::Sender<AppEventMessage>,
     media_token: String,
     uploads_dir: PathBuf,
+    web_password: Option<String>,
+    sessions: RwLock<HashSet<String>>,
+    tasks: RwLock<HashMap<String, WebTaskRecord>>,
+    live_jobs: RwLock<HashMap<String, Value>>,
+    downloads: RwLock<HashMap<String, Value>>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == name {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn is_web_authorized(
+    state: &WebServerState,
+    headers: &HeaderMap,
+    allow_mcp_bearer: bool,
+) -> bool {
+    let Some(expected_pw) = state.web_password.as_deref() else {
+        return true;
+    };
+
+    if let Some(sess) = extract_cookie(headers, "tela_session") {
+        if state.sessions.read().await.contains(sess) {
+            return true;
+        }
+    }
+
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if verify_bearer_token(Some(auth), expected_pw) {
+            return true;
+        }
+        if allow_mcp_bearer {
+            let cfg = state.app.config.read().await;
+            if cfg.mcp.enabled
+                && McpAccessMode::from_str(&cfg.mcp.access_mode) == McpAccessMode::Full
+                && verify_bearer_token(Some(auth), &cfg.mcp.token)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "需要输入访问密码解锁 TELA Studio WebUI",
+            "code": "AUTH_REQUIRED"
+        })),
+    )
+        .into_response()
 }
 
 #[tokio::main]
 async fn main() {
     let paths = AppPaths::discover().expect("failed to initialize TELA Studio paths");
-    let uploads_dir = paths.data_dir.join("uploads");
+    let uploads_dir = paths.uploads_dir();
     let _ = std::fs::create_dir_all(&uploads_dir);
+    let swept = paths.sweep_stale_uploads(Duration::from_secs(24 * 3600));
+    if swept > 0 {
+        eprintln!("[TELA Studio WebUI] Swept {swept} stale temporary upload file(s)");
+    }
 
     let config = Arc::new(RwLock::new(paths.load_config()));
     let supervisor = Arc::new(TelaSupervisor::new(paths.clone()));
@@ -77,6 +190,17 @@ async fn main() {
     // 同源相对路径 `/media?token=...&path=...`，穿透云端 HTTPS 反代零跨域
     let media_server = LocalMediaServer::from_parts(String::new(), media_token.clone());
 
+    let listen_addr = resolve_listen_addr();
+    let listen_port = listen_addr
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(8188);
+    let public_url = std::env::var("TELA_PUBLIC_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let mcp_ctx = McpContext {
         app: Some(events.clone()),
         paths: paths.clone(),
@@ -84,9 +208,21 @@ async fn main() {
         media_server: Some(media_server.clone()),
         supervisor: supervisor.clone(),
         render_ctrl: render_ctrl.clone(),
+        tasks: Arc::new(McpTaskRegistry::new()),
     };
-    let mcp_service = Arc::new(McpService::new(mcp_ctx));
+    // 云端同端口挂载 /mcp，无需额外绑定 127.0.0.1:39528
+    let mcp_service = Arc::new(McpService::new_embedded(
+        mcp_ctx.clone(),
+        listen_port,
+        public_url,
+    ));
     mcp_service.apply_on_startup().await;
+
+    let web_password = std::env::var("TELA_WEB_PASSWORD")
+        .or_else(|_| std::env::var("TELA_WEB_TOKEN"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let app_state = AppState {
         paths: paths.clone(),
@@ -101,21 +237,28 @@ async fn main() {
 
     let state = Arc::new(WebServerState {
         app: app_state,
-        event_tx,
+        event_tx: event_tx.clone(),
         media_token: media_token.clone(),
         uploads_dir,
+        web_password: web_password.clone(),
+        sessions: RwLock::new(HashSet::new()),
+        tasks: RwLock::new(HashMap::new()),
+        live_jobs: RwLock::new(HashMap::new()),
+        downloads: RwLock::new(HashMap::new()),
     });
 
-    let dist_dir = resolve_web_dist_dir(&paths.root_dir);
-    let listen_addr = resolve_listen_addr();
+    // 后台追踪实时渲染任务与模型下载进度，供浏览器刷新后立即恢复状态
+    spawn_runtime_event_tracker(state.clone());
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let dist_dir = resolve_web_dist_dir(&paths.root_dir);
 
     let api_router = Router::new()
         .route("/api/health", get(handle_health))
+        .route("/api/auth/status", get(handle_auth_status))
+        .route("/api/auth/login", post(handle_auth_login))
+        .route("/api/auth/logout", post(handle_auth_logout))
+        .route("/api/runtime-state", get(handle_runtime_state))
+        .route("/api/tasks/{task_id}", get(handle_get_task))
         .route("/api/events", get(handle_events))
         .route("/api/invoke/{cmd}", post(handle_invoke))
         .route(
@@ -125,6 +268,7 @@ async fn main() {
         .route("/api/download", get(handle_download))
         .with_state(state.clone());
 
+    let mcp_router = build_cloud_mcp_router(mcp_ctx);
     let media_router = LocalMediaServer::build_router(paths.root_dir.clone(), media_token);
 
     let index_html = dist_dir.join("index.html");
@@ -132,18 +276,19 @@ async fn main() {
 
     let router = Router::new()
         .merge(api_router)
+        .merge(mcp_router)
         .merge(media_router)
-        .fallback_service(static_service)
-        .layer(cors);
+        .fallback_service(static_service);
 
     let listener = TcpListener::bind(&listen_addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind WebUI server on {listen_addr}: {e}"));
 
     eprintln!(
-        "[TELA Studio WebUI] Listening on http://{listen_addr} | root={} | web={}",
+        "[TELA Studio WebUI] Listening on http://{listen_addr} | root={} | web={} | auth={} | mcp=/mcp",
         paths.root_dir.display(),
-        dist_dir.display()
+        dist_dir.display(),
+        if web_password.is_some() { "enabled" } else { "open" }
     );
 
     axum::serve(listener, router)
@@ -154,6 +299,88 @@ async fn main() {
     eprintln!("[TELA Studio WebUI] Shutting down MCP and TELA engine...");
     mcp_service.stop().await;
     supervisor.stop().await;
+}
+
+fn spawn_runtime_event_tracker(state: Arc<WebServerState>) {
+    let mut rx = state.event_tx.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if msg.event == "tela://job-progress" {
+                        if let Some(shot_id) =
+                            msg.payload.get("shotId").and_then(|v| v.as_str()).map(str::to_string)
+                        {
+                            let status = msg
+                                .payload
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if status == "cancelled" {
+                                state.live_jobs.write().await.remove(&shot_id);
+                            } else {
+                                state
+                                    .live_jobs
+                                    .write()
+                                    .await
+                                    .insert(shot_id.clone(), msg.payload.clone());
+                                if status == "completed" {
+                                    let st = state.clone();
+                                    let sid = shot_id.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_secs(4)).await;
+                                        let mut guard = st.live_jobs.write().await;
+                                        if guard
+                                            .get(&sid)
+                                            .and_then(|v| v.get("status"))
+                                            .and_then(|v| v.as_str())
+                                            == Some("completed")
+                                        {
+                                            guard.remove(&sid);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    } else if msg.event == "tela://download-progress" {
+                        if let Some(pack_id) =
+                            msg.payload.get("packId").and_then(|v| v.as_str()).map(str::to_string)
+                        {
+                            let status = msg
+                                .payload
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            state
+                                .downloads
+                                .write()
+                                .await
+                                .insert(pack_id.clone(), msg.payload.clone());
+                            if matches!(status, "completed" | "cancelled" | "failed") {
+                                let st = state.clone();
+                                let pid = pack_id.clone();
+                                let end_status = status.to_string();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_secs(4)).await;
+                                    let mut guard = st.downloads.write().await;
+                                    if guard
+                                        .get(&pid)
+                                        .and_then(|v| v.get("status"))
+                                        .and_then(|v| v.as_str())
+                                        == Some(end_status.as_str())
+                                    {
+                                        guard.remove(&pid);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 fn resolve_listen_addr() -> String {
@@ -212,44 +439,167 @@ async fn shutdown_signal() {
 
 async fn handle_health(State(state): State<Arc<WebServerState>>) -> impl IntoResponse {
     let engine = state.app.supervisor.status().await;
+    let mcp_enabled = state.app.config.read().await.mcp.enabled;
     Json(json!({
         "status": "ok",
         "service": "tela-studio-web",
         "rootDir": state.app.paths.root_dir.to_string_lossy(),
         "engineRunning": engine.running,
         "engineReady": engine.ready,
+        "mcpEnabled": mcp_enabled,
+        "authRequired": state.web_password.is_some(),
     }))
+}
+
+async fn handle_auth_status(
+    State(state): State<Arc<WebServerState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let auth_required = state.web_password.is_some();
+    let authenticated = is_web_authorized(&state, &headers, false).await;
+    Json(json!({
+        "authRequired": auth_required,
+        "authenticated": authenticated
+    }))
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    password: String,
+}
+
+async fn handle_auth_login(
+    State(state): State<Arc<WebServerState>>,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    let Some(expected) = state.web_password.as_deref() else {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    };
+    if !constant_time_eq(req.password.trim(), expected) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "访问密码不正确" })),
+        )
+            .into_response();
+    }
+    let session_token: String = rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(48)
+        .map(char::from)
+        .collect();
+    state.sessions.write().await.insert(session_token.clone());
+
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&format!(
+        "tela_session={session_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800"
+    )) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    resp
+}
+
+async fn handle_auth_logout(
+    State(state): State<Arc<WebServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(sess) = extract_cookie(&headers, "tela_session") {
+        state.sessions.write().await.remove(sess);
+    }
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("tela_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    resp
+}
+
+async fn handle_runtime_state(
+    State(state): State<Arc<WebServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_web_authorized(&state, &headers, false).await {
+        return unauthorized_response();
+    }
+    let live_jobs = state.live_jobs.read().await.clone();
+    let downloads = state.downloads.read().await.clone();
+    let active_tasks: Vec<WebTaskRecord> = state
+        .tasks
+        .read()
+        .await
+        .values()
+        .filter(|t| t.status == "running")
+        .cloned()
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "liveJobs": live_jobs,
+            "downloads": downloads,
+            "activeTasks": active_tasks
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_get_task(
+    State(state): State<Arc<WebServerState>>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Response {
+    if !is_web_authorized(&state, &headers, false).await {
+        return unauthorized_response();
+    }
+    let guard = state.tasks.read().await;
+    match guard.get(&task_id) {
+        Some(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "任务不存在或已过期" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_events(
     State(state): State<Arc<WebServerState>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    headers: HeaderMap,
+) -> Response {
+    if !is_web_authorized(&state, &headers, false).await {
+        return unauthorized_response();
+    }
     let rx = state.event_tx.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(msg) => {
-                    if let Ok(data) = serde_json::to_string(&msg) {
-                        return Some((Ok(Event::default().event("tela").data(data)), rx));
+    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(msg) => {
+                        if let Ok(data) = serde_json::to_string(&msg) {
+                            return Some((Ok(Event::default().event("tela").data(data)), rx));
+                        }
                     }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    )
+        }));
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
 }
 
-/// 流式接收浏览器上传文件并直接落盘到 `data/uploads/`，返回服务端路径供后续导入命令复用
+/// 流式接收浏览器（或 MCP 客户端）上传文件并直接落盘到 `data/uploads/`，返回服务端路径供后续导入命令复用
 async fn handle_upload(
     State(state): State<Arc<WebServerState>>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
+    if !is_web_authorized(&state, &headers, true).await {
+        return unauthorized_response();
+    }
     let mut saved_paths: Vec<String> = Vec::new();
     let _ = tokio::fs::create_dir_all(&state.uploads_dir).await;
 
@@ -403,12 +753,114 @@ async fn handle_download(
     resp
 }
 
+#[derive(Deserialize, Default)]
+struct InvokeQuery {
+    #[serde(rename = "async", default)]
+    async_mode: Option<String>,
+}
+
+fn is_async_requested(q: &InvokeQuery, headers: &HeaderMap) -> bool {
+    if let Some(v) = q.async_mode.as_deref() {
+        if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+            return true;
+        }
+    }
+    headers
+        .get("x-tela-async")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+async fn prune_old_tasks(tasks: &RwLock<HashMap<String, WebTaskRecord>>) {
+    let now = now_epoch_ms();
+    let mut guard = tasks.write().await;
+    if guard.len() <= 64 {
+        return;
+    }
+    guard.retain(|_, rec| {
+        rec.status == "running"
+            || rec
+                .finished_at
+                .map(|t| now.saturating_sub(t) < 15 * 60 * 1000)
+                .unwrap_or(true)
+    });
+}
+
 async fn handle_invoke(
     State(state): State<Arc<WebServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<InvokeQuery>,
     Path(cmd): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
+    if !is_web_authorized(&state, &headers, false).await {
+        return unauthorized_response();
+    }
     let args = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+
+    if is_async_requested(&q, &headers) {
+        let task_id = format!("wt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let record = WebTaskRecord {
+            task_id: task_id.clone(),
+            cmd: cmd.clone(),
+            status: "running".to_string(),
+            result: None,
+            error: None,
+            created_at: now_epoch_ms(),
+            finished_at: None,
+        };
+        state.tasks.write().await.insert(task_id.clone(), record);
+
+        let st = state.clone();
+        let tid = task_id.clone();
+        let cmd_owned = cmd.clone();
+        tokio::spawn(async move {
+            let outcome = dispatch_command(&st.app, &cmd_owned, args).await;
+            let finished_at = now_epoch_ms();
+            let done_rec = match outcome {
+                Ok(val) => WebTaskRecord {
+                    task_id: tid.clone(),
+                    cmd: cmd_owned.clone(),
+                    status: "succeeded".to_string(),
+                    result: Some(val),
+                    error: None,
+                    created_at: finished_at,
+                    finished_at: Some(finished_at),
+                },
+                Err(err) => WebTaskRecord {
+                    task_id: tid.clone(),
+                    cmd: cmd_owned.clone(),
+                    status: "failed".to_string(),
+                    result: None,
+                    error: Some(err.to_string()),
+                    created_at: finished_at,
+                    finished_at: Some(finished_at),
+                },
+            };
+            {
+                let mut guard = st.tasks.write().await;
+                if let Some(existing) = guard.get_mut(&tid) {
+                    existing.status = done_rec.status.clone();
+                    existing.result = done_rec.result.clone();
+                    existing.error = done_rec.error.clone();
+                    existing.finished_at = done_rec.finished_at;
+                }
+            }
+            st.app.events.emit("tela://web-task-done", &done_rec);
+            prune_old_tasks(&st.tasks).await;
+        });
+
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "taskId": task_id,
+                "status": "running"
+            })),
+        )
+            .into_response();
+    }
+
     match dispatch_command(&state.app, &cmd, args).await {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(err) => (
@@ -829,6 +1281,25 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
             Ok(Value::Null)
         }
         "get_models_storage_summary" => to_val(ops::get_models_storage_summary(state).await?),
+        "get_storage_diagnostics" => to_val(ops::get_storage_diagnostics(state).await?),
+        "cleanup_temp_caches" => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                stop_engine_first: Option<bool>,
+            }
+            let a: A = parse_args(args)?;
+            to_val(ops::cleanup_temp_caches(state, a.stop_engine_first).await?)
+        }
+        "browse_server_dir" => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                path: Option<String>,
+            }
+            let a: A = parse_args(args)?;
+            to_val(ops::browse_server_dir(state, a.path).await?)
+        }
         "read_license_notices" => to_val(ops::read_license_notices(state).await?),
 
         "open_path_in_os" => {

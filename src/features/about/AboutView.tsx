@@ -18,7 +18,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { BRAND_CONFIG } from '@/shared/constants/brand'
-import { telaApi } from '@/shared/lib/telaBridge'
+import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 
 export const AboutView: React.FC = () => {
@@ -26,11 +26,16 @@ export const AboutView: React.FC = () => {
   const paths = useStudioStore((s) => s.paths)
   const setHomeSection = useStudioStore((s) => s.setHomeSection)
   const pushToast = useStudioStore((s) => s.pushToast)
+  const isDesktop = isTauriRuntime()
 
   const [copiedId, setCopiedId] = useState<string | null>(null)
 
   const handleCopy = (id: string, text: string, label: string) => {
-    void navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) {
+        pushToast('error', '复制失败，请手动选中复制')
+        return
+      }
       setCopiedId(id)
       pushToast('success', `已复制${label}`)
       setTimeout(() => setCopiedId(null), 1600)
@@ -61,7 +66,7 @@ export const AboutView: React.FC = () => {
                       v{BRAND_CONFIG.appVersion}
                     </Badge>
                     <Badge variant="success">
-                      {paths?.portable ? '绿色便携版' : '桌面开发版'}
+                      {!isDesktop ? '云端 WebUI 版' : paths?.portable ? '绿色便携版' : '桌面开发版'}
                     </Badge>
                   </div>
                   <p className="mt-1 text-sm text-muted-foreground">{BRAND_CONFIG.appTagline}</p>
@@ -99,8 +104,10 @@ export const AboutView: React.FC = () => {
                 },
                 {
                   icon: <IconLayersSubtract className="size-4.5 text-amber-500" />,
-                  title: '开箱绿色便携',
-                  desc: '零 Python 依赖、零 C 盘写入，工程包支持整包备份迁移'
+                  title: isDesktop ? '开箱绿色便携' : '零依赖即开即用',
+                  desc: isDesktop
+                    ? '零 Python 依赖、零 C 盘写入，工程包支持整包备份迁移'
+                    : '零 Python 依赖、隔离根目录运行，支持浏览器直接创作与工程包迁移'
                 }
               ].map((feat) => (
                 <div

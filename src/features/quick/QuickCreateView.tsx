@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   IconArrowUpRight,
   IconBolt,
   IconChevronDown,
   IconChevronUp,
+  IconCloudUpload,
   IconColumns,
+  IconDownload,
   IconFolderOpen,
   IconLoader2,
   IconMovie,
@@ -22,7 +24,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Textarea } from '@/components/ui/input'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
+import { Slider, Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
 import { Progress, Switch } from '@/components/ui/primitives'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
 import {
@@ -30,11 +32,19 @@ import {
   ShotReferenceSection,
   type SharedRefAssetItem
 } from '@pixlab-studio/studio'
-import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
 import {
+  buildMediaUrl,
+  isTauriRuntime,
+  telaApi,
+  uploadBrowserFiles
+} from '@/shared/lib/telaBridge'
+import {
+  AUTO_WINDOW_THRESHOLD_SEC,
   formatRelativeTime,
+  MAX_SHOT_DURATION_SEC,
   officialTagForAsset,
-  QUALITY_PRESETS
+  QUALITY_PRESETS,
+  snapMinimaxFrames
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type {
@@ -46,6 +56,8 @@ import type {
 import { cn } from '@/lib/utils'
 
 type QuickMode = 'video' | 'image' | 'upscale'
+
+const QUICK_ITEM_MIME = 'application/x-tela-quick-item'
 
 interface QuickRatioOption {
   value: string
@@ -114,7 +126,14 @@ export const QuickCreateView: React.FC = () => {
   const hasSeedvr23b = Boolean(doctor?.inventory.hasSeedvr23b ?? doctor?.inventory.hasSeedvr2)
   const hasSeedvr27b = Boolean(doctor?.inventory.hasSeedvr27b)
   const hasIdeogram = Boolean(doctor?.inventory.hasIdeogram)
+  const hasH3Image = Boolean(doctor?.inventory.hasH3Image)
+  const hasAnyflow2 = Boolean(doctor?.inventory.hasAnyflow2)
+  const hasPih34step = Boolean(doctor?.inventory.hasPih34step)
+  const hasPih32step = Boolean(doctor?.inventory.hasPih32step)
+  const hasFasth3 = Boolean(doctor?.inventory.hasFasth3)
+  const hasLatentUpscaler3d = Boolean(doctor?.inventory.hasLatentUpscaler3d)
   const anyUpscalerReady = hasRelayvsr || hasRelayvsrX4 || hasSeedvr23b || hasSeedvr27b
+  const hasExtraTurboEngines = hasAnyflow2 || hasPih34step || hasPih32step || hasFasth3
 
   const [tab, setTab] = useState<QuickMode>('video')
   const [history, setHistory] = useState<QuickOutputItem[]>([])
@@ -124,6 +143,12 @@ export const QuickCreateView: React.FC = () => {
   const [recentCollapsed, setRecentCollapsed] = useState(false)
   const [recentDragHeight, setRecentDragHeight] = useState<number | null>(null)
   const [recentStripEl, setRecentStripEl] = useState<HTMLDivElement | null>(null)
+  const [dragHovering, setDragHovering] = useState(false)
+  const [draggingQuickItem, setDraggingQuickItem] = useState<QuickOutputItem | null>(null)
+  const [quickDropHover, setQuickDropHover] = useState(false)
+  const draggingQuickItemRef = useRef<QuickOutputItem | null>(null)
+  const recentDrawerRef = useRef<HTMLDivElement | null>(null)
+  const isDesktop = isTauriRuntime()
 
   useEffect(() => {
     if (!recentStripEl) return
@@ -185,6 +210,10 @@ export const QuickCreateView: React.FC = () => {
   const [vidRatio, setVidRatio] = useState('16:9')
   const [vidDuration, setVidDuration] = useState(5)
   const [vidPreset, setVidPreset] = useState<DirectorQualityPreset>('turbo_draft')
+  const [vidTurboEngine, setVidTurboEngine] = useState<
+    'auto' | 'anyflow2' | 'pih3_4step' | 'pih3_2step' | 'fasth3'
+  >('auto')
+  const [vidLatentUpscale, setVidLatentUpscale] = useState(false)
   const [vidAudio, setVidAudio] = useState<'generate' | 'mute'>('generate')
   const [vidRefMode, setVidRefMode] = useState<QuickVideoRefMode>('none')
   const [firstFramePath, setFirstFramePath] = useState<string | null>(null)
@@ -198,11 +227,14 @@ export const QuickCreateView: React.FC = () => {
 
   // 图像参数
   const [imgMode, setImgMode] = useState<'generate' | 'edit'>('generate')
+  const [imgModel, setImgModel] = useState<'auto' | 'h3_image' | 'ideogram'>('auto')
   const [imgPrompt, setImgPrompt] = useState('')
   const [imgRatio, setImgRatio] = useState('16:9')
   const [imgMp, setImgMp] = useState(1.0)
   const [imgSrcPath, setImgSrcPath] = useState<string | null>(null)
   const [imgSnapback, setImgSnapback] = useState(true)
+  const effectiveImgIsIdeogram =
+    imgModel === 'ideogram' || (imgModel === 'auto' && imgMode === 'edit' && hasIdeogram)
 
   // 超清参数
   const [upSourcePath, setUpSourcePath] = useState<string | null>(null)
@@ -250,10 +282,9 @@ export const QuickCreateView: React.FC = () => {
         setVidRatio(quickPrefill.aspectRatio)
       }
       if (quickPrefill.durationSec) {
-        const nearest = [3, 5, 8, 10].reduce((a, b) =>
-          Math.abs(b - quickPrefill.durationSec!) < Math.abs(a - quickPrefill.durationSec!) ? b : a
+        setVidDuration(
+          Math.max(3, Math.min(MAX_SHOT_DURATION_SEC, Math.round(quickPrefill.durationSec)))
         )
-        setVidDuration(nearest)
       }
       if (quickPrefill.preset) setVidPreset(quickPrefill.preset)
       if (quickPrefill.audioMode) setVidAudio(quickPrefill.audioMode)
@@ -376,7 +407,9 @@ export const QuickCreateView: React.FC = () => {
         lastFramePath: vidRefMode === 'keyframes' ? lastFramePath : null,
         refImagePaths: vidRefMode === 'omni' ? refPaths : [],
         refVideoPaths: vidRefMode === 'omni' ? refVideoPaths : [],
-        refAudioPaths: vidRefMode === 'omni' ? refAudioPaths : []
+        refAudioPaths: vidRefMode === 'omni' ? refAudioPaths : [],
+        turboEngine: vidPreset === 'turbo_draft' ? vidTurboEngine : 'auto',
+        latentUpscale: hasLatentUpscaler3d && vidPreset !== 'master_vsr' ? vidLatentUpscale : false
       })
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
@@ -392,9 +425,14 @@ export const QuickCreateView: React.FC = () => {
   }
 
   const handleRunImage = async () => {
-    if (!ensureReady()) return
+    const imageReady = Boolean(!doctor || doctor.inventory.videoReady || hasH3Image || hasIdeogram)
+    if (!imageReady) {
+      pushToast('error', '请先在「模型中心」安装生图或核心模型权重')
+      setHomeSection('models')
+      return
+    }
     if (!imgPrompt.trim()) {
-      pushToast('error', '请先输入图像描述')
+      pushToast('error', '请先输入画面描述')
       return
     }
     if (imgMode === 'edit' && !imgSrcPath) {
@@ -409,14 +447,15 @@ export const QuickCreateView: React.FC = () => {
         prompt: imgPrompt.trim(),
         aspectRatio: imgRatio,
         megapixels: imgMp,
+        model: imgModel === 'auto' ? null : imgModel,
         sourceImagePath: imgMode === 'edit' ? imgSrcPath : null,
-        snapback: imgMode === 'edit' && hasIdeogram ? imgSnapback : null
+        snapback: imgMode === 'edit' && effectiveImgIsIdeogram ? imgSnapback : null
       })
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
       setCompareOn(Boolean(item.sourceRelPath))
       await refreshEngineStatus()
-      pushToast('success', imgMode === 'edit' ? '图像精修完成' : '原生静帧生成完成')
+      pushToast('success', imgMode === 'edit' ? '图片编辑完成' : '图片生成完成')
     } catch (err) {
       const msg = String(err)
       if (!msg.includes('已取消')) pushToast('error', msg)
@@ -428,7 +467,7 @@ export const QuickCreateView: React.FC = () => {
   const handleRunUpscale = async (targetPath?: string, allowFallback = false) => {
     const src = targetPath || upSourcePath
     if (!src) {
-      pushToast('error', '请先选择需要 2x 超清放大的视频文件')
+      pushToast('error', '请先选择需要超清放大的视频文件')
       return
     }
     let chosen: UpscalerChoice = upscaler
@@ -464,7 +503,7 @@ export const QuickCreateView: React.FC = () => {
       setSelectedId(item.id)
       setCompareOn(true)
       await refreshEngineStatus()
-      pushToast('success', '2x 超清放大完成')
+      pushToast('success', chosen === 'relayvsr-x4' ? '4x 超清放大完成' : '2x 超清放大完成')
     } catch (err) {
       const msg = String(err)
       if (!msg.includes('已取消')) pushToast('error', msg)
@@ -599,8 +638,315 @@ export const QuickCreateView: React.FC = () => {
     setRefAudioPaths([])
   }
 
+  // WebUI 浏览器 HTML5 拖放上传支持（自动按当前模式载入首尾帧 / 全能参考 / 修图原图 / 超清视频）
+  const handleQuickDroppedFiles = async (files: File[]) => {
+    if (files.length === 0) return
+    setStagingRefs(true)
+    try {
+      const uploadedPaths = await uploadBrowserFiles(files)
+      if (uploadedPaths.length === 0) return
+      const classifyExt = (p: string): DirectorAssetKind | null => {
+        const ext = p.split('.').pop()?.toLowerCase() || ''
+        if (['png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(ext)) return 'image'
+        if (['mp4', 'mov', 'mkv', 'webm', 'avi'].includes(ext)) return 'video'
+        if (['wav', 'mp3', 'flac', 'aac', 'm4a', 'ogg'].includes(ext)) return 'audio'
+        return null
+      }
+
+      if (tab === 'image') {
+        const firstImg = uploadedPaths.find((p) => classifyExt(p) === 'image')
+        if (!firstImg) {
+          pushToast('info', '图片创作请拖入图片文件')
+          return
+        }
+        const staged = await stagePickedMedia(firstImg)
+        setImgMode('edit')
+        setImgSrcPath(staged)
+        pushToast('success', '已载入编辑原图')
+        return
+      }
+
+      if (tab === 'upscale') {
+        const firstVid = uploadedPaths.find((p) => classifyExt(p) === 'video')
+        if (!firstVid) {
+          pushToast('info', '视频超清请拖入 MP4 / MOV 等视频文件')
+          return
+        }
+        const staged = await stagePickedMedia(firstVid)
+        setUpSourcePath(staged)
+        pushToast('success', '已载入待超清放大视频')
+        return
+      }
+
+      // 视频页
+      const imgUploads = uploadedPaths.filter((p) => classifyExt(p) === 'image')
+      const vidUploads = uploadedPaths.filter((p) => classifyExt(p) === 'video')
+      const audUploads = uploadedPaths.filter((p) => classifyExt(p) === 'audio')
+      if (imgUploads.length + vidUploads.length + audUploads.length === 0) {
+        pushToast('info', '仅支持拖入图片、视频或音频文件')
+        return
+      }
+
+      if (
+        vidRefMode === 'keyframes' &&
+        vidUploads.length === 0 &&
+        audUploads.length === 0 &&
+        imgUploads.length <= 2
+      ) {
+        const stagedImgs = await Promise.all(imgUploads.map(stagePickedMedia))
+        if (!firstFramePath && stagedImgs[0]) {
+          setFirstFramePath(stagedImgs[0])
+          if (stagedImgs[1]) setLastFramePath(stagedImgs[1])
+        } else if (stagedImgs[0]) {
+          setLastFramePath(stagedImgs[0])
+        }
+        pushToast('success', '已载入首尾帧参考图')
+        return
+      }
+
+      if (vidRefMode === 'none') {
+        if (imgUploads.length === 1 && vidUploads.length === 0 && audUploads.length === 0) {
+          const staged = await stagePickedMedia(imgUploads[0])
+          setVidRefMode('keyframes')
+          setFirstFramePath(staged)
+          pushToast('success', '已自动切换首尾帧模式并载入首帧图')
+          return
+        }
+        setVidRefMode('omni')
+      }
+
+      const stagedImgs = await Promise.all(
+        imgUploads.slice(0, Math.max(0, QUICK_OMNI_LIMITS.image - refPaths.length)).map(stagePickedMedia)
+      )
+      const stagedVids = await Promise.all(
+        vidUploads
+          .slice(0, Math.max(0, QUICK_OMNI_LIMITS.video - refVideoPaths.length))
+          .map(stagePickedMedia)
+      )
+      const stagedAuds = await Promise.all(
+        audUploads
+          .slice(0, Math.max(0, QUICK_OMNI_LIMITS.audio - refAudioPaths.length))
+          .map(stagePickedMedia)
+      )
+      if (stagedImgs.length) setRefPaths((prev) => [...prev, ...stagedImgs])
+      if (stagedVids.length) setRefVideoPaths((prev) => [...prev, ...stagedVids])
+      if (stagedAuds.length) setRefAudioPaths((prev) => [...prev, ...stagedAuds])
+      const total = stagedImgs.length + stagedVids.length + stagedAuds.length
+      if (total > 0) {
+        pushToast('success', `已拖入 ${total} 份参考素材`)
+      }
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setStagingRefs(false)
+    }
+  }
+
+  // 支持从底部「最近快速创作」直接拖入当前创作页（零重复上传）
+  const handleDroppedQuickItem = (item: Pick<QuickOutputItem, 'kind' | 'relPath' | 'prompt'>) => {
+    const isVideo = item.kind === 'video' || item.kind === 'upscale'
+    const isImage = item.kind === 'image'
+
+    if (tab === 'upscale') {
+      if (!isVideo) {
+        pushToast('info', '视频超清请拖入视频作品或 MP4 / MOV 文件')
+        return
+      }
+      setUpSourcePath(item.relPath)
+      pushToast('success', '已载入待超清视频')
+      return
+    }
+
+    if (tab === 'image') {
+      if (!isImage) {
+        pushToast('info', '图片创作请拖入图片作品')
+        return
+      }
+      setImgMode('edit')
+      setImgSrcPath(item.relPath)
+      pushToast('success', '已载入编辑原图')
+      return
+    }
+
+    // 视频创作页
+    if (isImage) {
+      if (vidRefMode === 'keyframes') {
+        if (!firstFramePath) setFirstFramePath(item.relPath)
+        else setLastFramePath(item.relPath)
+        pushToast('success', '已载入首尾帧图片')
+        return
+      }
+      if (vidRefMode === 'none') {
+        setVidRefMode('keyframes')
+        setFirstFramePath(item.relPath)
+        pushToast('success', '已切换首尾帧并载入首帧图')
+        return
+      }
+      if (refPaths.includes(item.relPath)) {
+        pushToast('info', '该图片已在参考列表中')
+        return
+      }
+      if (refPaths.length >= QUICK_OMNI_LIMITS.image) {
+        pushToast('info', `参考图片已达模型上限（${QUICK_OMNI_LIMITS.image} 个）`)
+        return
+      }
+      setRefPaths((prev) => [...prev, item.relPath])
+      pushToast('success', '已加入参考图片')
+      return
+    }
+
+    if (isVideo) {
+      if (vidRefMode !== 'omni') setVidRefMode('omni')
+      if (refVideoPaths.includes(item.relPath)) {
+        pushToast('info', '该视频已在参考列表中')
+        return
+      }
+      if (refVideoPaths.length >= QUICK_OMNI_LIMITS.video) {
+        pushToast('info', `参考视频已达模型上限（${QUICK_OMNI_LIMITS.video} 个）`)
+        return
+      }
+      setRefVideoPaths((prev) => [...prev, item.relPath])
+      pushToast('success', '已加入参考视频')
+    }
+  }
+
+  useEffect(() => {
+    let dragDepth = 0
+    let internalDomDrag = false
+
+    const isInsideRecentDrawer = (target: EventTarget | null) =>
+      target instanceof Node && Boolean(recentDrawerRef.current?.contains(target))
+
+    const isQuickItemDrag = (dt: DataTransfer | null) =>
+      Boolean(draggingQuickItemRef.current || dt?.types?.includes(QUICK_ITEM_MIME))
+
+    const isExternalFileDrag = (dt: DataTransfer | null) =>
+      !isDesktop &&
+      !internalDomDrag &&
+      !isQuickItemDrag(dt) &&
+      Boolean(dt?.types?.includes('Files'))
+
+    const onDragStart = () => {
+      internalDomDrag = true
+    }
+    const onDragEnd = () => {
+      internalDomDrag = false
+      dragDepth = 0
+      setDragHovering(false)
+      setQuickDropHover(false)
+      draggingQuickItemRef.current = null
+      setDraggingQuickItem(null)
+    }
+    const onDragEnter = (e: DragEvent) => {
+      if (isQuickItemDrag(e.dataTransfer)) {
+        if (!isInsideRecentDrawer(e.target)) {
+          e.preventDefault()
+          setQuickDropHover(true)
+        } else {
+          setQuickDropHover(false)
+        }
+        return
+      }
+      if (!isExternalFileDrag(e.dataTransfer)) return
+      e.preventDefault()
+      dragDepth += 1
+      setDragHovering(true)
+    }
+    const onDragOver = (e: DragEvent) => {
+      if (isQuickItemDrag(e.dataTransfer)) {
+        if (!isInsideRecentDrawer(e.target)) {
+          e.preventDefault()
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+          setQuickDropHover(true)
+        } else {
+          setQuickDropHover(false)
+        }
+        return
+      }
+      if (!isExternalFileDrag(e.dataTransfer)) return
+      e.preventDefault()
+    }
+    const onDragLeave = (e: DragEvent) => {
+      if (isQuickItemDrag(e.dataTransfer)) {
+        if (!e.relatedTarget) setQuickDropHover(false)
+        return
+      }
+      if (!isExternalFileDrag(e.dataTransfer)) return
+      e.preventDefault()
+      dragDepth = Math.max(0, dragDepth - 1)
+      if (dragDepth === 0) setDragHovering(false)
+    }
+    const onDrop = (e: DragEvent) => {
+      if (isQuickItemDrag(e.dataTransfer)) {
+        const insideDrawer = isInsideRecentDrawer(e.target)
+        let payload: Pick<QuickOutputItem, 'kind' | 'relPath' | 'prompt'> | null =
+          draggingQuickItemRef.current
+        const raw = e.dataTransfer?.getData(QUICK_ITEM_MIME)
+        if (raw) {
+          try {
+            payload = JSON.parse(raw) as Pick<QuickOutputItem, 'kind' | 'relPath' | 'prompt'>
+          } catch {
+            // fallback to ref
+          }
+        }
+        internalDomDrag = false
+        dragDepth = 0
+        setDragHovering(false)
+        setQuickDropHover(false)
+        draggingQuickItemRef.current = null
+        setDraggingQuickItem(null)
+        if (!insideDrawer && payload?.relPath) {
+          e.preventDefault()
+          handleDroppedQuickItem(payload)
+        }
+        return
+      }
+      if (internalDomDrag) {
+        internalDomDrag = false
+        dragDepth = 0
+        setDragHovering(false)
+        return
+      }
+      if (isDesktop || !e.dataTransfer?.files?.length) return
+      e.preventDefault()
+      dragDepth = 0
+      setDragHovering(false)
+      void handleQuickDroppedFiles(Array.from(e.dataTransfer.files))
+    }
+    window.addEventListener('dragstart', onDragStart, true)
+    window.addEventListener('dragend', onDragEnd, true)
+    window.addEventListener('dragenter', onDragEnter)
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('drop', onDrop)
+    return () => {
+      window.removeEventListener('dragstart', onDragStart, true)
+      window.removeEventListener('dragend', onDragEnd, true)
+      window.removeEventListener('dragenter', onDragEnter)
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('drop', onDrop)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDesktop, tab, vidRefMode, firstFramePath, refPaths, refVideoPaths, refAudioPaths])
+
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden">
+    <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      {dragHovering && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-blue-600/12 backdrop-blur-[2px]">
+          <div className="flex flex-col items-center gap-2.5 rounded-2xl border-2 border-dashed border-[var(--studio-accent)] bg-[var(--studio-surface)]/95 px-8 py-6 shadow-2xl">
+            <IconCloudUpload className="size-10 text-[var(--studio-accent)]" />
+            <div className="text-base font-semibold text-foreground">松开上传并载入素材</div>
+            <div className="text-xs text-muted-foreground">
+              {tab === 'image'
+                ? '将自动载入为编辑原图'
+                : tab === 'upscale'
+                  ? '将自动载入为待超清视频'
+                  : '自动载入首尾帧或全能参考素材'}
+            </div>
+          </div>
+        </div>
+      )}
       {/* 左侧创作控制面板 */}
       <aside className="flex w-[430px] shrink-0 flex-col border-r border-[var(--studio-border)] bg-[var(--studio-surface)]">
         <div className="border-b border-[var(--studio-border)] p-4">
@@ -612,11 +958,11 @@ export const QuickCreateView: React.FC = () => {
               </TabsTrigger>
               <TabsTrigger value="image" className="gap-1.5">
                 <IconPhoto className="size-4.5" />
-                静帧生图
+                图片创作
               </TabsTrigger>
               <TabsTrigger value="upscale" className="gap-1.5">
                 <IconSparkles className="size-4.5" />
-                2x 超清
+                视频超清
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -702,6 +1048,7 @@ export const QuickCreateView: React.FC = () => {
                                 <img
                                   src={url}
                                   alt={slot.label}
+                                  draggable={false}
                                   onClick={() =>
                                     openMediaLightbox({
                                       url,
@@ -814,58 +1161,75 @@ export const QuickCreateView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3.5">
-                <div className="flex flex-col gap-2">
-                  <span className="text-sm font-semibold text-foreground">时长</span>
-                  <div className="grid grid-cols-4 gap-1">
-                    {[3, 5, 8, 10].map((sec) => (
-                      <button
-                        key={sec}
-                        type="button"
-                        onClick={() => setVidDuration(sec)}
-                        className={cn(
-                          'rounded-lg py-2 text-xs font-semibold tabular-nums transition cursor-pointer',
-                          vidDuration === sec
-                            ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
-                            : 'bg-[var(--studio-surface-2)] text-muted-foreground hover:text-foreground'
-                        )}
-                      >
-                        {sec}s
-                      </button>
-                    ))}
+              <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold text-foreground">时长</span>
+                    {vidDuration > AUTO_WINDOW_THRESHOLD_SEC && (
+                      <Badge variant="outline" className="h-5 px-1.5 text-[11px] font-medium">
+                        长镜滑窗
+                      </Badge>
+                    )}
                   </div>
+                  <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                    {vidDuration}s · {snapMinimaxFrames(vidDuration, 24)}帧
+                  </span>
                 </div>
+                <Slider
+                  min={3}
+                  max={MAX_SHOT_DURATION_SEC}
+                  step={1}
+                  value={[Math.min(MAX_SHOT_DURATION_SEC, Math.max(3, vidDuration))]}
+                  onValueChange={([v]) => setVidDuration(v)}
+                />
+                <div className="grid grid-cols-5 gap-1.5">
+                  {[5, 10, 15, 20, 30].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => setVidDuration(sec)}
+                      className={cn(
+                        'rounded-lg py-1.5 text-xs font-semibold tabular-nums transition cursor-pointer',
+                        vidDuration === sec
+                          ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                          : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-                <div className="flex flex-col gap-2">
-                  <span className="text-sm font-semibold text-foreground">声音轨</span>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setVidAudio('generate')}
-                      className={cn(
-                        'inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition cursor-pointer',
-                        vidAudio === 'generate'
-                          ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
-                          : 'bg-[var(--studio-surface-2)] text-muted-foreground'
-                      )}
-                    >
-                      <IconVolume className="size-4" />
-                      AI 立体声
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setVidAudio('mute')}
-                      className={cn(
-                        'inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition cursor-pointer',
-                        vidAudio === 'mute'
-                          ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
-                          : 'bg-[var(--studio-surface-2)] text-muted-foreground'
-                      )}
-                    >
-                      <IconVolumeOff className="size-4" />
-                      静音
-                    </button>
-                  </div>
+              <div className="flex flex-col gap-2">
+                <span className="text-sm font-semibold text-foreground">声音轨</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setVidAudio('generate')}
+                    className={cn(
+                      'inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition cursor-pointer',
+                      vidAudio === 'generate'
+                        ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                        : 'bg-[var(--studio-surface-2)] text-muted-foreground'
+                    )}
+                  >
+                    <IconVolume className="size-4" />
+                    AI 立体声
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVidAudio('mute')}
+                    className={cn(
+                      'inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition cursor-pointer',
+                      vidAudio === 'mute'
+                        ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                        : 'bg-[var(--studio-surface-2)] text-muted-foreground'
+                    )}
+                  >
+                    <IconVolumeOff className="size-4" />
+                    静音
+                  </button>
                 </div>
               </div>
 
@@ -900,6 +1264,69 @@ export const QuickCreateView: React.FC = () => {
                     )
                   })}
                 </div>
+
+                {vidPreset === 'turbo_draft' && hasExtraTurboEngines && (
+                  <div className="mt-1 flex flex-col gap-1.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-2.5">
+                    <span className="text-xs font-medium text-muted-foreground">加速引擎</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          { key: 'auto' as const, label: '默认', show: true, disabled: false },
+                          { key: 'anyflow2' as const, label: 'AnyFlow 4步', show: hasAnyflow2, disabled: false },
+                          {
+                            key: 'pih3_4step' as const,
+                            label: 'π-H3 4步',
+                            show: hasPih34step,
+                            disabled: vidDuration > AUTO_WINDOW_THRESHOLD_SEC
+                          },
+                          {
+                            key: 'pih3_2step' as const,
+                            label: 'π-H3 2步',
+                            show: hasPih32step,
+                            disabled: vidDuration > AUTO_WINDOW_THRESHOLD_SEC
+                          },
+                          {
+                            key: 'fasth3' as const,
+                            label: 'FastH3 8步',
+                            show: hasFasth3,
+                            disabled: vidRefMode === 'keyframes'
+                          }
+                        ] as const
+                      )
+                        .filter((x) => x.show)
+                        .map((opt) => (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            disabled={opt.disabled}
+                            title={
+                              opt.disabled
+                                ? opt.key === 'fasth3'
+                                  ? '首尾帧模式请使用 FL2VA 默认加速'
+                                  : '仅支持 ≤15s 单段生成，超过 15s 自动回退标准滑窗'
+                                : undefined
+                            }
+                            onClick={() => setVidTurboEngine(opt.key)}
+                            className={cn(
+                              'rounded-lg px-2.5 py-1 text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                              vidTurboEngine === opt.key
+                                ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                )}
+
+                {hasLatentUpscaler3d && vidPreset !== 'master_vsr' && (
+                  <div className="mt-1 flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 px-3 py-2 text-xs">
+                    <span className="font-medium text-foreground">潜空间 3D 2x 精修</span>
+                    <Switch checked={vidLatentUpscale} onCheckedChange={setVidLatentUpscale} />
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -908,23 +1335,61 @@ export const QuickCreateView: React.FC = () => {
             <>
               <Tabs value={imgMode} onValueChange={(v) => setImgMode(v as 'generate' | 'edit')}>
                 <TabsList className="grid w-full grid-cols-2">
-                  <TabsTrigger value="generate">文生高清静帧</TabsTrigger>
-                  <TabsTrigger value="edit">参考无蒙版修图</TabsTrigger>
+                  <TabsTrigger value="generate">文生图</TabsTrigger>
+                  <TabsTrigger value="edit">图片编辑</TabsTrigger>
                 </TabsList>
               </Tabs>
+
+              {(hasH3Image || hasIdeogram) && (
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-sm font-semibold text-foreground">生图模型</span>
+                  <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--studio-surface-2)] p-1 text-xs font-semibold">
+                    {(
+                      [
+                        { key: 'auto' as const, label: '自动推荐', ready: true },
+                        { key: 'h3_image' as const, label: 'H3 16MP', ready: hasH3Image },
+                        { key: 'ideogram' as const, label: 'Ideogram 4.6', ready: hasIdeogram }
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        disabled={!opt.ready}
+                        onClick={() => setImgModel(opt.key)}
+                        className={cn(
+                          'rounded-lg py-1.5 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                          imgModel === opt.key
+                            ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                            : 'text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {imgMode === 'edit' && (
                 <div className="flex flex-col gap-2.5">
                   {imgSrcPath && previewUrlForPath(imgSrcPath) ? (
-                    <div className="group relative aspect-video overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]">
+                    <div
+                      className={cn(
+                        'group relative aspect-video overflow-hidden rounded-xl border bg-[var(--studio-surface-2)] transition',
+                        quickDropHover && draggingQuickItem?.kind === 'image'
+                          ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/25'
+                          : 'border-[var(--studio-border)]'
+                      )}
+                    >
                       <img
                         src={previewUrlForPath(imgSrcPath)}
-                        alt="修图原图"
+                        alt="编辑原图"
+                        draggable={false}
                         onClick={() =>
                           openMediaLightbox({
                             url: previewUrlForPath(imgSrcPath),
                             kind: 'image',
-                            title: '修图原图'
+                            title: '编辑原图'
                           })
                         }
                         className="size-full object-cover cursor-zoom-in"
@@ -958,11 +1423,20 @@ export const QuickCreateView: React.FC = () => {
                           const files = await telaApi.pickMediaFiles('image', false)
                           if (files[0]) setImgSrcPath(await stagePickedMedia(files[0]))
                         }}
-                        className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 py-4 px-4 text-sm font-medium text-foreground transition hover:border-[var(--studio-accent)] cursor-pointer"
+                        className={cn(
+                          'flex flex-1 items-center justify-center gap-2 rounded-xl border border-dashed py-4 px-4 text-sm font-medium text-foreground transition cursor-pointer',
+                          quickDropHover && draggingQuickItem?.kind === 'image'
+                            ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
+                            : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
+                        )}
                       >
                         <IconUpload className="size-5 shrink-0 text-[var(--studio-accent)]" />
                         <span className="truncate max-w-[260px]">
-                          {imgSrcPath ? shortName(imgSrcPath) : '选择需要精修的原图'}
+                          {quickDropHover && draggingQuickItem?.kind === 'image'
+                            ? '松开载入此图片'
+                            : imgSrcPath
+                              ? shortName(imgSrcPath)
+                              : '选择或拖入需要编辑的原图'}
                         </span>
                       </button>
                       {imgSrcPath && (
@@ -977,9 +1451,9 @@ export const QuickCreateView: React.FC = () => {
                       )}
                     </div>
                   )}
-                  {hasIdeogram && (
+                  {effectiveImgIsIdeogram && (
                     <div className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-3.5 py-2.5 text-sm">
-                      <span>锁死未修改区域背景 (Snapback)</span>
+                      <span>保持原图背景不变</span>
                       <Switch checked={imgSnapback} onCheckedChange={setImgSnapback} />
                     </div>
                   )}
@@ -988,7 +1462,7 @@ export const QuickCreateView: React.FC = () => {
 
               <div className="flex flex-col gap-2">
                 <label className="text-sm font-semibold text-foreground">
-                  {imgMode === 'edit' ? '修图指令' : '画面描述'}
+                  {imgMode === 'edit' ? '修改描述' : '画面描述'}
                 </label>
                 <Textarea
                   rows={5}
@@ -1033,12 +1507,12 @@ export const QuickCreateView: React.FC = () => {
               </div>
 
               <div className="flex flex-col gap-2">
-                <span className="text-sm font-semibold text-foreground">输出分辨率等级</span>
+                <span className="text-sm font-semibold text-foreground">输出分辨率</span>
                 <div className="grid grid-cols-3 gap-2">
                   {[
                     { mp: 1.0, label: '1K 标准' },
                     { mp: 2.2, label: '2K 高清' },
-                    { mp: 4.0, label: '4K 海报级' }
+                    { mp: 4.0, label: '4K 超清' }
                   ].map((opt) => (
                     <button
                       key={opt.mp}
@@ -1063,7 +1537,7 @@ export const QuickCreateView: React.FC = () => {
             <>
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-foreground">选择待超清放大的视频</span>
+                  <span className="text-sm font-semibold text-foreground">待超清视频</span>
                   {upSourcePath && (
                     <button
                       type="button"
@@ -1074,22 +1548,79 @@ export const QuickCreateView: React.FC = () => {
                     </button>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const files = await telaApi.pickMediaFiles('video', false)
-                    if (files[0]) setUpSourcePath(files[0])
-                  }}
-                  className="flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 px-4 py-9 text-center transition hover:border-[var(--studio-accent)] cursor-pointer"
-                >
-                  <IconUpload className="size-8 text-[var(--studio-accent)]" />
-                  <div className="max-w-full truncate text-sm font-semibold text-foreground">
-                    {upSourcePath ? shortName(upSourcePath) : '点击选择本地 MP4 / MOV 视频'}
+                {upSourcePath && previewUrlForPath(upSourcePath) ? (
+                  <div
+                    className={cn(
+                      'group relative aspect-video overflow-hidden rounded-2xl border bg-black transition',
+                      quickDropHover &&
+                        (draggingQuickItem?.kind === 'video' || draggingQuickItem?.kind === 'upscale')
+                        ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/25'
+                        : 'border-[var(--studio-border)]'
+                    )}
+                  >
+                    <video
+                      key={upSourcePath}
+                      src={previewUrlForPath(upSourcePath)}
+                      muted
+                      playsInline
+                      loop
+                      autoPlay
+                      draggable={false}
+                      className="size-full object-contain"
+                    />
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-3 py-2 text-xs font-medium text-white truncate">
+                      {shortName(upSourcePath)}
+                    </div>
+                    <div className="absolute right-2 top-2 flex items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={async () => {
+                          const files = await telaApi.pickMediaFiles('video', false)
+                          if (files[0]) setUpSourcePath(await stagePickedMedia(files[0]))
+                        }}
+                      >
+                        更换视频
+                      </Button>
+                      <button
+                        type="button"
+                        title="清除视频"
+                        onClick={() => setUpSourcePath(null)}
+                        className="flex size-7 items-center justify-center rounded-lg bg-black/65 text-white hover:bg-rose-600 cursor-pointer"
+                      >
+                        <IconX className="size-4" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="text-xs text-muted-foreground">
-                    自动保留原始帧率与立体声音轨，放大后支持直接卷帘对比
-                  </div>
-                </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const files = await telaApi.pickMediaFiles('video', false)
+                      if (files[0]) setUpSourcePath(await stagePickedMedia(files[0]))
+                    }}
+                    className={cn(
+                      'flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed px-4 py-9 text-center transition cursor-pointer',
+                      quickDropHover &&
+                        (draggingQuickItem?.kind === 'video' || draggingQuickItem?.kind === 'upscale')
+                        ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
+                        : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
+                    )}
+                  >
+                    <IconUpload className="size-8 text-[var(--studio-accent)]" />
+                    <div className="max-w-full truncate text-sm font-semibold text-foreground">
+                      {quickDropHover &&
+                      (draggingQuickItem?.kind === 'video' || draggingQuickItem?.kind === 'upscale')
+                        ? '松开载入此视频'
+                        : upSourcePath
+                          ? shortName(upSourcePath)
+                          : '点击选择或拖入 MP4 / MOV 视频'}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      支持本地上传或直接拖入下方作品，自动保留原帧率与音轨
+                    </div>
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-col gap-2">
@@ -1211,12 +1742,12 @@ export const QuickCreateView: React.FC = () => {
               ) : tab === 'image' ? (
                 <>
                   <IconWand className="size-5" />
-                  {imgMode === 'edit' ? '立即执行精修' : '立即生成高清图片'}
+                  {imgMode === 'edit' ? '开始图片编辑' : '立即生成图片'}
                 </>
               ) : (
                 <>
                   <IconSparkles className="size-5" />
-                  立即 2x 超清放大
+                  {upscaler === 'relayvsr-x4' ? '开始 4x 超清放大' : '开始 2x 超清放大'}
                 </>
               )}
             </Button>
@@ -1264,7 +1795,7 @@ export const QuickCreateView: React.FC = () => {
                   onClick={() => void handleRunUpscale(selectedItem.relPath, true)}
                 >
                   <IconSparkles className="size-4 text-[var(--studio-accent)]" />
-                  2x 超清
+                  视频超清
                 </Button>
               )}
               <Button
@@ -1278,10 +1809,10 @@ export const QuickCreateView: React.FC = () => {
               <Button
                 variant="ghost"
                 size="icon-sm"
-                title="在文件夹中定位"
+                title={isDesktop ? '在文件夹中定位' : '下载此作品'}
                 onClick={() => void telaApi.revealProjectFile(selectedItem.relPath).catch(() => {})}
               >
-                <IconFolderOpen className="size-4.5" />
+                {isDesktop ? <IconFolderOpen className="size-4.5" /> : <IconDownload className="size-4.5" />}
               </Button>
               <Button
                 variant="ghost"
@@ -1302,6 +1833,7 @@ export const QuickCreateView: React.FC = () => {
               <img
                 src={activeLiveJob.previewUrl}
                 alt="实时预览"
+                draggable={false}
                 className="max-h-[calc(100vh-310px)] max-w-full border border-[var(--studio-border-strong)] object-contain shadow-2xl"
               />
               <div className="flex w-80 flex-col gap-1.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)]/95 p-3 shadow-lg">
@@ -1330,13 +1862,20 @@ export const QuickCreateView: React.FC = () => {
                 leftUrl={buildMediaUrl(selectedItem.sourceRelPath)}
                 rightUrl={buildMediaUrl(selectedItem.relPath)}
                 leftLabel="处理前原片"
-                rightLabel={selectedItem.kind === 'upscale' ? '2x 超清结果' : '精修结果'}
+                rightLabel={
+                  selectedItem.kind === 'upscale'
+                    ? selectedItem.preset?.includes('x4')
+                      ? '4x 超清结果'
+                      : '2x 超清结果'
+                    : '编辑结果'
+                }
                 muted={false}
               />
             ) : selectedItem.kind === 'image' ? (
               <img
                 src={buildMediaUrl(selectedItem.relPath)}
                 alt={selectedItem.prompt}
+                draggable={false}
                 onClick={() =>
                   openMediaLightbox({
                     id: selectedItem.id,
@@ -1346,7 +1885,7 @@ export const QuickCreateView: React.FC = () => {
                     badge:
                       selectedItem.width && selectedItem.height
                         ? `${selectedItem.width}×${selectedItem.height}`
-                        : '静帧'
+                        : '图片'
                   })
                 }
                 className="max-h-full max-w-full cursor-zoom-in object-contain shadow-2xl"
@@ -1359,6 +1898,7 @@ export const QuickCreateView: React.FC = () => {
                 autoPlay
                 loop
                 playsInline
+                draggable={false}
                 className="max-h-full max-w-full bg-black shadow-2xl"
               />
             )
@@ -1369,7 +1909,7 @@ export const QuickCreateView: React.FC = () => {
               </div>
               <div className="text-base font-semibold text-foreground">一屏零门槛快速出片</div>
               <div className="text-sm text-muted-foreground max-w-sm">
-                在左侧输入一句话即可生成带原生立体声的视频、原生静帧或 2x 超清放大，满意后一键转入导演台继续精剪
+                输入描述即可生成视频、图片或视频超清放大，满意后可一键转入导演台继续剪辑
               </div>
             </div>
           )}
@@ -1377,6 +1917,7 @@ export const QuickCreateView: React.FC = () => {
 
         {/* 底部历史作品带（仅横向滚动 + 支持下拉收起 / 上拉展开） */}
         <div
+          ref={recentDrawerRef}
           style={{
             height: `${
               recentDragHeight ??
@@ -1440,6 +1981,27 @@ export const QuickCreateView: React.FC = () => {
                   <button
                     key={item.id}
                     type="button"
+                    draggable
+                    title="点击预览，或拖入左侧创作区使用"
+                    onDragStart={(e) => {
+                      draggingQuickItemRef.current = item
+                      setDraggingQuickItem(item)
+                      e.dataTransfer.effectAllowed = 'copy'
+                      e.dataTransfer.setData(
+                        QUICK_ITEM_MIME,
+                        JSON.stringify({
+                          id: item.id,
+                          kind: item.kind,
+                          relPath: item.relPath,
+                          prompt: item.prompt
+                        })
+                      )
+                    }}
+                    onDragEnd={() => {
+                      draggingQuickItemRef.current = null
+                      setDraggingQuickItem(null)
+                      setQuickDropHover(false)
+                    }}
                     onClick={() => setSelectedId(item.id)}
                     className={cn(
                       'group relative flex h-[88px] w-[152px] shrink-0 overflow-hidden rounded-xl border-2 bg-[#141518] text-left transition cursor-pointer',
@@ -1449,16 +2011,27 @@ export const QuickCreateView: React.FC = () => {
                     )}
                   >
                     {thumb ? (
-                      <img src={thumb} alt="" className="size-full object-cover" />
+                      <img
+                        src={thumb}
+                        alt=""
+                        draggable={false}
+                        className="pointer-events-none size-full object-cover"
+                      />
                     ) : (
-                      <div className="flex size-full items-center justify-center text-white/50">
+                      <div className="pointer-events-none flex size-full items-center justify-center text-white/50">
                         <IconMovie className="size-6" />
                       </div>
                     )}
-                    <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-semibold text-white">
-                      {item.kind === 'image' ? '静帧' : item.kind === 'upscale' ? '2x超清' : '视频'}
+                    <span className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-semibold text-white">
+                      {item.kind === 'image'
+                        ? '图片'
+                        : item.kind === 'upscale'
+                          ? item.preset?.includes('x4')
+                            ? '4x超清'
+                            : '超清'
+                          : '视频'}
                     </span>
-                    <span className="absolute bottom-1 right-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10.5px] text-white/85">
+                    <span className="pointer-events-none absolute bottom-1 right-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10.5px] text-white/85">
                       {formatRelativeTime(item.createdAt)}
                     </span>
                   </button>

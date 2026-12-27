@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -11,25 +12,65 @@ use serde_json::{json, Value};
 use crate::events::AppEventSink;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
+/// GPU 推理互斥守卫：确保 WebUI、桌面端与 MCP 的所有渲染/超分/生图/RefMod 串行独占 GPU，
+/// 防止并发任务互相覆盖 active_job_id 或在 CLI 回落时误杀正在执行的 tela serve 作业。
+pub struct RenderRunGuard {
+    _permit: OwnedMutexGuard<()>,
+    busy: Arc<AtomicBool>,
+    current_label: Arc<Mutex<Option<String>>>,
+}
+
+impl Drop for RenderRunGuard {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.current_label.try_lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub struct RenderController {
+    gpu_lock: Arc<Mutex<()>>,
     cancelled: AtomicBool,
     active_job_id: Mutex<Option<String>>,
+    busy: Arc<AtomicBool>,
+    current_label: Arc<Mutex<Option<String>>>,
 }
 
 impl RenderController {
     pub fn new() -> Self {
         Self {
+            gpu_lock: Arc::new(Mutex::new(())),
             cancelled: AtomicBool::new(false),
             active_job_id: Mutex::new(None),
+            busy: Arc::new(AtomicBool::new(false)),
+            current_label: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub async fn begin_run(&self) {
+    /// 排队获取 GPU 独占锁，拿锁后才重置取消标志与活动任务 ID，避免干扰前一个运行中的任务。
+    pub async fn acquire_gpu(&self, label: impl Into<String>) -> RenderRunGuard {
+        let permit = self.gpu_lock.clone().lock_owned().await;
         self.cancelled.store(false, Ordering::SeqCst);
         *self.active_job_id.lock().await = None;
+        self.busy.store(true, Ordering::SeqCst);
+        *self.current_label.lock().await = Some(label.into());
+        RenderRunGuard {
+            _permit: permit,
+            busy: self.busy.clone(),
+            current_label: self.current_label.clone(),
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    pub async fn current_label(&self) -> Option<String> {
+        self.current_label.lock().await.clone()
     }
 
     pub async fn set_active_job(&self, job_id: Option<String>) {
@@ -54,7 +95,9 @@ use crate::paths::{AppConfig, AppPaths};
 use crate::project::store::{self, now_ms};
 use crate::project::types::{DirectorMediaRef, DirectorProject, DirectorShotTake};
 use crate::tela::compiler::compile_shot_video_request;
-use crate::tela::doctor::{pick_best_image_model, scan_model_inventory, validate_upscaler_ready};
+use crate::tela::doctor::{
+    pick_best_image_model, resolve_image_model, scan_model_inventory, validate_upscaler_ready,
+};
 use crate::tela::job_object::WinJobObject;
 use crate::tela::supervisor::TelaSupervisor;
 
@@ -122,6 +165,32 @@ pub async fn render_director_shot(
     project_id: &str,
     shot_id: &str,
 ) -> AppResult<DirectorProject> {
+    render_director_shot_with_source(
+        app,
+        paths,
+        media_server,
+        supervisor,
+        controller,
+        cfg,
+        project_id,
+        shot_id,
+        "director_shot",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_director_shot_with_source(
+    app: &AppEventSink,
+    paths: &AppPaths,
+    media_server: &LocalMediaServer,
+    supervisor: &TelaSupervisor,
+    controller: &RenderController,
+    cfg: &AppConfig,
+    project_id: &str,
+    shot_id: &str,
+    history_source: &str,
+) -> AppResult<DirectorProject> {
     let project = store::get_project(paths, project_id)?;
     let shot_idx = project
         .shots
@@ -182,7 +251,7 @@ pub async fn render_director_shot(
     )?;
 
     let history_meta = VideoHistoryMeta {
-        source: "director_shot".into(),
+        source: history_source.into(),
         task_kind: if shot.dub_mode {
             "dub".into()
         } else {
@@ -208,6 +277,9 @@ pub async fn render_director_shot(
         },
     };
 
+    let _gpu_guard = controller
+        .acquire_gpu(format!("渲染分镜 · {shot_title}"))
+        .await;
     let (port, api_key) = supervisor.ensure_started(cfg).await?;
     let result = submit_and_collect_video_job(
         app,
@@ -248,6 +320,36 @@ pub async fn upscale_shot_take(
     take_id: &str,
     upscaler: &str,
 ) -> AppResult<DirectorProject> {
+    upscale_shot_take_with_source(
+        app,
+        paths,
+        media_server,
+        supervisor,
+        controller,
+        cfg,
+        project_id,
+        shot_id,
+        take_id,
+        upscaler,
+        "director_upscale",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upscale_shot_take_with_source(
+    app: &AppEventSink,
+    paths: &AppPaths,
+    media_server: &LocalMediaServer,
+    supervisor: &TelaSupervisor,
+    controller: &RenderController,
+    cfg: &AppConfig,
+    project_id: &str,
+    shot_id: &str,
+    take_id: &str,
+    upscaler: &str,
+    history_source: &str,
+) -> AppResult<DirectorProject> {
     let project = store::get_project(paths, project_id)?;
     let shot = project
         .shots
@@ -266,6 +368,11 @@ pub async fn upscale_shot_take(
     }
     let inv = scan_model_inventory(paths, cfg);
     let up_name = validate_upscaler_ready(&inv, upscaler)?;
+    let scale_label = if up_name.to_ascii_lowercase().contains("x4") {
+        "4x"
+    } else {
+        "2x"
+    };
 
     let body = json!({
         "videos": [src_abs.to_string_lossy().to_string()],
@@ -274,10 +381,10 @@ pub async fn upscale_shot_take(
     });
 
     let history_meta = VideoHistoryMeta {
-        source: "director_upscale".into(),
+        source: history_source.into(),
         task_kind: "upscale".into(),
         project_title: Some(project.title.clone()),
-        prompt: format!("2x 超清 · {} · {}", project.title, shot.title),
+        prompt: format!("{scale_label} 超清 · {} · {}", project.title, shot.title),
         aspect_ratio: Some(project.canvas.aspect_ratio.clone()),
         fps: Some(project.canvas.fps),
         ref_mode: None,
@@ -290,6 +397,9 @@ pub async fn upscale_shot_take(
         upscaler: Some(up_name.clone()),
     };
 
+    let _gpu_guard = controller
+        .acquire_gpu(format!("{scale_label} 超清 · {}", shot.title))
+        .await;
     let (port, api_key) = supervisor.ensure_started(cfg).await?;
     submit_and_collect_video_job(
         app,
@@ -302,7 +412,7 @@ pub async fn upscale_shot_take(
         &api_key,
         project_id,
         shot_id,
-        &format!("{} · 2x 超清", shot.title),
+        &format!("{} · {scale_label} 超清", shot.title),
         &body,
         take.seed,
         Some(format!("upscale:{up_name}")),
@@ -822,13 +932,8 @@ async fn submit_and_collect_video_job(
         paths,
         GenerationRecord {
             id: history::new_record_id(),
+            source_label: history::source_label_for(&history_meta.source).into(),
             source: history_meta.source,
-            source_label: history::source_label_for(if history_meta.task_kind == "upscale" {
-                "director_upscale"
-            } else {
-                "director_shot"
-            })
-            .into(),
             media_kind: "video".into(),
             task_kind: history_meta.task_kind.clone(),
             task_label: history::task_label_for(&history_meta.task_kind).into(),
@@ -915,13 +1020,39 @@ async fn submit_and_collect_video_job(
 }
 
 /// 快速工作坊：直连 TELA `/v1/images/generations` 或 `/v1/images/edits`（response_format=url，零 base64）
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_workshop_image(
     app: Option<&AppEventSink>,
     paths: &AppPaths,
     media_server: &LocalMediaServer,
     supervisor: &TelaSupervisor,
+    controller: &RenderController,
     cfg: &AppConfig,
     req: WorkshopImageRequest,
+) -> AppResult<WorkshopImageResponse> {
+    generate_workshop_image_with_source(
+        app,
+        paths,
+        media_server,
+        supervisor,
+        controller,
+        cfg,
+        req,
+        "director_workshop",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_workshop_image_with_source(
+    app: Option<&AppEventSink>,
+    paths: &AppPaths,
+    media_server: &LocalMediaServer,
+    supervisor: &TelaSupervisor,
+    controller: &RenderController,
+    cfg: &AppConfig,
+    req: WorkshopImageRequest,
+    history_source: &str,
 ) -> AppResult<WorkshopImageResponse> {
     if req.prompt.trim().is_empty() {
         return Err(AppError::msg("请填写图像描述提示词"));
@@ -931,18 +1062,11 @@ pub async fn generate_workshop_image(
     let project_title = store::get_project(paths, &req.project_id)
         .ok()
         .map(|p| p.title);
-    let (port, api_key) = supervisor.ensure_started(cfg).await?;
-    let http = supervisor.http();
 
     let w = ((req.width.max(256) as f64 / 32.0).round() as u32 * 32).max(256);
     let h = ((req.height.max(256) as f64 / 32.0).round() as u32 * 32).max(256);
 
     let is_edit = req.mode == "edit" && req.source_rel_path.is_some();
-    let endpoint = if is_edit {
-        format!("http://127.0.0.1:{port}/v1/images/edits")
-    } else {
-        format!("http://127.0.0.1:{port}/v1/images/generations")
-    };
 
     let mut options: Vec<String> = vec!["lora=none".to_string()];
     let mut body = json!({
@@ -954,13 +1078,7 @@ pub async fn generate_workshop_image(
 
     let obj = body.as_object_mut().unwrap();
     let inv = scan_model_inventory(paths, cfg);
-    let resolved_model = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| pick_best_image_model(&inv, is_edit))
+    let resolved_model = resolve_image_model(&inv, req.model.as_deref(), is_edit)
         .ok_or_else(|| AppError::msg("未找到可用的生图/视频主模型，请先前往「模型中心」安装核心权重"))?;
     obj.insert("model".into(), json!(resolved_model));
     if let Some(s) = req.seed {
@@ -995,11 +1113,22 @@ pub async fn generate_workshop_image(
     }
     let is_ideogram = resolved_model.to_ascii_lowercase().contains("ideogram");
     if is_ideogram {
+        obj.insert("steps".into(), json!(12));
+        obj.insert("sampler".into(), json!("euler"));
         if let Some(snap) = req.snapback {
             options.push(format!("snapback={}", if snap { "on" } else { "off" }));
         }
     }
     obj.insert("options".into(), json!(options));
+
+    let _gpu_guard = controller.acquire_gpu("工作坊生图").await;
+    let (port, api_key) = supervisor.ensure_started(cfg).await?;
+    let http = supervisor.http();
+    let endpoint = if is_edit {
+        format!("http://127.0.0.1:{port}/v1/images/edits")
+    } else {
+        format!("http://127.0.0.1:{port}/v1/images/generations")
+    };
 
     let payload_bytes = serde_json::to_vec(&body)?;
     let resp = http
@@ -1024,7 +1153,7 @@ pub async fn generate_workshop_image(
             app,
             paths,
             supervisor,
-            None,
+            Some(controller),
             cfg,
             &body,
             &tmp_png,
@@ -1042,8 +1171,8 @@ pub async fn generate_workshop_image(
                 paths,
                 GenerationRecord {
                     id: history::new_record_id(),
-                    source: "director_workshop".into(),
-                    source_label: history::source_label_for("director_workshop").into(),
+                    source: history_source.into(),
+                    source_label: history::source_label_for(history_source).into(),
                     media_kind: "image".into(),
                     task_kind: task_kind.into(),
                     task_label: history::task_label_for(task_kind).into(),
@@ -1101,8 +1230,8 @@ pub async fn generate_workshop_image(
             paths,
             GenerationRecord {
                 id: history::new_record_id(),
-                source: "director_workshop".into(),
-                source_label: history::source_label_for("director_workshop").into(),
+                source: history_source.into(),
+                source_label: history::source_label_for(history_source).into(),
                 media_kind: "image".into(),
                 task_kind: task_kind.into(),
                 task_label: history::task_label_for(task_kind).into(),
@@ -1181,8 +1310,8 @@ pub async fn generate_workshop_image(
         paths,
         GenerationRecord {
             id: history::new_record_id(),
-            source: "director_workshop".into(),
-            source_label: history::source_label_for("director_workshop").into(),
+            source: history_source.into(),
+            source_label: history::source_label_for(history_source).into(),
             media_kind: "image".into(),
             task_kind: task_kind.into(),
             task_label: history::task_label_for(task_kind).into(),
@@ -1254,6 +1383,7 @@ pub async fn generate_workshop_image(
 /// 一键制作 RefMod 角色固定卡（落盘到 TELA_MODELS/refmods/<name>.safetensors）
 pub async fn create_refmod(
     paths: &AppPaths,
+    controller: &RenderController,
     cfg: &AppConfig,
     name: &str,
     ref_rel_paths: &[String],
@@ -1277,17 +1407,25 @@ pub async fn create_refmod(
         return Err(AppError::msg("请至少选择 1 张角色参考图"));
     }
 
+    let mut abs_refs: Vec<PathBuf> = Vec::with_capacity(ref_rel_paths.len());
+    for rel in ref_rel_paths {
+        let abs = paths.resolve_safe_rel_path(rel)?;
+        if !abs.exists() {
+            return Err(AppError::msg(format!("参考图不存在: {rel}")));
+        }
+        abs_refs.push(abs);
+    }
+
+    let _gpu_guard = controller
+        .acquire_gpu(format!("制作角色卡 · {safe_name}"))
+        .await;
     let tela_bin = paths.effective_tela_bin(cfg);
     let mut cmd = Command::new(&tela_bin);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.stdin(Stdio::null());
     cmd.arg("refmod");
-    for rel in ref_rel_paths {
-        let abs = paths.resolve_safe_rel_path(rel)?;
-        if !abs.exists() {
-            return Err(AppError::msg(format!("参考图不存在: {rel}")));
-        }
+    for abs in abs_refs {
         cmd.arg("--ref").arg(abs);
     }
     cmd.arg("-o").arg(&safe_name);
@@ -1519,13 +1657,27 @@ pub fn build_cli_render_args(
         args.push("--pins".into());
         args.push(pins.to_string());
     }
-    if let Some(wf) = body.get("window_frames").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
-        args.push("--window-frames".into());
-        args.push(wf.to_string());
+    let opt_has_prefix = |prefix: &str| -> bool {
+        body.get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .any(|s| s.to_ascii_lowercase().starts_with(prefix))
+            })
+            .unwrap_or(false)
+    };
+    if !opt_has_prefix("window-frames=") {
+        if let Some(wf) = body.get("window_frames").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+            args.push("--window-frames".into());
+            args.push(wf.to_string());
+        }
     }
-    if let Some(wo) = body.get("window_overlap").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
-        args.push("--window-overlap".into());
-        args.push(wo.to_string());
+    if !opt_has_prefix("window-overlap=") {
+        if let Some(wo) = body.get("window_overlap").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+            args.push("--window-overlap".into());
+            args.push(wo.to_string());
+        }
     }
 
     // 透传所有 key=value 原生选项
@@ -1570,6 +1722,10 @@ pub fn build_cli_render_args(
     } else if cfg.quant_profile == "nvfp4" {
         args.push("--quant".into());
         args.push("dit=nvfp4".into());
+    }
+    if !is_image_output && cfg.video_vae_precision == "fp16" {
+        args.push("--quant".into());
+        args.push("vae-video-dec=fp16".into());
     }
     if let Some(pk) = cfg.plato_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--plato-key".into());
@@ -2003,5 +2159,44 @@ mod tests {
             Some("8gb"),
         );
         assert!(override_args.windows(2).any(|w| w == ["--vram-budget", "8gb"]));
+    }
+
+    #[tokio::test]
+    async fn test_render_controller_serializes_concurrent_gpu_runs() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctrl = Arc::new(RenderController::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let c1 = ctrl.clone();
+        let a1 = active.clone();
+        let m1 = max_concurrent.clone();
+        let t1 = tokio::spawn(async move {
+            let _g = c1.acquire_gpu("job-1").await;
+            assert!(c1.is_busy());
+            assert_eq!(c1.current_label().await.as_deref(), Some("job-1"));
+            let cur = a1.fetch_add(1, Ordering::SeqCst) + 1;
+            m1.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            a1.fetch_sub(1, Ordering::SeqCst);
+        });
+
+        let c2 = ctrl.clone();
+        let a2 = active.clone();
+        let m2 = max_concurrent.clone();
+        let t2 = tokio::spawn(async move {
+            let _g = c2.acquire_gpu("job-2").await;
+            let cur = a2.fetch_add(1, Ordering::SeqCst) + 1;
+            m2.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            a2.fetch_sub(1, Ordering::SeqCst);
+        });
+
+        t1.await.unwrap();
+        t2.await.unwrap();
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert!(!ctrl.is_busy());
+        assert_eq!(ctrl.current_label().await, None);
     }
 }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   IconAt,
+  IconDownload,
   IconEye,
   IconFolderOpen,
   IconHistory,
@@ -38,7 +39,7 @@ import {
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog'
-import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
   createAssetId,
   createAudioClipId,
@@ -46,6 +47,7 @@ import {
   createEmptyShot,
   getNextSlotIndex,
   isProjectRelPathReferenced,
+  MAX_SHOT_DURATION_SEC,
   officialTagForAsset
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
@@ -348,7 +350,7 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
       }
       const newShots = res.segments.map((seg, i) => ({
         ...createEmptyShot(i + 1, 'v2v', ''),
-        durationSec: Math.max(1, Math.min(12, Number(seg.durationSec.toFixed(1)))),
+        durationSec: Math.max(1, Math.min(MAX_SHOT_DURATION_SEC, Number(seg.durationSec.toFixed(1)))),
         sourceStartSec: seg.startSec,
         sourceEndSec: seg.endSec,
         continuityFromPrev: false
@@ -481,7 +483,7 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
         mode: s.mode === 'rv2v' ? 'rv2v' : 'v2v',
         sourceStartSec: 0,
         sourceEndSec: Number(clip.durationSec.toFixed(2)),
-        durationSec: Math.max(1, Math.min(12, Number(clip.durationSec.toFixed(1))))
+        durationSec: Math.max(1, Math.min(MAX_SHOT_DURATION_SEC, Number(clip.durationSec.toFixed(1))))
       }))
       pushToast('success', `已载入为源视频（${clip.durationSec.toFixed(1)}s）`)
     } catch (err) {
@@ -735,8 +737,12 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                         <ContextMenuItem
                           onClick={() => void telaApi.revealProjectFile(asset.relPath).catch(() => {})}
                         >
-                          <IconFolderOpen className="text-muted-foreground" />
-                          在文件夹中定位
+                          {isTauriRuntime() ? (
+                            <IconFolderOpen className="text-muted-foreground" />
+                          ) : (
+                            <IconDownload className="text-muted-foreground" />
+                          )}
+                          {isTauriRuntime() ? '在文件夹中定位' : '下载此素材'}
                         </ContextMenuItem>
                         <ContextMenuItem variant="destructive" onClick={() => void handleDeleteAsset(asset)}>
                           <IconTrash />
@@ -909,8 +915,8 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                 variant="secondary"
                 onClick={() => void telaApi.revealProjectFile(previewAsset.relPath).catch(() => {})}
               >
-                <IconFolderOpen />
-                定位文件
+                {isTauriRuntime() ? <IconFolderOpen /> : <IconDownload />}
+                {isTauriRuntime() ? '定位文件' : '下载素材'}
               </Button>
               <div className="flex items-center gap-2">
                 {previewAsset.kind === 'image' && (

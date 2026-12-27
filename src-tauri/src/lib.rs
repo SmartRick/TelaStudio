@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod commands;
 pub mod error;
 pub mod events;
@@ -20,6 +22,7 @@ pub fn run() {
     use crate::commands::AppState;
     use crate::events::AppEventSink;
     use crate::mcp::server::McpService;
+    use crate::mcp::tasks::McpTaskRegistry;
     use crate::mcp::tools::McpContext;
     use crate::media::server::LocalMediaServer;
     use crate::models::manager::ModelDownloadManager;
@@ -52,6 +55,7 @@ pub fn run() {
                 media_server: Some(media_server.clone()),
                 supervisor: supervisor.clone(),
                 render_ctrl: render_ctrl.clone(),
+                tasks: Arc::new(McpTaskRegistry::new()),
             };
             let mcp_service = Arc::new(McpService::new(mcp_ctx));
             tauri::async_runtime::block_on(mcp_service.apply_on_startup());
@@ -122,6 +126,9 @@ pub fn run() {
             commands::cancel_model_download,
             commands::delete_model_file,
             commands::get_models_storage_summary,
+            commands::get_storage_diagnostics,
+            commands::cleanup_temp_caches,
+            commands::browse_server_dir,
             commands::read_license_notices,
             commands::open_path_in_os,
             commands::reveal_path_in_os,

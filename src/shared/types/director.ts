@@ -25,6 +25,46 @@ export interface McpStatus {
   error: string
   toolCount: number
   visibleToolCount: number
+  transportMode?: 'local' | 'cloud_embedded'
+}
+
+export interface StorageDiagnostics {
+  diskTotalBytes: number | null
+  diskAvailBytes: number | null
+  modelsBytes: number
+  spillBytes: number
+  cacheBytes: number
+  previewBytes: number
+  uploadsBytes: number
+  reclaimableBytes: number
+}
+
+export interface CleanupCachesResult {
+  freedBytes: number
+  stoppedEngine: boolean
+  skippedActiveSpill: boolean
+}
+
+export interface ServerDirEntry {
+  name: string
+  path: string
+}
+
+export interface ServerDirListing {
+  current: string
+  parent: string | null
+  dirs: ServerDirEntry[]
+  presets: ServerDirEntry[]
+}
+
+export interface WebAuthStatus {
+  authRequired: boolean
+  authenticated: boolean
+}
+
+export interface WebRuntimeState {
+  liveJobs: Record<string, JobProgressEvent>
+  downloads: Record<string, DownloadProgressEvent>
 }
 
 export interface AppConfig {
@@ -32,6 +72,7 @@ export interface AppConfig {
   vramBudget: string
   ramBudget: string
   quantProfile: string
+  videoVaePrecision?: string
   idleUnloadSeconds: number
   downloadMirror: string
   platoKey: string | null
@@ -79,9 +120,18 @@ export interface ModelInventory {
   hasH3Image: boolean
   hasIdeogram: boolean
   hasViggleRemake?: boolean
+  hasViggleRemakeSwap?: boolean
+  hasViggleRemakeEdit?: boolean
   hasFasth3?: boolean
   hasControlnet?: boolean
   hasPih3?: boolean
+  hasPih34step?: boolean
+  hasPih32step?: boolean
+  hasAnyflow2?: boolean
+  hasCodecopsd?: boolean
+  hasLatentUpscaler3d?: boolean
+  hasTaomateRefvsr?: boolean
+  hasVideoVaeFp16?: boolean
   hasTextEncoder: boolean
   hasVideoVae: boolean
   hasAudioVae: boolean
@@ -94,8 +144,20 @@ export interface ModelInventory {
   hasSeedvr27b?: boolean
   defaultRef2va: string | null
   defaultFl2va: string | null
+  defaultFasth3?: string | null
+  defaultViggleSwap?: string | null
+  defaultViggleEdit?: string | null
+  defaultControlnet?: string | null
+  defaultH3Image?: string | null
+  defaultIdeogram?: string | null
   defaultRef2vaTurbo: string | null
   defaultFl2vaTurbo: string | null
+  defaultAnyflow2Ref2va?: string | null
+  defaultAnyflow2T2va?: string | null
+  defaultPih34step?: string | null
+  defaultPih32step?: string | null
+  defaultCodecopsd?: string | null
+  defaultLatentUpscaler3d?: string | null
   videoReady: boolean
   missingForVideo: string[]
 }
@@ -221,7 +283,12 @@ export interface DirectorShot {
   sourceStartSec?: number | null
   sourceEndSec?: number | null
   remakeEnabled: boolean
+  remakeMode?: 'swap' | 'edit'
   remakePins: DirectorRemakePin[]
+  controlRelPath?: string | null
+  controlStrength?: number
+  controlStart?: number
+  controlEnd?: number
   continuityFromPrev: boolean
   continuityOverlap: number
   continuityRedraw: number
@@ -261,9 +328,12 @@ export interface DirectorPipelineConfig {
   autoRandomSeed: boolean
   useTurboLora: boolean
   turboStrength: number
+  turboEngine?: 'auto' | 'anyflow2' | 'pih3_4step' | 'pih3_2step' | 'fasth3'
   spectralMode: 'off' | 'on' | 'speed'
   stepCache: 'off' | 'liteca' | 'tea'
-  upscaler: 'none' | 'relayvsr' | 'seedvr2' | 'seedvr2-7b'
+  upscaler: 'none' | 'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b'
+  latentUpscaler?: 'none' | 'h3_3d'
+  codecOpsd?: boolean
   windowFrames: number
   windowOverlap: number
   fl2vaModel?: string | null
@@ -513,6 +583,8 @@ export interface QuickVideoRequest {
   refVideoPaths?: string[]
   refAudioPaths?: string[]
   seed?: number | null
+  turboEngine?: 'auto' | 'anyflow2' | 'pih3_4step' | 'pih3_2step' | 'fasth3'
+  latentUpscale?: boolean
 }
 
 export interface QuickImageRequest {
@@ -523,6 +595,7 @@ export interface QuickImageRequest {
   sourceImagePath?: string | null
   snapback?: boolean | null
   seed?: number | null
+  model?: string | null
 }
 
 export interface GenerationRecord {

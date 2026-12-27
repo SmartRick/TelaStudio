@@ -84,14 +84,15 @@ impl TelaSupervisor {
         guard.as_ref().map(|s| (s.port, s.api_key.clone()))
     }
 
-    fn compute_fingerprint(&self, cfg: &AppConfig, default_ckpt: &str) -> String {
+    fn compute_fingerprint(&self, cfg: &AppConfig, default_ckpt: &str, vae_fp16: bool) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             self.paths.effective_tela_bin(cfg).display(),
             cfg.comfyui_models_dir.as_deref().unwrap_or("off"),
             cfg.vram_budget,
             cfg.ram_budget,
             cfg.quant_profile,
+            if vae_fp16 { "fp16" } else { "int8" },
             cfg.idle_unload_seconds,
             default_ckpt
         )
@@ -99,12 +100,13 @@ impl TelaSupervisor {
 
     pub async fn ensure_started(&self, cfg: &AppConfig) -> AppResult<(u16, String)> {
         let inv = scan_model_inventory(&self.paths, cfg);
+        let use_vae_fp16 = cfg.video_vae_precision == "fp16" && inv.has_video_vae_fp16;
         let default_ckpt = inv
             .default_ref2va
             .or(inv.default_fl2va)
             .ok_or_else(|| AppError::msg("未找到可用的视频主模型，请先在「模型中心」下载或关联已有模型目录"))?;
 
-        let fp = self.compute_fingerprint(cfg, &default_ckpt);
+        let fp = self.compute_fingerprint(cfg, &default_ckpt, use_vae_fp16);
 
         {
             let mut guard = self.inner.lock().await;
@@ -119,7 +121,7 @@ impl TelaSupervisor {
             }
         }
 
-        self.start_fresh(cfg, &default_ckpt, fp).await
+        self.start_fresh(cfg, &default_ckpt, use_vae_fp16, fp).await
     }
 
     pub async fn restart(&self, cfg: &AppConfig) -> AppResult<(u16, String)> {
@@ -139,6 +141,7 @@ impl TelaSupervisor {
         &self,
         cfg: &AppConfig,
         default_ckpt: &str,
+        use_vae_fp16: bool,
         fingerprint: String,
     ) -> AppResult<(u16, String)> {
         let tela_bin = self.paths.effective_tela_bin(cfg);
@@ -184,6 +187,10 @@ impl TelaSupervisor {
         } else if cfg.quant_profile == "nvfp4" {
             args.push("--quant".into());
             args.push("dit=nvfp4".into());
+        }
+        if use_vae_fp16 {
+            args.push("--quant".into());
+            args.push("vae-video-dec=fp16".into());
         }
         if let Some(pk) = cfg.plato_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             args.push("--plato-key".into());

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react'
-import { AlertTriangle, CheckCircle2, Film, FolderOpen, Loader2, Play } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Download, Film, FolderOpen, Loader2, Play } from 'lucide-react'
+import { openMediaLightbox } from '@pixlab-studio/studio'
 import {
   Dialog,
   DialogContent,
@@ -11,7 +12,12 @@ import {
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/primitives'
-import { telaApi } from '@/shared/lib/telaBridge'
+import {
+  buildMediaUrlFromExportPath,
+  isTauriRuntime,
+  telaApi,
+  triggerBrowserDownload
+} from '@/shared/lib/telaBridge'
 import { computeCanvasDimensions, getActiveShotTake } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import { cn } from '@/lib/utils'
@@ -25,7 +31,9 @@ type ScaleMode = 'native' | 'canvas' | '1080p' | '2x'
 
 export const ExportMovieDialog: React.FC<Props> = ({ open, onOpenChange }) => {
   const project = useStudioStore((s) => s.activeProject)
+  const paths = useStudioStore((s) => s.paths)
   const pushToast = useStudioStore((s) => s.pushToast)
+  const isDesktop = isTauriRuntime()
 
   const [scaleMode, setScaleMode] = useState<ScaleMode>('native')
   const [keepAudio, setKeepAudio] = useState(true)
@@ -231,14 +239,48 @@ export const ExportMovieDialog: React.FC<Props> = ({ open, onOpenChange }) => {
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <Button size="sm" variant="secondary" onClick={() => void telaApi.openLocalPath(exportedPath)}>
-                  <Play className="fill-current" />
-                  立即播放
-                </Button>
-                <Button size="sm" variant="secondary" onClick={() => void telaApi.revealLocalPath(exportedPath)}>
-                  <FolderOpen />
-                  打开目录
-                </Button>
+                {isDesktop ? (
+                  <>
+                    <Button size="sm" variant="secondary" onClick={() => void telaApi.openLocalPath(exportedPath)}>
+                      <Play className="fill-current" />
+                      立即播放
+                    </Button>
+                    <Button size="sm" variant="secondary" onClick={() => void telaApi.revealLocalPath(exportedPath)}>
+                      <FolderOpen />
+                      打开目录
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    {buildMediaUrlFromExportPath(exportedPath, paths?.rootDir) && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          const url = buildMediaUrlFromExportPath(exportedPath, paths?.rootDir)
+                          if (url) {
+                            openMediaLightbox({
+                              url,
+                              kind: 'video',
+                              title: `${project.title} · 导出成片`
+                            })
+                          }
+                        }}
+                      >
+                        <Play className="fill-current" />
+                        在线预览
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => triggerBrowserDownload(exportedPath)}
+                    >
+                      <Download />
+                      下载 MP4
+                    </Button>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -254,7 +296,7 @@ export const ExportMovieDialog: React.FC<Props> = ({ open, onOpenChange }) => {
             onClick={() => void handleStartExport()}
           >
             {exporting ? <Loader2 className="animate-spin" /> : <Film />}
-            {exporting ? '正在合成 MP4…' : '选择路径并导出'}
+            {exporting ? '正在合成 MP4…' : isDesktop ? '选择路径并导出' : '合并并下载 MP4'}
           </Button>
         </DialogFooter>
       </DialogContent>

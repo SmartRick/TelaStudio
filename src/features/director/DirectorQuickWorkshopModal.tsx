@@ -24,13 +24,17 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
   const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
   const pushToast = useStudioStore((s) => s.pushToast)
   const hasIdeogram = Boolean(doctor?.inventory.hasIdeogram)
+  const hasH3Image = Boolean(doctor?.inventory.hasH3Image)
 
   const [mode, setMode] = useState<'generate' | 'edit'>('generate')
+  const [imageModel, setImageModel] = useState<'auto' | 'h3_image' | 'ideogram'>('auto')
   const [prompt, setPrompt] = useState('')
   const [sourceMedia, setSourceMedia] = useState<DirectorMediaRef | null>(null)
   const [snapback, setSnapback] = useState(true)
   const [generating, setGenerating] = useState(false)
   const [result, setResult] = useState<{ media: DirectorMediaRef; url: string } | null>(null)
+  const effectiveIsIdeogram =
+    imageModel === 'ideogram' || (imageModel === 'auto' && mode === 'edit' && hasIdeogram)
 
   if (!project) return null
 
@@ -70,8 +74,9 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
         prompt: prompt.trim(),
         width: dims.width,
         height: dims.height,
+        model: imageModel === 'auto' ? null : imageModel,
         sourceRelPath: mode === 'edit' ? sourceMedia?.relPath || null : null,
-        snapback: mode === 'edit' && hasIdeogram ? snapback : null
+        snapback: mode === 'edit' && effectiveIsIdeogram ? snapback : null
       })
       setResult({ media: res.media, url: res.url })
     } catch (err) {
@@ -129,10 +134,34 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
           <div className="col-span-5 flex flex-col gap-3.5">
             <Tabs value={mode} onValueChange={(v) => setMode(v as 'generate' | 'edit')}>
               <TabsList className="w-full grid grid-cols-2">
-                <TabsTrigger value="generate">文生素材图</TabsTrigger>
-                <TabsTrigger value="edit">参考修图</TabsTrigger>
+                <TabsTrigger value="generate">文生图</TabsTrigger>
+                <TabsTrigger value="edit">图片编辑</TabsTrigger>
               </TabsList>
             </Tabs>
+
+            {(hasH3Image || hasIdeogram) && (
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--studio-surface-2)] p-1 text-xs font-medium">
+                {[
+                  { key: 'auto' as const, label: '自动推荐', ready: true },
+                  { key: 'h3_image' as const, label: 'H3 16MP', ready: hasH3Image },
+                  { key: 'ideogram' as const, label: 'Ideogram 4.6', ready: hasIdeogram }
+                ].map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    disabled={!opt.ready}
+                    onClick={() => setImageModel(opt.key)}
+                    className={
+                      imageModel === opt.key
+                        ? 'rounded-lg bg-[var(--studio-surface)] py-1.5 text-foreground shadow-xs cursor-pointer'
+                        : 'rounded-lg py-1.5 text-muted-foreground hover:text-foreground disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed'
+                    }
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {mode === 'edit' && (
               <div className="flex flex-col gap-2.5">
@@ -159,9 +188,9 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                   </button>
                 )}
 
-                {hasIdeogram && (
+                {effectiveIsIdeogram && (
                   <div className="flex items-center justify-between rounded-xl bg-[var(--studio-surface-2)]/60 px-3.5 py-2.5 text-sm">
-                    <span className="text-foreground">锁死未修改区域背景</span>
+                    <span className="text-foreground">保持原图背景不变</span>
                     <Switch checked={snapback} onCheckedChange={setSnapback} />
                   </div>
                 )}

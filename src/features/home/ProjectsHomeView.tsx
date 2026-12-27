@@ -46,7 +46,7 @@ import {
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog'
-import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { formatRelativeTime, PROJECT_TEMPLATES } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type { DirectorProjectSummary } from '@/shared/types/director'
@@ -184,10 +184,12 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
           <FolderArchive className="text-muted-foreground" />
           备份为工程包 (.zip)
         </Item>
-        <Item onClick={() => void handleOpenFolder(p)}>
-          <FolderOpen className="text-muted-foreground" />
-          打开所在文件夹
-        </Item>
+        {isTauriRuntime() && (
+          <Item onClick={() => void handleOpenFolder(p)}>
+            <FolderOpen className="text-muted-foreground" />
+            打开所在文件夹
+          </Item>
+        )}
         <Sep />
         <Item variant="destructive" onClick={() => setDeleteTarget(p)}>
           <Trash2 />

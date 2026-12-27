@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "TELA Studio - Portable AI Video Director Workbench"
 authors = ["TELA Studio"]
 edition = "2021"
+default-run = "tela-studio"
 
 [lib]
 name = "tela_studio_lib"

@@ -77,17 +77,15 @@ pub fn verify_bearer_token(auth_header: Option<&str>, expected_token: &str) -> b
     diff == 0
 }
 
-/// 仅允许无 Origin 或本机回环 Origin（防止浏览器网页 CSRF 探测本地 MCP 端口）
-pub fn is_allowed_loopback_origin(origin: Option<&str>) -> bool {
-    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let without_scheme = raw
+/// 从 Origin 或 Host 头中提取小写主机名（不含协议与端口）
+fn extract_host_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
         .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))
-        .unwrap_or("");
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
     let host_port = without_scheme.split('/').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
+    if host_port.starts_with('[') {
         host_port
             .trim_start_matches('[')
             .split(']')
@@ -95,8 +93,49 @@ pub fn is_allowed_loopback_origin(origin: Option<&str>) -> bool {
             .unwrap_or("")
     } else {
         host_port.split(':').next().unwrap_or("")
+    }
+}
+
+/// 仅允许无 Origin 或本机回环 Origin（防止浏览器网页 CSRF 探测本地 MCP 端口）
+pub fn is_allowed_loopback_origin(origin: Option<&str>) -> bool {
+    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
     };
+    let host = extract_host_name(raw);
     matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// 云端同端口 `/mcp` 的 Origin 校验：
+/// - 允许无 Origin（所有标准桌面/CLI/SDK MCP 客户端均不发送 Origin）
+/// - 允许本机回环 Origin
+/// - 允许与当前请求 Host / X-Forwarded-Host 同源的 Origin（兼容云平台反向代理域名）
+/// - 可通过环境变量 `TELA_MCP_ALLOW_ORIGINS` 追加允许的主机名（逗号分隔，或 `*`）
+pub fn is_allowed_cloud_origin(origin: Option<&str>, request_host: Option<&str>) -> bool {
+    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if is_allowed_loopback_origin(Some(raw)) {
+        return true;
+    }
+    let origin_host = extract_host_name(raw).to_ascii_lowercase();
+    if origin_host.is_empty() {
+        return false;
+    }
+    if let Some(req_h) = request_host.map(str::trim).filter(|s| !s.is_empty()) {
+        // 兼容反向代理可能拼接的多级 X-Forwarded-Host（取首段）
+        let first = req_h.split(',').next().unwrap_or(req_h);
+        if extract_host_name(first).eq_ignore_ascii_case(&origin_host) {
+            return true;
+        }
+    }
+    if let Ok(extra) = std::env::var("TELA_MCP_ALLOW_ORIGINS") {
+        for item in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if item == "*" || extract_host_name(item).eq_ignore_ascii_case(&origin_host) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 生成 `mcp_` 前缀的 48 字符高熵随机十六进制令牌
@@ -134,5 +173,19 @@ mod tests {
         assert!(is_allowed_loopback_origin(Some("http://localhost:3000")));
         assert!(is_allowed_loopback_origin(Some("http://[::1]:8080")));
         assert!(!is_allowed_loopback_origin(Some("https://evil.example.com")));
+
+        assert!(is_allowed_cloud_origin(None, None));
+        assert!(is_allowed_cloud_origin(
+            Some("https://demo-8188.container.x-gpu.com"),
+            Some("demo-8188.container.x-gpu.com")
+        ));
+        assert!(is_allowed_cloud_origin(
+            Some("http://127.0.0.1:8188"),
+            Some("demo-8188.container.x-gpu.com")
+        ));
+        assert!(!is_allowed_cloud_origin(
+            Some("https://evil.example.com"),
+            Some("demo-8188.container.x-gpu.com")
+        ));
     }
 }

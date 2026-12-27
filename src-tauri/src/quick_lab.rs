@@ -27,10 +27,13 @@ use crate::tela::client::{
     translate_common_error, JobProgressEvent, RenderController,
 };
 use crate::tela::compiler::{
-    compute_canvas_dimensions, compute_image_dimensions, is_4bit_model, snap_minimax_frames,
-    DEFAULT_NEGATIVE_PROMPT,
+    compute_canvas_dimensions, compute_image_dimensions, is_4bit_model, is_fasth3_model,
+    snap_minimax_frames, AUTO_WINDOW_TRIGGER_FRAMES, DEFAULT_AUTO_WINDOW_FRAMES,
+    DEFAULT_AUTO_WINDOW_OVERLAP, DEFAULT_NEGATIVE_PROMPT, MAX_SHOT_DURATION_SEC,
 };
-use crate::tela::doctor::{pick_best_image_model, scan_model_inventory, validate_upscaler_ready};
+use crate::tela::doctor::{
+    resolve_image_model, scan_model_inventory, validate_upscaler_ready, ModelInventory,
+};
 use crate::tela::supervisor::TelaSupervisor;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +91,12 @@ pub struct QuickVideoRequest {
     pub ref_audio_paths: Vec<String>,
     #[serde(default)]
     pub seed: Option<i64>,
+    /// 极速加速引擎："auto" | "anyflow2" | "pih3_4step" | "pih3_2step" | "fasth3"
+    #[serde(default)]
+    pub turbo_engine: Option<String>,
+    /// 潜空间 3D 2x 精修开关（需已安装 minimax_h3_latent_upscaler_3d）
+    #[serde(default)]
+    pub latent_upscale: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -104,6 +113,9 @@ pub struct QuickImageRequest {
     pub snapback: Option<bool>,
     #[serde(default)]
     pub seed: Option<i64>,
+    /// 可选指定生图模型："auto" | "h3_image" | "ideogram" 或具体 safetensors 文件名
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn default_img_mp() -> f64 {
@@ -253,6 +265,7 @@ pub fn stage_quick_input(paths: &AppPaths, source_path: &str) -> AppResult<Strin
     if !dst.is_file() {
         fs::copy(&src_abs, &dst)?;
     }
+    paths.cleanup_uploaded_temp_file(&src_abs);
     paths
         .to_rel_path(&dst)
         .ok_or_else(|| AppError::msg("计算暂存参考素材相对路径失败"))
@@ -366,8 +379,20 @@ pub async fn run_quick_video_with_source(
     };
 
     let inv = scan_model_inventory(paths, cfg);
+    let turbo_engine = req
+        .turbo_engine
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("auto");
+    let wants_fasth3 =
+        req.preset == "turbo_draft" && turbo_engine == "fasth3" && effective_ref_mode != "keyframes";
     let use_ref2va = effective_ref_mode == "omni" && has_any_omni_ref;
-    let model = if use_ref2va {
+    let model = if wants_fasth3 {
+        inv.default_fasth3
+            .clone()
+            .or_else(|| inv.default_ref2va.clone())
+            .or_else(|| inv.default_fl2va.clone())
+    } else if use_ref2va {
         inv.default_ref2va
             .clone()
             .or_else(|| inv.default_fl2va.clone())
@@ -378,7 +403,8 @@ pub async fn run_quick_video_with_source(
     }
     .ok_or_else(|| AppError::msg("未找到可用的视频主模型，请先在「模型中心」安装或关联"))?;
 
-    let is_ref2va = model.to_ascii_lowercase().contains("ref2va");
+    let is_fasth3 = is_fasth3_model(&model);
+    let is_ref2va = model.to_ascii_lowercase().contains("ref2va") || is_fasth3;
     let mp = match req.preset.as_str() {
         "standard" | "master_vsr" => 0.72,
         _ => 0.45,
@@ -479,61 +505,21 @@ pub async fn run_quick_video_with_source(
     };
 
     let use_branch_lora = is_4bit_model(&model, &cfg.quant_profile);
-    let mut options: Vec<String> = Vec::new();
-    let mut active_upscaler: Option<String> = None;
-    match req.preset.as_str() {
-        "spectral_fast" => {
-            obj.insert("steps".into(), json!(14));
-            obj.insert("cfg".into(), json!(4.5));
-            obj.insert("sampler".into(), json!("euler"));
-            obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
-            options.push("lora=none".into());
-            options.push("spectral=on".into());
-            options.push("step-cache=liteca".into());
-        }
-        "standard" => {
-            obj.insert("steps".into(), json!(25));
-            obj.insert("cfg".into(), json!(5.0));
-            obj.insert("sampler".into(), json!("euler"));
-            obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
-            options.push("lora=none".into());
-        }
-        "master_vsr" => {
-            let valid_up = validate_upscaler_ready(&inv, "relayvsr")?;
-            active_upscaler = Some(valid_up.clone());
-            obj.insert("steps".into(), json!(20));
-            obj.insert("cfg".into(), json!(5.0));
-            obj.insert("sampler".into(), json!("euler"));
-            obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
-            options.push("lora=none".into());
-            options.push("spectral=on".into());
-            options.push("step-cache=liteca".into());
-            options.push(format!("upscaler={valid_up}"));
-        }
-        _ => {
-            let turbo = if is_ref2va {
-                inv.default_ref2va_turbo.clone()
-            } else {
-                inv.default_fl2va_turbo.clone()
-            };
-            obj.insert("cfg".into(), json!(1.0));
-            if let Some(lora) = turbo {
-                let is_8step = lora.to_ascii_lowercase().contains("8step");
-                obj.insert("steps".into(), json!(if is_8step { 8 } else { 6 }));
-                obj.insert("sampler".into(), json!(if is_8step { "euler" } else { "lcm" }));
-                let mode = if use_branch_lora { "branch" } else { "fold" };
-                options.push(format!("lora={lora}:1.00:{mode}"));
-            } else {
-                obj.insert("steps".into(), json!(16));
-                obj.insert("sampler".into(), json!("euler"));
-                options.push("lora=none".into());
-            }
-        }
-    }
-    if !options.is_empty() {
-        obj.insert("options".into(), json!(options));
-    }
+    let has_keyframes = first_frame_rel.is_some() || last_frame_rel.is_some();
+    let active_upscaler = apply_quick_video_preset_options(
+        obj,
+        &req.preset,
+        turbo_engine,
+        req.latent_upscale.unwrap_or(false),
+        frames,
+        is_ref2va,
+        is_fasth3,
+        use_branch_lora,
+        has_keyframes,
+        &inv,
+    )?;
 
+    let _gpu_guard = controller.acquire_gpu("快速创作视频").await;
     submit_quick_video_job(
         app,
         paths,
@@ -617,10 +603,11 @@ pub async fn run_quick_upscale_with_source(
         .unwrap_or("mp4");
     let copied_src = src_dir.join(format!("src_{uid}.{ext}"));
     fs::copy(&src_abs, &copied_src)?;
+    paths.cleanup_uploaded_temp_file(&src_abs);
     let src_rel = paths.to_rel_path(&copied_src);
 
     let body = json!({
-        "videos": [src_abs.to_string_lossy().to_string()],
+        "videos": [copied_src.to_string_lossy().to_string()],
         "options": [format!("upscaler={up_name}")],
         "pix_fmt": "yuv420p"
     });
@@ -630,6 +617,14 @@ pub async fn run_quick_upscale_with_source(
         .unwrap_or("本地视频")
         .to_string();
 
+    let scale_label = if up_name.to_ascii_lowercase().contains("x4") {
+        "4x"
+    } else {
+        "2x"
+    };
+    let _gpu_guard = controller
+        .acquire_gpu(format!("快速 {scale_label} 超清放大"))
+        .await;
     let res = submit_quick_video_job(
         app,
         paths,
@@ -638,13 +633,13 @@ pub async fn run_quick_upscale_with_source(
         controller,
         cfg,
         "upscale",
-        &format!("2x 超清 · {file_label}"),
+        &format!("{scale_label} 超清 · {file_label}"),
         &body,
         src_rel,
         None,
         Some(format!("upscale:{up_name}")),
         Some(up_name.clone()),
-        "2x 超清增强",
+        &format!("{scale_label} 超清增强"),
         QuickHistoryCtx {
             task_kind: "upscale".into(),
             aspect_ratio: None,
@@ -1224,9 +1219,12 @@ pub async fn run_quick_image_with_source(
     if req.mode == "edit" && !is_edit {
         return Err(AppError::msg("请先选择需要修改的原图"));
     }
-    let selected_model = pick_best_image_model(&inv, is_edit)
+    let selected_model = resolve_image_model(&inv, req.model.as_deref(), is_edit)
         .ok_or_else(|| AppError::msg("未找到可用的生图/视频主模型，请先在「模型中心」安装核心权重"))?;
 
+    let _gpu_guard = controller
+        .acquire_gpu(if is_edit { "快速创作修图" } else { "快速创作出图" })
+        .await;
     let (port, api_key) = supervisor.ensure_started(cfg).await?;
     let http = supervisor.http();
 
@@ -1252,6 +1250,10 @@ pub async fn run_quick_image_with_source(
         obj.insert("seed".into(), json!(s));
     }
 
+    if selected_model.to_ascii_lowercase().contains("ideogram") {
+        obj.insert("steps".into(), json!(12));
+        obj.insert("sampler".into(), json!("euler"));
+    }
     if is_edit {
         if let Some(src_str) = req.source_image_path.as_deref() {
             let src_abs = resolve_input_path(paths, src_str)?;
@@ -1766,7 +1768,10 @@ pub fn promote_to_project(paths: &AppPaths, item_id: &str) -> AppResult<Director
         let take_id = format!("take_{}", &Uuid::new_v4().simple().to_string()[..10]);
         if let Some(shot) = proj.shots.first_mut() {
             shot.prompt = item.prompt.clone();
-            shot.duration_sec = item.duration_sec.unwrap_or(5.0).clamp(1.0, 15.0);
+            shot.duration_sec = item
+                .duration_sec
+                .unwrap_or(5.0)
+                .clamp(1.0, MAX_SHOT_DURATION_SEC);
             shot.takes.push(DirectorShotTake {
                 id: take_id.clone(),
                 rel_path: rel_take,
@@ -1788,4 +1793,355 @@ pub fn promote_to_project(paths: &AppPaths, item_id: &str) -> AppResult<Director
     }
 
     store::save_project(paths, proj)
+}
+
+/// 为快捷创作视频按档位、加速引擎与帧数填充采样参数；超过 15 秒（362 帧）自动启用滑窗长镜，
+/// 满足 TELA windowed MultiDiffusion 约束（CFG=1.0、零历史采样器、无 spectral/step-cache/dwd-adapter、首尾帧 keyframe-until=0）。
+#[allow(clippy::too_many_arguments)]
+fn apply_quick_video_preset_options(
+    obj: &mut serde_json::Map<String, Value>,
+    preset: &str,
+    turbo_engine: &str,
+    latent_upscale: bool,
+    frames: u32,
+    is_ref2va: bool,
+    is_fasth3: bool,
+    use_branch_lora: bool,
+    has_keyframes: bool,
+    inv: &ModelInventory,
+) -> AppResult<Option<String>> {
+    let mut options: Vec<String> = Vec::new();
+    let mut active_upscaler: Option<String> = None;
+    let use_windowing = frames > AUTO_WINDOW_TRIGGER_FRAMES;
+
+    let attach_turbo_cfg1 =
+        |obj: &mut serde_json::Map<String, Value>, options: &mut Vec<String>, allow_dwd: bool| {
+            obj.insert("cfg".into(), json!(1.0));
+            if is_fasth3 {
+                obj.insert("steps".into(), json!(8));
+                obj.insert("sampler".into(), json!("euler"));
+                options.push("lora=none".into());
+                return;
+            }
+            if allow_dwd && (turbo_engine == "pih3_4step" || turbo_engine == "pih3_2step") {
+                let dwd = if turbo_engine == "pih3_2step" {
+                    inv.default_pih3_2step
+                        .clone()
+                        .or_else(|| inv.default_pih3_4step.clone())
+                } else {
+                    inv.default_pih3_4step
+                        .clone()
+                        .or_else(|| inv.default_pih3_2step.clone())
+                };
+                if let Some(adapter) = dwd {
+                    let is_2step = adapter.to_ascii_lowercase().contains("2step");
+                    obj.insert("steps".into(), json!(if is_2step { 2 } else { 4 }));
+                    obj.insert("sampler".into(), json!("euler"));
+                    options.push("lora=none".into());
+                    options.push(format!("dwd-adapter={adapter}"));
+                    return;
+                }
+            }
+            let turbo = if turbo_engine == "anyflow2" {
+                if is_ref2va {
+                    inv.default_anyflow2_ref2va
+                        .clone()
+                        .or_else(|| inv.default_anyflow2_t2va.clone())
+                        .or_else(|| inv.default_ref2va_turbo.clone())
+                } else {
+                    inv.default_anyflow2_t2va
+                        .clone()
+                        .or_else(|| inv.default_anyflow2_ref2va.clone())
+                        .or_else(|| inv.default_fl2va_turbo.clone())
+                }
+            } else if is_ref2va {
+                inv.default_ref2va_turbo.clone()
+            } else {
+                inv.default_fl2va_turbo.clone()
+            };
+            if let Some(lora) = turbo {
+                let low = lora.to_ascii_lowercase();
+                if low.contains("anyflow2") {
+                    obj.insert("steps".into(), json!(4));
+                    obj.insert("sampler".into(), json!("euler"));
+                    options.push("shift=12/3".into());
+                    options.push("spark=on".into());
+                } else if low.contains("8step") {
+                    obj.insert("steps".into(), json!(8));
+                    obj.insert("sampler".into(), json!("euler"));
+                } else {
+                    obj.insert("steps".into(), json!(6));
+                    obj.insert("sampler".into(), json!("lcm"));
+                }
+                let mode = if use_branch_lora { "branch" } else { "fold" };
+                options.push(format!("lora={lora}:1.00:{mode}"));
+            } else {
+                obj.insert("steps".into(), json!(16));
+                obj.insert("sampler".into(), json!("euler"));
+                options.push("lora=none".into());
+            }
+        };
+
+    if use_windowing {
+        if preset == "master_vsr" {
+            let valid_up = validate_upscaler_ready(inv, "relayvsr")?;
+            active_upscaler = Some(valid_up.clone());
+            options.push(format!("upscaler={valid_up}"));
+        }
+        attach_turbo_cfg1(obj, &mut options, false);
+        options.push(format!("window-frames={DEFAULT_AUTO_WINDOW_FRAMES}"));
+        options.push(format!("window-overlap={DEFAULT_AUTO_WINDOW_OVERLAP}"));
+        if has_keyframes {
+            options.push("keyframe-until=0".into());
+        }
+    } else {
+        match preset {
+            "spectral_fast" => {
+                obj.insert("steps".into(), json!(14));
+                obj.insert("cfg".into(), json!(4.5));
+                obj.insert("sampler".into(), json!("euler"));
+                obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
+                options.push("lora=none".into());
+                options.push("spectral=on".into());
+                options.push("step-cache=liteca".into());
+            }
+            "standard" => {
+                obj.insert("steps".into(), json!(25));
+                obj.insert("cfg".into(), json!(5.0));
+                obj.insert("sampler".into(), json!("euler"));
+                obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
+                options.push("lora=none".into());
+            }
+            "master_vsr" => {
+                let valid_up = validate_upscaler_ready(inv, "relayvsr")?;
+                active_upscaler = Some(valid_up.clone());
+                obj.insert("steps".into(), json!(20));
+                obj.insert("cfg".into(), json!(5.0));
+                obj.insert("sampler".into(), json!("euler"));
+                obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
+                options.push("lora=none".into());
+                options.push("spectral=on".into());
+                options.push("step-cache=liteca".into());
+                options.push(format!("upscaler={valid_up}"));
+            }
+            _ => {
+                attach_turbo_cfg1(obj, &mut options, true);
+            }
+        }
+    }
+
+    if latent_upscale && preset != "master_vsr" {
+        if let Some(lu) = &inv.default_latent_upscaler_3d {
+            options.push(format!("latent-upscaler={lu}:x2:denoise=0.5"));
+        }
+    }
+
+    if !options.is_empty() {
+        obj.insert("options".into(), json!(options));
+    }
+    Ok(active_upscaler)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_inv() -> ModelInventory {
+        ModelInventory {
+            diffusion_models: vec![
+                "minimax_h3_fl2va_pruned_int8_convrot.safetensors".into(),
+                "minimax_h3_ref2va_pruned_int8_convrot.safetensors".into(),
+                "fasth3_omniref_8step_pruned_int8_convrot.safetensors".into(),
+            ],
+            text_encoders: vec!["qwen3vl_32b_minimax_h3_int8_convrot.safetensors".into()],
+            vaes: vec![
+                "minimax_h3_video_vae_int8_convrot.safetensors".into(),
+                "minimax_h3_audio_vae_fp32.safetensors".into(),
+            ],
+            loras: vec![
+                "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors".into(),
+                "pika_h3_flex_ref2va_v1_bf16.safetensors".into(),
+                "anyflow2_h3_ref2va_33b_4step_bf16.safetensors".into(),
+                "anyflow2_h3_t2va_33b_4step_bf16.safetensors".into(),
+                "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors".into(),
+                "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors".into(),
+            ],
+            upscalers: vec![
+                "relayvsr_x2.safetensors".into(),
+                "minimax_h3_latent_upscaler_3d_v1_bf16.safetensors".into(),
+            ],
+            model_patches: vec![],
+            refmods: vec![],
+            has_ref2va: true,
+            has_fl2va: true,
+            has_h3_image: false,
+            has_ideogram: false,
+            has_viggle_remake: false,
+            has_viggle_remake_swap: false,
+            has_viggle_remake_edit: false,
+            has_fasth3: true,
+            has_controlnet: false,
+            has_pih3: true,
+            has_pih3_4step: true,
+            has_pih3_2step: true,
+            has_anyflow2: true,
+            has_codecopsd: false,
+            has_latent_upscaler_3d: true,
+            has_taomate_refvsr: false,
+            has_video_vae_fp16: false,
+            has_text_encoder: true,
+            has_video_vae: true,
+            has_audio_vae: true,
+            has_image_vae: false,
+            has_preview_tae: false,
+            has_relayvsr: true,
+            has_relayvsr_x4: false,
+            has_seedvr2: false,
+            has_seedvr2_3b: false,
+            has_seedvr2_7b: false,
+            default_ref2va: Some("minimax_h3_ref2va_pruned_int8_convrot.safetensors".into()),
+            default_fl2va: Some("minimax_h3_fl2va_pruned_int8_convrot.safetensors".into()),
+            default_fasth3: Some("fasth3_omniref_8step_pruned_int8_convrot.safetensors".into()),
+            default_viggle_swap: None,
+            default_viggle_edit: None,
+            default_controlnet: None,
+            default_h3_image: None,
+            default_ideogram: None,
+            default_ref2va_turbo: Some("pika_h3_flex_ref2va_v1_bf16.safetensors".into()),
+            default_fl2va_turbo: Some(
+                "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors".into(),
+            ),
+            default_anyflow2_ref2va: Some("anyflow2_h3_ref2va_33b_4step_bf16.safetensors".into()),
+            default_anyflow2_t2va: Some("anyflow2_h3_t2va_33b_4step_bf16.safetensors".into()),
+            default_pih3_4step: Some("pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors".into()),
+            default_pih3_2step: Some("pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors".into()),
+            default_codecopsd: None,
+            default_latent_upscaler_3d: Some(
+                "minimax_h3_latent_upscaler_3d_v1_bf16.safetensors".into(),
+            ),
+            video_ready: true,
+            missing_for_video: vec![],
+        }
+    }
+
+    #[test]
+    fn test_quick_video_short_keeps_standard_cfg() {
+        let inv = mock_inv();
+        let mut body = json!({});
+        let up = apply_quick_video_preset_options(
+            body.as_object_mut().unwrap(),
+            "standard",
+            "auto",
+            false,
+            snap_minimax_frames(15.0, 24),
+            false,
+            false,
+            false,
+            false,
+            &inv,
+        )
+        .unwrap();
+        assert!(up.is_none());
+        assert_eq!(body["cfg"], json!(5.0));
+        assert_eq!(body["steps"], json!(25));
+        assert!(body.get("prompt_neg").is_some());
+        let opts: Vec<String> = serde_json::from_value(body["options"].clone()).unwrap();
+        assert!(!opts.iter().any(|o| o.starts_with("window-frames=")));
+    }
+
+    #[test]
+    fn test_quick_video_long_30s_master_vsr_enables_windowing_and_keeps_upscaler() {
+        let inv = mock_inv();
+        let mut body = json!({});
+        let frames = snap_minimax_frames(30.0, 24);
+        assert_eq!(frames, 736);
+        let up = apply_quick_video_preset_options(
+            body.as_object_mut().unwrap(),
+            "master_vsr",
+            "auto",
+            false,
+            frames,
+            false,
+            false,
+            false,
+            true,
+            &inv,
+        )
+        .unwrap();
+        assert_eq!(up.as_deref(), Some("relayvsr"));
+        assert_eq!(body["cfg"], json!(1.0));
+        assert_eq!(body["steps"], json!(8));
+        assert_eq!(body["sampler"], json!("euler"));
+        assert!(body.get("prompt_neg").is_none());
+        let opts: Vec<String> = serde_json::from_value(body["options"].clone()).unwrap();
+        assert!(opts.iter().any(|o| o == "window-frames=124"));
+        assert!(opts.iter().any(|o| o == "window-overlap=22"));
+        assert!(opts.iter().any(|o| o == "keyframe-until=0"));
+        assert!(opts.iter().any(|o| o == "upscaler=relayvsr"));
+        assert!(!opts.iter().any(|o| o.starts_with("spectral=")));
+        assert!(!opts.iter().any(|o| o.starts_with("step-cache=")));
+    }
+
+    #[test]
+    fn test_quick_video_anyflow2_pih3_and_latent_upscale() {
+        let inv = mock_inv();
+        let mut b1 = json!({});
+        apply_quick_video_preset_options(
+            b1.as_object_mut().unwrap(),
+            "turbo_draft",
+            "anyflow2",
+            true,
+            124,
+            false,
+            false,
+            false,
+            false,
+            &inv,
+        )
+        .unwrap();
+        assert_eq!(b1["steps"], json!(4));
+        assert_eq!(b1["sampler"], json!("euler"));
+        let o1: Vec<String> = serde_json::from_value(b1["options"].clone()).unwrap();
+        assert!(o1.iter().any(|o| o == "shift=12/3"));
+        assert!(o1.iter().any(|o| o.contains("anyflow2_h3_t2va")));
+        assert!(o1.iter().any(|o| o.starts_with("latent-upscaler=minimax_h3_latent_upscaler_3d")));
+
+        // Pi-H3 2step short uses dwd-adapter; 30s falls back without dwd-adapter
+        let mut b2 = json!({});
+        apply_quick_video_preset_options(
+            b2.as_object_mut().unwrap(),
+            "turbo_draft",
+            "pih3_2step",
+            false,
+            124,
+            true,
+            false,
+            false,
+            false,
+            &inv,
+        )
+        .unwrap();
+        assert_eq!(b2["steps"], json!(2));
+        let o2: Vec<String> = serde_json::from_value(b2["options"].clone()).unwrap();
+        assert!(o2.iter().any(|o| o.starts_with("dwd-adapter=pi_h3_1_5_2step")));
+        assert!(o2.iter().any(|o| o == "lora=none"));
+
+        let mut b3 = json!({});
+        apply_quick_video_preset_options(
+            b3.as_object_mut().unwrap(),
+            "turbo_draft",
+            "pih3_2step",
+            false,
+            736,
+            true,
+            false,
+            false,
+            false,
+            &inv,
+        )
+        .unwrap();
+        let o3: Vec<String> = serde_json::from_value(b3["options"].clone()).unwrap();
+        assert!(!o3.iter().any(|o| o.starts_with("dwd-adapter=")));
+        assert!(o3.iter().any(|o| o == "window-frames=124"));
+    }
 }

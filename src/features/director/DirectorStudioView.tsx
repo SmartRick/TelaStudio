@@ -124,23 +124,38 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
     }
 
     let dragDepth = 0
+    let internalDomDrag = false
+    const onDragStart = () => {
+      internalDomDrag = true
+    }
+    const onDragEnd = () => {
+      internalDomDrag = false
+      dragDepth = 0
+      setDragHovering(false)
+    }
     const onDragEnter = (e: DragEvent) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return
+      if (internalDomDrag || !e.dataTransfer?.types?.includes('Files')) return
       e.preventDefault()
       dragDepth += 1
       setDragHovering(true)
     }
     const onDragOver = (e: DragEvent) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return
+      if (internalDomDrag || !e.dataTransfer?.types?.includes('Files')) return
       e.preventDefault()
     }
     const onDragLeave = (e: DragEvent) => {
-      if (!e.dataTransfer?.types?.includes('Files')) return
+      if (internalDomDrag || !e.dataTransfer?.types?.includes('Files')) return
       e.preventDefault()
       dragDepth = Math.max(0, dragDepth - 1)
       if (dragDepth === 0) setDragHovering(false)
     }
     const onDrop = (e: DragEvent) => {
+      if (internalDomDrag) {
+        internalDomDrag = false
+        dragDepth = 0
+        setDragHovering(false)
+        return
+      }
       if (!e.dataTransfer?.files?.length) return
       e.preventDefault()
       dragDepth = 0
@@ -152,11 +167,15 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
         })
         .catch((err) => pushToast('error', String(err)))
     }
+    window.addEventListener('dragstart', onDragStart, true)
+    window.addEventListener('dragend', onDragEnd, true)
     window.addEventListener('dragenter', onDragEnter)
     window.addEventListener('dragover', onDragOver)
     window.addEventListener('dragleave', onDragLeave)
     window.addEventListener('drop', onDrop)
     return () => {
+      window.removeEventListener('dragstart', onDragStart, true)
+      window.removeEventListener('dragend', onDragEnd, true)
       window.removeEventListener('dragenter', onDragEnter)
       window.removeEventListener('dragover', onDragOver)
       window.removeEventListener('dragleave', onDragLeave)

@@ -51,6 +51,9 @@ pub struct AppConfig {
     pub ram_budget: String,
     #[serde(default = "default_auto")]
     pub quant_profile: String,
+    /// Video VAE 解码精度："auto" | "int8" | "fp16"（需已安装 minimax_h3_video_vae_fp16.safetensors）
+    #[serde(default = "default_auto")]
+    pub video_vae_precision: String,
     #[serde(default = "default_idle_unload")]
     pub idle_unload_seconds: u32,
     #[serde(default = "default_mirror")]
@@ -84,6 +87,7 @@ impl Default for AppConfig {
             vram_budget: default_auto(),
             ram_budget: default_auto(),
             quant_profile: default_auto(),
+            video_vae_precision: default_auto(),
             idle_unload_seconds: default_idle_unload(),
             download_mirror: default_mirror(),
             plato_key: None,
@@ -429,6 +433,51 @@ impl AppPaths {
         abs.strip_prefix(&self.root_dir)
             .ok()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
+    }
+
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.data_dir.join("uploads")
+    }
+
+    /// 若目标文件位于 WebUI/MCP 上传暂存目录 `data/uploads/` 内，则在导入拷贝完成后立即删除，避免磁盘残留
+    pub fn cleanup_uploaded_temp_file(&self, candidate: &Path) {
+        let uploads = self.uploads_dir();
+        let Ok(uploads_canon) = uploads.canonicalize() else {
+            return;
+        };
+        let Ok(cand_canon) = candidate.canonicalize() else {
+            return;
+        };
+        if cand_canon != uploads_canon && cand_canon.starts_with(&uploads_canon) && cand_canon.is_file() {
+            let _ = fs::remove_file(&cand_canon);
+        }
+    }
+
+    /// 启动时清理超过 `max_age` 的孤儿上传暂存文件
+    pub fn sweep_stale_uploads(&self, max_age: std::time::Duration) -> usize {
+        let uploads = self.uploads_dir();
+        let Ok(rd) = fs::read_dir(&uploads) else {
+            return 0;
+        };
+        let now = std::time::SystemTime::now();
+        let mut removed = 0usize;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let expired = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mt| now.duration_since(mt).ok())
+                .map(|age| age >= max_age)
+                .unwrap_or(false);
+            if expired && fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 }
 

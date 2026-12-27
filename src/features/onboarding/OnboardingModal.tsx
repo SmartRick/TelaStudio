@@ -1,9 +1,10 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { CheckCircle2, Cpu, Download, FolderSync, Sparkles } from 'lucide-react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { telaApi } from '@/shared/lib/telaBridge'
+import { ServerFolderDialog } from '@/components/studio/ServerFolderDialog'
+import { isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 
 export const OnboardingModal: React.FC = () => {
@@ -15,6 +16,7 @@ export const OnboardingModal: React.FC = () => {
   const startEngine = useStudioStore((s) => s.startEngine)
   const pushToast = useStudioStore((s) => s.pushToast)
 
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false)
   const open = Boolean(initialized && config && doctor && !config.onboardingCompleted)
   if (!open || !doctor) return null
 
@@ -33,19 +35,28 @@ export const OnboardingModal: React.FC = () => {
     }
   }
 
-  const handleQuickLink = async () => {
-    const dir = await telaApi.pickFolder('选择本机已有的 ComfyUI models 目录')
-    if (!dir) return
+  const applyLinkedDir = async (dir: string) => {
     await saveConfig({
       comfyuiModelsDir: dir,
       onboardingCompleted: true,
       vramBudget: doctor.recommendation.vramBudget,
       quantProfile: doctor.recommendation.quantProfile
     })
-    pushToast('success', '已关联本机模型目录')
+    pushToast('success', '已关联外部模型目录')
+  }
+
+  const handleQuickLink = async () => {
+    if (!isTauriRuntime()) {
+      setFolderPickerOpen(true)
+      return
+    }
+    const dir = await telaApi.pickFolder('选择本机已有的 ComfyUI models 目录')
+    if (!dir) return
+    await applyLinkedDir(dir)
   }
 
   return (
+    <>
     <Dialog open={open} onOpenChange={(v) => !v && void handleFinish(false)}>
       <DialogContent className="max-w-md">
         <DialogHeader>
@@ -106,5 +117,12 @@ export const OnboardingModal: React.FC = () => {
         )}
       </DialogContent>
     </Dialog>
+    <ServerFolderDialog
+      open={folderPickerOpen}
+      onOpenChange={setFolderPickerOpen}
+      title="关联服务器模型目录"
+      onSelect={(dir) => void applyLinkedDir(dir)}
+    />
+    </>
   )
 }

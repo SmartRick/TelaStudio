@@ -5,6 +5,7 @@ import {
   IconArrowsLeftRight,
   IconChevronDown,
   IconClock,
+  IconDownload,
   IconFileDescription,
   IconFolderOpen,
   IconHistory,
@@ -19,7 +20,6 @@ import {
   IconRefresh,
   IconScissors,
   IconSparkles,
-  IconStar,
   IconTrash,
   IconUpload,
   IconUsers,
@@ -40,8 +40,9 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger
 } from '@/components/ui/menus'
-import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
+  AUTO_WINDOW_THRESHOLD_SEC,
   buildMentionCatalog,
   checkCanInsertMentionForShot,
   createAssetId,
@@ -51,6 +52,8 @@ import {
   getNextSlotIndex,
   getShotActiveRefUsage,
   getShotActiveSlotNumbers,
+  isProjectRelPathReferenced,
+  MAX_SHOT_DURATION_SEC,
   officialTagForAsset,
   snapMinimaxFrames
 } from '@/shared/lib/directorHelpers'
@@ -224,7 +227,10 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
   const customMoreSummary = [
     shot.continuityFromPrev && shotIndex > 0 ? '续拍' : '',
     shot.dubMode ? '无损配音' : '',
-    shot.remakeEnabled ? `换装重制${shot.remakePins.length ? `(${shot.remakePins.length}锚)` : ''}` : '',
+    shot.remakeEnabled
+      ? `${shot.remakeMode === 'edit' ? '视频编辑' : '人物替换'}${shot.remakePins.length ? `(${shot.remakePins.length}锚)` : ''}`
+      : '',
+    shot.controlRelPath ? 'ControlNet' : '',
     shot.refmodId ? '角色卡' : '',
     shot.maskRelPath ? '蒙版' : '',
     shot.loras.length ? `${shot.loras.length} LoRA` : ''
@@ -440,7 +446,23 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
   const handleClearMask = async () => {
     const old = shot.maskRelPath
     updateActiveShot((s) => ({ ...s, maskRelPath: null, facefix: false }))
-    if (old) await telaApi.removeProjectFile(project.id, old).catch(() => {})
+    if (old) {
+      const latest = useStudioStore.getState().activeProject
+      if (!latest || !isProjectRelPathReferenced(latest, old)) {
+        await telaApi.removeProjectFile(project.id, old).catch(() => {})
+      }
+    }
+  }
+
+  const handleClearControl = async () => {
+    const old = shot.controlRelPath
+    updateActiveShot((s) => ({ ...s, controlRelPath: null }))
+    if (old) {
+      const latest = useStudioStore.getState().activeProject
+      if (!latest || !isProjectRelPathReferenced(latest, old)) {
+        await telaApi.removeProjectFile(project.id, old).catch(() => {})
+      }
+    }
   }
 
   const handleDeleteTake = async (take: DirectorShotTake) => {
@@ -491,13 +513,6 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
     } finally {
       setRelaying(false)
     }
-  }
-
-  const handleToggleStar = (takeId: string) => {
-    updateActiveShot((s) => ({
-      ...s,
-      takes: s.takes.map((t) => (t.id === takeId ? { ...t, starred: !t.starred } : t))
-    }))
   }
 
   const handleLockSeed = (seed: number) => {
@@ -862,6 +877,11 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
             <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
               <IconClock className="size-4 text-[var(--studio-accent)]" />
               镜头时长
+              {shot.durationSec > AUTO_WINDOW_THRESHOLD_SEC && (
+                <Badge variant="outline" className="h-5 px-1.5 text-[11px] font-medium">
+                  长镜滑窗
+                </Badge>
+              )}
             </span>
             <span className="font-mono text-xs tabular-nums text-muted-foreground">
               {shot.durationSec.toFixed(1)}s ({alignedFrames}帧 · 约{alignedSeconds}s)
@@ -869,13 +889,13 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
           </div>
           <Slider
             min={1}
-            max={12}
+            max={MAX_SHOT_DURATION_SEC}
             step={0.5}
-            value={[Math.min(12, shot.durationSec)]}
+            value={[Math.min(MAX_SHOT_DURATION_SEC, shot.durationSec)]}
             onValueChange={([v]) => updateActiveShot((s) => ({ ...s, durationSec: v }))}
           />
-          <div className="grid grid-cols-4 gap-1.5">
-            {[3, 5, 8, 10].map((sec) => (
+          <div className="grid grid-cols-5 gap-1.5">
+            {[5, 10, 15, 20, 30].map((sec) => (
               <button
                 key={sec}
                 type="button"
@@ -1034,21 +1054,58 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                     <span className="text-[13.5px] font-medium text-foreground">保留原画面，仅生成配音</span>
                     <Switch
                       checked={shot.dubMode}
-                      onCheckedChange={(checked) => updateActiveShot((s) => ({ ...s, dubMode: checked }))}
+                      onCheckedChange={(checked) =>
+                        updateActiveShot((s) => ({
+                          ...s,
+                          dubMode: checked,
+                          remakeEnabled: checked ? false : s.remakeEnabled
+                        }))
+                      }
                     />
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-[13.5px] font-medium text-foreground">人物换装 / 换人重制</span>
+                    <span className="text-[13.5px] font-medium text-foreground">人物换装 / 视频编辑重制</span>
                     <Switch
                       checked={shot.remakeEnabled}
                       onCheckedChange={(checked) =>
-                        updateActiveShot((s) => ({ ...s, remakeEnabled: checked }))
+                        updateActiveShot((s) => ({
+                          ...s,
+                          remakeEnabled: checked,
+                          dubMode: checked ? false : s.dubMode,
+                          remakeMode: s.remakeMode || 'swap'
+                        }))
                       }
                     />
                   </div>
 
                   {shot.remakeEnabled && (
-                    <div className="flex flex-col gap-2 border-t border-[var(--studio-border)] pt-2.5">
+                    <div className="flex flex-col gap-2.5 border-t border-[var(--studio-border)] pt-2.5">
+                      <div className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--studio-surface)] p-1 text-xs font-medium">
+                        {(
+                          [
+                            { key: 'swap' as const, label: '人物替换 (Swap)' },
+                            { key: 'edit' as const, label: '视频编辑 (Edit)' }
+                          ] as const
+                        ).map((opt) => {
+                          const active = (shot.remakeMode || 'swap') === opt.key
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => updateActiveShot((s) => ({ ...s, remakeMode: opt.key }))}
+                              className={cn(
+                                'rounded-md py-1 transition cursor-pointer',
+                                active
+                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                  : 'text-muted-foreground hover:text-foreground'
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+
                       <div className="flex items-center justify-between text-xs">
                         <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
                           <IconPin className="size-4 text-[var(--studio-accent)]" />
@@ -1078,7 +1135,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                             <Input
                               type="number"
                               min={0}
-                              max={515}
+                              max={736}
                               value={pin.frame}
                               onChange={(e) =>
                                 updateActiveShot((s) => ({
@@ -1174,8 +1231,104 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                 </div>
               )}
 
-              {/* 本镜附加 LoRA */}
-              {doctor && doctor.inventory.loras.length > 0 && (
+              {/* ControlNet-Union v2 结构控制（深度 / 线稿 / 姿态图或视频，≤15s INT8/BF16） */}
+              {doctor?.inventory.hasControlnet && (
+                <div className="flex flex-col gap-2.5 rounded-xl bg-[var(--studio-surface-2)]/55 px-3.5 py-3">
+                  <div className="flex items-center justify-between text-[13px]">
+                    <span className="font-medium text-foreground">结构控制 (ControlNet)</span>
+                    <div className="flex items-center gap-2">
+                      {shot.controlRelPath ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleClearControl()}
+                          className="text-xs text-muted-foreground hover:text-rose-500 cursor-pointer"
+                        >
+                          清除
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const files = await telaApi.pickMediaFiles('image', false)
+                              if (!files[0]) return
+                              try {
+                                const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
+                                updateActiveShot((s) => ({
+                                  ...s,
+                                  controlRelPath: res.media.relPath,
+                                  controlStrength: s.controlStrength ?? 0.85
+                                }))
+                              } catch (err) {
+                                pushToast('error', String(err))
+                              }
+                            }}
+                            className="text-xs font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                          >
+                            选控制图
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const files = await telaApi.pickMediaFiles('video', false)
+                              if (!files[0]) return
+                              try {
+                                const res = await telaApi.importProjectMedia(project.id, files[0], 'video')
+                                updateActiveShot((s) => ({
+                                  ...s,
+                                  controlRelPath: res.media.relPath,
+                                  controlStrength: s.controlStrength ?? 0.85
+                                }))
+                              } catch (err) {
+                                pushToast('error', String(err))
+                              }
+                            }}
+                            className="text-xs font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                          >
+                            选控制视频
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {shot.controlRelPath && (
+                    <>
+                      <div className="truncate rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
+                        {shot.controlRelPath.split('/').pop()}
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex justify-between text-xs text-muted-foreground">
+                          <span>控制强度</span>
+                          <span className="font-mono tabular-nums text-foreground">
+                            {(shot.controlStrength ?? 0.85).toFixed(2)}
+                          </span>
+                        </div>
+                        <Slider
+                          min={0.1}
+                          max={1.5}
+                          step={0.05}
+                          value={[shot.controlStrength ?? 0.85]}
+                          onValueChange={([v]) => updateActiveShot((s) => ({ ...s, controlStrength: v }))}
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* 本镜附加风格 LoRA（自动过滤 DWD / CodecOPSD / TaoMate 专用适配器） */}
+              {(() => {
+                const styleLoras = (doctor?.inventory.loras || []).filter((n) => {
+                  const low = n.toLowerCase()
+                  return (
+                    !low.includes('dwd_adapter') &&
+                    !low.includes('pi_h3') &&
+                    !low.includes('codecopsd') &&
+                    !low.includes('taomate_refvsr')
+                  )
+                })
+                if (styleLoras.length === 0) return null
+                return (
                 <div className="flex flex-col gap-2">
                   <div className="flex items-center justify-between text-[13px] text-muted-foreground">
                     <span className="inline-flex items-center gap-1.5">
@@ -1189,7 +1342,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           ...s,
                           loras: [
                             ...s.loras,
-                            { name: doctor.inventory.loras[0], strength: 0.8, mode: 'fold', active: true }
+                            { name: styleLoras[0], strength: 0.8, mode: 'fold', active: true }
                           ]
                         }))
                       }
@@ -1219,7 +1372,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                         </SelectTrigger>
                         <SelectContent>
                           <SelectGroup>
-                            {doctor.inventory.loras.map((name) => (
+                            {styleLoras.map((name) => (
                               <SelectItem key={name} value={name}>
                                 {name}
                               </SelectItem>
@@ -1258,7 +1411,8 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                     </div>
                   ))}
                 </div>
-              )}
+                )
+              })()}
             </div>
           )}
         </div>
@@ -1339,16 +1493,6 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                       </div>
                       <button
                         type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          handleToggleStar(take.id)
-                        }}
-                        className="absolute left-1.5 top-1.5 flex size-6 items-center justify-center rounded-full bg-black/65 text-amber-400 cursor-pointer"
-                      >
-                        <IconStar className={cn('size-3.5', take.starred ? 'fill-current' : 'text-white/75')} />
-                      </button>
-                      <button
-                        type="button"
                         title="删除此版本"
                         onClick={(e) => {
                           e.stopPropagation()
@@ -1376,14 +1520,14 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                         固定此版本种子 ({take.seed})
                       </ContextMenuItem>
                     )}
-                    <ContextMenuItem onClick={() => handleToggleStar(take.id)}>
-                      <IconStar className="text-amber-500" />
-                      {take.starred ? '取消收藏' : '标记收藏'}
-                    </ContextMenuItem>
                     <ContextMenuSeparator />
                     <ContextMenuItem onClick={() => void telaApi.revealProjectFile(take.relPath).catch(() => {})}>
-                      <IconFolderOpen className="text-muted-foreground" />
-                      在文件夹中定位成片
+                      {isTauriRuntime() ? (
+                        <IconFolderOpen className="text-muted-foreground" />
+                      ) : (
+                        <IconDownload className="text-muted-foreground" />
+                      )}
+                      {isTauriRuntime() ? '在文件夹中定位成片' : '下载此版本成片'}
                     </ContextMenuItem>
                     <ContextMenuItem variant="destructive" onClick={() => void handleDeleteTake(take)}>
                       <IconTrash />

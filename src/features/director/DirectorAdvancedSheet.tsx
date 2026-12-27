@@ -46,7 +46,18 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
 
   if (!project) return null
   const pipe = project.pipeline
-  const diffusionModels = doctor?.inventory.diffusionModels || []
+  const inv = doctor?.inventory
+  // 过滤掉仅生图模型（Ideogram / H3-Image）和专用 Viggle Remake 权重，防止用户误选为视频主模型
+  const diffusionModels = (inv?.diffusionModels || []).filter((m) => {
+    const low = m.toLowerCase()
+    return (
+      !low.includes('ideogram') &&
+      !low.includes('h3_image') &&
+      !low.includes('h3-image') &&
+      !low.includes('viggle_remake') &&
+      !low.includes('viggle-remake')
+    )
+  })
   const currentSampler = VALID_SAMPLERS.has(pipe.sampler) ? pipe.sampler : 'euler'
 
   const patchPipe = (patch: Partial<typeof pipe>) => {
@@ -194,21 +205,53 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
                 />
               </div>
               {pipe.useTurboLora && (
-                <div className="flex flex-col gap-1 pt-1">
-                  <div className="flex justify-between text-xs text-muted-foreground">
-                    <span>加速权重强度</span>
-                    <span className="font-mono tabular-nums text-foreground">
-                      {pipe.turboStrength.toFixed(2)}
-                    </span>
+                <>
+                  <label className="flex flex-col gap-1 pt-1">
+                    <span className="text-xs text-muted-foreground">极速加速引擎</span>
+                    <Select
+                      value={pipe.turboEngine || 'auto'}
+                      onValueChange={(v) =>
+                        patchPipe({ turboEngine: v as NonNullable<typeof pipe.turboEngine> })
+                      }
+                    >
+                      <SelectTrigger className="h-8.5 text-[13px]">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="auto">默认推荐（Pika 6步 / FL2V 8步）</SelectItem>
+                          <SelectItem value="anyflow2" disabled={Boolean(inv && !inv.hasAnyflow2)}>
+                            AnyFlow 2.0 · 4 步极速{inv && !inv.hasAnyflow2 ? '（未安装）' : ''}
+                          </SelectItem>
+                          <SelectItem value="pih3_4step" disabled={Boolean(inv && !inv.hasPih34step)}>
+                            π-H3 1.5 · 4 步 DWD（≤15s）{inv && !inv.hasPih34step ? '（未安装）' : ''}
+                          </SelectItem>
+                          <SelectItem value="pih3_2step" disabled={Boolean(inv && !inv.hasPih32step)}>
+                            π-H3 1.5 · 2 步 DWD（≤15s）{inv && !inv.hasPih32step ? '（未安装）' : ''}
+                          </SelectItem>
+                          <SelectItem value="fasth3" disabled={Boolean(inv && !inv.hasFasth3)}>
+                            FastH3 OmniRef · 8 步一体化{inv && !inv.hasFasth3 ? '（未安装）' : ''}
+                          </SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </label>
+                  <div className="flex flex-col gap-1 pt-1">
+                    <div className="flex justify-between text-xs text-muted-foreground">
+                      <span>加速权重强度</span>
+                      <span className="font-mono tabular-nums text-foreground">
+                        {pipe.turboStrength.toFixed(2)}
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.4}
+                      max={1.5}
+                      step={0.05}
+                      value={[pipe.turboStrength]}
+                      onValueChange={([v]) => patchPipe({ turboStrength: v })}
+                    />
                   </div>
-                  <Slider
-                    min={0.4}
-                    max={1.5}
-                    step={0.05}
-                    value={[pipe.turboStrength]}
-                    onValueChange={([v]) => patchPipe({ turboStrength: v })}
-                  />
-                </div>
+                </>
               )}
             </div>
 
@@ -251,7 +294,7 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
             </label>
 
             <label className="flex flex-col gap-1.5">
-              <span className="text-[13px] font-medium text-foreground">出片后自动 2x 超清放大</span>
+              <span className="text-[13px] font-medium text-foreground">出片后自动超清放大</span>
               <Select
                 value={pipe.upscaler}
                 onValueChange={(v) => patchPipe({ upscaler: v as typeof pipe.upscaler })}
@@ -262,16 +305,57 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
                 <SelectContent>
                   <SelectGroup>
                     <SelectItem value="none">不放大</SelectItem>
-                    <SelectItem value="relayvsr" disabled={Boolean(doctor && !doctor.inventory.hasRelayvsr)}>
-                      RelayVSR 极速 2x 超清{doctor && !doctor.inventory.hasRelayvsr ? '（未安装）' : ''}
+                    <SelectItem value="relayvsr" disabled={Boolean(inv && !inv.hasRelayvsr)}>
+                      RelayVSR 极速 2x 超清{inv && !inv.hasRelayvsr ? '（未安装）' : ''}
                     </SelectItem>
-                    <SelectItem value="seedvr2" disabled={Boolean(doctor && !doctor.inventory.hasSeedvr2)}>
-                      SeedVR2 电影级 2x 超清{doctor && !doctor.inventory.hasSeedvr2 ? '（未安装）' : ''}
+                    <SelectItem value="relayvsr-x4" disabled={Boolean(inv && !inv.hasRelayvsrX4)}>
+                      RelayVSR 极速 4x 超清{inv && !inv.hasRelayvsrX4 ? '（未安装）' : ''}
+                    </SelectItem>
+                    <SelectItem value="seedvr2" disabled={Boolean(inv && !inv.hasSeedvr23b && !inv.hasSeedvr2)}>
+                      SeedVR2 3B 质感 2x 超清{inv && !inv.hasSeedvr23b && !inv.hasSeedvr2 ? '（未安装）' : ''}
+                    </SelectItem>
+                    <SelectItem value="seedvr2-7b" disabled={Boolean(inv && !inv.hasSeedvr27b)}>
+                      SeedVR2 7B Sharp 旗舰 2x 超清{inv && !inv.hasSeedvr27b ? '（未安装）' : ''}
                     </SelectItem>
                   </SelectGroup>
                 </SelectContent>
               </Select>
             </label>
+
+            {inv?.hasLatentUpscaler3d && (
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[13px] font-medium text-foreground">潜空间 3D 2x 精修</span>
+                <Select
+                  value={pipe.latentUpscaler || 'none'}
+                  onValueChange={(v) =>
+                    patchPipe({ latentUpscaler: v as NonNullable<typeof pipe.latentUpscaler> })
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="none">关闭</SelectItem>
+                      <SelectItem value="h3_3d">H3 Latent 3D 2x（两阶段潜空间精修）</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </label>
+            )}
+
+            {inv?.hasCodecopsd && (
+              <div className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] px-3.5 py-2.5">
+                <div>
+                  <div className="text-[13.5px] font-medium text-foreground">视频参考加速 (CodecOPSD)</div>
+                  <div className="text-xs text-muted-foreground">使用参考视频时压缩视觉词元提速</div>
+                </div>
+                <Switch
+                  checked={Boolean(pipe.codecOpsd)}
+                  onCheckedChange={(checked) => patchPipe({ codecOpsd: checked })}
+                />
+              </div>
+            )}
           </div>
 
           {/* 底部左：主模型指定 */}
@@ -339,7 +423,7 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
                 <Input
                   type="number"
                   min={0}
-                  max={240}
+                  max={362}
                   value={pipe.windowFrames}
                   onChange={(e) => patchPipe({ windowFrames: Math.max(0, Number(e.target.value) || 0) })}
                   className="tabular-nums"
@@ -358,7 +442,7 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
               </label>
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              仅在生成超过 12 秒的超长连续镜时调整，默认填 0 由引擎自动优化分段（滑窗时自动使用 CFG=1.0）。
+              单镜超过 15 秒自动开启滑窗分段（最长支持 30 秒），填 0 由系统默认管理。
             </p>
           </div>
         </div>

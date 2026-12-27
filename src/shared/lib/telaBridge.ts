@@ -5,6 +5,7 @@ import { openUrl as tauriOpenUrl } from '@tauri-apps/plugin-opener'
 import type {
   AppConfig,
   BootstrapInfo,
+  CleanupCachesResult,
   DetectShotsResponse,
   DirectorProject,
   DirectorProjectSummary,
@@ -27,6 +28,10 @@ import type {
   QuickImageRequest,
   QuickOutputItem,
   QuickVideoRequest,
+  ServerDirListing,
+  StorageDiagnostics,
+  WebAuthStatus,
+  WebRuntimeState,
   WorkshopImageRequest,
   WorkshopImageResponse
 } from '@/shared/types/director'
@@ -62,7 +67,30 @@ export function buildDownloadUrl(path: string | null | undefined): string {
   return `${mediaBaseUrl}/api/download?token=${encodeURIComponent(mediaToken)}&path=${encodeURIComponent(norm)}`
 }
 
-function triggerBrowserDownload(path: string) {
+/** 将服务端返回的绝对或相对成片路径转为可在线播放的 /media URL */
+export function buildMediaUrlFromExportPath(
+  path: string | null | undefined,
+  rootDir?: string | null
+): string {
+  if (!path) return ''
+  const norm = path.trim().replace(/\\/g, '/')
+  if (norm.startsWith('outputs/') || norm.startsWith('projects/')) {
+    return buildMediaUrl(norm)
+  }
+  if (rootDir) {
+    const cleanRoot = rootDir.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    if (norm.startsWith(`${cleanRoot}/`)) {
+      return buildMediaUrl(norm.slice(cleanRoot.length + 1))
+    }
+  }
+  const idx = norm.indexOf('/outputs/')
+  if (idx >= 0) return buildMediaUrl(norm.slice(idx + 1))
+  const pidx = norm.indexOf('/projects/')
+  if (pidx >= 0) return buildMediaUrl(norm.slice(pidx + 1))
+  return ''
+}
+
+export function triggerBrowserDownload(path: string) {
   const url = buildDownloadUrl(path)
   if (!url) return
   const a = document.createElement('a')
@@ -74,12 +102,141 @@ function triggerBrowserDownload(path: string) {
   document.body.removeChild(a)
 }
 
+/** 跨 HTTPS / HTTP 剪贴板写入（无 HTTPS 安全上下文时自动降级为 textarea + execCommand） */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.left = '-9999px'
+    ta.style.top = '0'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+// 耗时可能超过反向代理 60 秒超时的长任务，WebUI 模式自动走异步任务队列（202 + SSE/轮询），杜绝 504
+const LONG_RUNNING_WEB_CMDS = new Set([
+  'run_director_shot',
+  'run_director_batch',
+  'upscale_shot_take',
+  'generate_workshop_image',
+  'export_project_movie',
+  'export_project_pack',
+  'import_project_pack',
+  'create_refmod',
+  'quick_run_video',
+  'quick_run_image',
+  'quick_upscale_video',
+  'download_model_pack',
+  'download_model_file',
+  'detect_video_scenes'
+])
+
+interface WebTaskStatusPayload {
+  taskId: string
+  cmd?: string
+  status: 'running' | 'succeeded' | 'failed'
+  result?: unknown
+  error?: string
+}
+
+function notifyAuthRequiredIfNeeded(resp: Response, parsed: unknown) {
+  if (
+    resp.status === 401 &&
+    parsed &&
+    typeof parsed === 'object' &&
+    'code' in parsed &&
+    (parsed as { code?: unknown }).code === 'AUTH_REQUIRED'
+  ) {
+    window.dispatchEvent(new CustomEvent('tela-auth-required'))
+  }
+}
+
+async function awaitWebAsyncTask<T>(taskId: string): Promise<T> {
+  ensureSseConnected()
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    let unlisten: UnlistenFn | null = null
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+
+    const finish = (ok: boolean, val: unknown) => {
+      if (settled) return
+      settled = true
+      if (pollTimer) clearInterval(pollTimer)
+      if (unlisten) unlisten()
+      if (ok) resolve(val as T)
+      else reject(new Error(typeof val === 'string' && val ? val : '任务执行失败'))
+    }
+
+    const handleTaskPayload = (p: WebTaskStatusPayload) => {
+      if (!p || p.taskId !== taskId) return
+      if (p.status === 'succeeded') {
+        finish(true, p.result ?? null)
+      } else if (p.status === 'failed') {
+        finish(false, p.error || '任务执行失败')
+      }
+    }
+
+    const pollOnce = async () => {
+      if (settled) return
+      try {
+        const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          credentials: 'same-origin'
+        })
+        if (resp.status === 404) {
+          finish(false, '后台任务状态已丢失，请刷新页面查看结果')
+          return
+        }
+        if (!resp.ok) return
+        const data = (await resp.json()) as WebTaskStatusPayload
+        handleTaskPayload(data)
+      } catch {
+        // transient network hiccup; keep polling until next tick
+      }
+    }
+
+    void subscribeEvent<WebTaskStatusPayload>('tela://web-task-done', handleTaskPayload).then(
+      (fn) => {
+        if (settled) fn()
+        else unlisten = fn
+      }
+    )
+
+    // 立即小延迟后首轮兜底查询，防止极快任务在 SSE 订阅前已结束
+    setTimeout(() => void pollOnce(), 350)
+    pollTimer = setInterval(() => void pollOnce(), 2500)
+  })
+}
+
 async function rpcInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (isTauriRuntime()) {
     return tauriInvoke<T>(cmd, args)
   }
-  const resp = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
+  const useAsync = LONG_RUNNING_WEB_CMDS.has(cmd)
+  const url = useAsync
+    ? `/api/invoke/${encodeURIComponent(cmd)}?async=1`
+    : `/api/invoke/${encodeURIComponent(cmd)}`
+  const resp = await fetch(url, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(args ?? {})
   })
@@ -92,14 +249,27 @@ async function rpcInvoke<T>(cmd: string, args?: Record<string, unknown>): Promis
       parsed = text
     }
   }
+  notifyAuthRequiredIfNeeded(resp, parsed)
   if (!resp.ok) {
     const msg =
-      parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+      parsed &&
+      typeof parsed === 'object' &&
+      'error' in parsed &&
+      typeof (parsed as { error?: unknown }).error === 'string'
         ? (parsed as { error: string }).error
         : typeof parsed === 'string' && parsed.trim()
           ? parsed
           : `请求失败 (${resp.status})`
     throw new Error(msg)
+  }
+  if (
+    resp.status === 202 &&
+    parsed &&
+    typeof parsed === 'object' &&
+    'taskId' in parsed &&
+    typeof (parsed as { taskId?: unknown }).taskId === 'string'
+  ) {
+    return awaitWebAsyncTask<T>((parsed as { taskId: string }).taskId)
   }
   return parsed as T
 }
@@ -132,6 +302,13 @@ function ensureSseConnected() {
   sharedEventSource = es
 }
 
+export function resetSseConnection() {
+  if (sharedEventSource) {
+    sharedEventSource.close()
+    sharedEventSource = null
+  }
+}
+
 async function subscribeEvent<T>(eventName: string, cb: (payload: T) => void): Promise<UnlistenFn> {
   if (isTauriRuntime()) {
     return tauriListen<T>(eventName, (e) => cb(e.payload))
@@ -158,9 +335,15 @@ export async function uploadBrowserFiles(files: FileList | File[]): Promise<stri
   }
   const resp = await fetch('/api/upload', {
     method: 'POST',
+    credentials: 'same-origin',
     body: form
   })
-  const data = (await resp.json().catch(() => ({}))) as { paths?: string[]; error?: string }
+  const data = (await resp.json().catch(() => ({}))) as {
+    paths?: string[]
+    error?: string
+    code?: string
+  }
+  notifyAuthRequiredIfNeeded(resp, data)
   if (!resp.ok) {
     throw new Error(data.error || `上传文件失败 (${resp.status})`)
   }
@@ -207,6 +390,45 @@ function pickAndUploadBrowserFiles(accept: string, multiple: boolean): Promise<s
 }
 
 export const telaApi = {
+  getWebAuthStatus: async (): Promise<WebAuthStatus> => {
+    if (isTauriRuntime()) {
+      return { authRequired: false, authenticated: true }
+    }
+    const resp = await fetch('/api/auth/status', { credentials: 'same-origin' })
+    if (!resp.ok) return { authRequired: false, authenticated: true }
+    return (await resp.json()) as WebAuthStatus
+  },
+
+  webAuthLogin: async (password: string): Promise<void> => {
+    const resp = await fetch('/api/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password })
+    })
+    const data = (await resp.json().catch(() => ({}))) as { error?: string }
+    if (!resp.ok) {
+      throw new Error(data.error || '登录失败')
+    }
+    resetSseConnection()
+  },
+
+  webAuthLogout: async (): Promise<void> => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
+    resetSseConnection()
+  },
+
+  getWebRuntimeState: async (): Promise<WebRuntimeState | null> => {
+    if (isTauriRuntime()) return null
+    try {
+      const resp = await fetch('/api/runtime-state', { credentials: 'same-origin' })
+      if (!resp.ok) return null
+      return (await resp.json()) as WebRuntimeState
+    } catch {
+      return null
+    }
+  },
+
   getBootstrapInfo: () => rpcInvoke<BootstrapInfo>('get_bootstrap_info'),
   runDoctor: () => rpcInvoke<DoctorReport>('run_doctor'),
   getConfig: () => rpcInvoke<AppConfig>('get_config'),
@@ -330,6 +552,11 @@ export const telaApi = {
   cancelModelDownload: (packId: string) => rpcInvoke<void>('cancel_model_download', { packId }),
   deleteModelFile: (destRel: string) => rpcInvoke<void>('delete_model_file', { destRel }),
   getModelsStorageSummary: () => rpcInvoke<ModelsStorageSummary>('get_models_storage_summary'),
+  getStorageDiagnostics: () => rpcInvoke<StorageDiagnostics>('get_storage_diagnostics'),
+  cleanupTempCaches: (stopEngineFirst = false) =>
+    rpcInvoke<CleanupCachesResult>('cleanup_temp_caches', { stopEngineFirst }),
+  browseServerDir: (path?: string) =>
+    rpcInvoke<ServerDirListing>('browse_server_dir', { path: path || null }),
   readLicenseNotices: () => rpcInvoke<LicenseBundle>('read_license_notices'),
   openExternalUrl: async (url: string) => {
     if (isTauriRuntime()) {
@@ -431,8 +658,8 @@ export const telaApi = {
     if (!isTauriRuntime()) {
       if (/\.(mp4|mov|webm|png|jpg|jpeg|webp|wav|mp3|zip)$/i.test(path.trim())) {
         triggerBrowserDownload(path)
-      } else if (navigator.clipboard) {
-        await navigator.clipboard.writeText(path).catch(() => {})
+      } else {
+        await copyTextToClipboard(path)
       }
       return
     }
@@ -442,8 +669,8 @@ export const telaApi = {
     if (!isTauriRuntime()) {
       if (/\.(mp4|mov|webm|png|jpg|jpeg|webp|wav|mp3|zip)$/i.test(path.trim())) {
         triggerBrowserDownload(path)
-      } else if (navigator.clipboard) {
-        await navigator.clipboard.writeText(path).catch(() => {})
+      } else {
+        await copyTextToClipboard(path)
       }
       return
     }

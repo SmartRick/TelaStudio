@@ -18,9 +18,9 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["src/*"],
-      "@pixlab-studio": ["../pixlab-studio-ui/src/index.ts"],
-      "@pixlab-studio/*": ["../pixlab-studio-ui/src/*"]
+      "@pixlab-studio": ["packages/studio-ui/src/index.ts"],
+      "@pixlab-studio/*": ["packages/studio-ui/src/*"]
     }
   },
-  "include": ["src", "../pixlab-studio-ui/src"]
+  "include": ["src", "packages/studio-ui/src"]
 }

@@ -39,7 +39,7 @@ import { Separator } from '@/components/ui/primitives'
 import { VramGaugePill } from '@/components/studio/VramGaugePill'
 import { WindowControls } from '@/components/studio/WindowControls'
 import { ExportMovieDialog } from '@/features/director/ExportMovieDialog'
-import { telaApi } from '@/shared/lib/telaBridge'
+import { isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
   ASPECT_RATIO_OPTIONS,
   computeCanvasDimensions,
@@ -245,10 +245,12 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
               <FolderArchive className="text-muted-foreground" />
               备份为工程包 (.zip)
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => void telaApi.openProjectFolder(project.id)}>
-              <FolderOpen className="text-muted-foreground" />
-              打开项目文件夹
-            </DropdownMenuItem>
+            {isTauriRuntime() && (
+              <DropdownMenuItem onClick={() => void telaApi.openProjectFolder(project.id)}>
+                <FolderOpen className="text-muted-foreground" />
+                打开项目文件夹
+              </DropdownMenuItem>
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuItem onClick={() => setShortcutsOpen(true)}>
               <Keyboard className="text-muted-foreground" />

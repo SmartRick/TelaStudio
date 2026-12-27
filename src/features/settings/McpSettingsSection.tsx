@@ -14,7 +14,7 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/primitives'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/controls'
-import { telaApi } from '@/shared/lib/telaBridge'
+import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type { McpAccessMode, McpStatus } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
@@ -41,6 +41,22 @@ export const McpSettingsSection: React.FC = () => {
     void refresh()
   }, [refresh])
 
+  const isCloudMcp = !isTauriRuntime() || status?.transportMode === 'cloud_embedded'
+
+  const resolvedMcpUrl = useMemo(() => {
+    const raw = status?.url?.trim()
+    if (raw) {
+      if (raw.startsWith('/') && typeof window !== 'undefined') {
+        return `${window.location.origin}${raw}`
+      }
+      return raw
+    }
+    if (!isTauriRuntime() && typeof window !== 'undefined') {
+      return `${window.location.origin}/mcp`
+    }
+    return 'http://127.0.0.1:39528/mcp'
+  }, [status?.url])
+
   const httpConfigJson = useMemo(
     () =>
       JSON.stringify(
@@ -48,7 +64,7 @@ export const McpSettingsSection: React.FC = () => {
           mcpServers: {
             'tela-studio': {
               type: 'http',
-              url: status?.url || 'http://127.0.0.1:39528/mcp',
+              url: resolvedMcpUrl,
               headers: {
                 Authorization: `Bearer ${status?.token || ''}`
               }
@@ -58,13 +74,13 @@ export const McpSettingsSection: React.FC = () => {
         null,
         2
       ),
-    [status?.url, status?.token]
+    [resolvedMcpUrl, status?.token]
   )
 
   const stdioBridgeCmd = useMemo(
     () =>
-      `npx -y mcp-remote ${status?.url || 'http://127.0.0.1:39528/mcp'} --header "Authorization: Bearer ${status?.token || ''}"`,
-    [status?.url, status?.token]
+      `npx -y mcp-remote ${resolvedMcpUrl} --header "Authorization: Bearer ${status?.token || ''}"`,
+    [resolvedMcpUrl, status?.token]
   )
 
   const handleToggleEnabled = async (next: boolean) => {
@@ -132,7 +148,11 @@ export const McpSettingsSection: React.FC = () => {
   }
 
   const handleCopy = (key: string, text: string) => {
-    void navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) {
+        pushToast('error', '复制失败，请手动选中复制')
+        return
+      }
       setCopiedKey(key)
       pushToast('success', '已复制到剪贴板')
       setTimeout(() => {
@@ -176,9 +196,14 @@ export const McpSettingsSection: React.FC = () => {
           {/* 访问权限档位 */}
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <div className="text-[14.5px] font-semibold text-foreground">工具访问权限</div>
+              <div className="flex items-center gap-2 text-[14.5px] font-semibold text-foreground">
+                <span>工具访问权限</span>
+                {isCloudMcp && <Badge variant="accent">云端同端口 /mcp</Badge>}
+              </div>
               <div className="mt-0.5 text-xs text-muted-foreground">
-                仅监听本机回环 127.0.0.1；切换权限即时生效，无需重启服务
+                {isCloudMcp
+                  ? '已挂载至当前 WebUI 同源 /mcp 端点，支持 Bearer Token 远程调用与 mediaUrl 远程素材拉取；切换权限即时生效'
+                  : '仅监听本机回环 127.0.0.1；切换权限即时生效，无需重启服务'}
               </div>
             </div>
             <Select
@@ -208,26 +233,28 @@ export const McpSettingsSection: React.FC = () => {
             </Select>
           </div>
 
-          {/* 监听端口 */}
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="text-[14.5px] font-semibold text-foreground">本地监听端口</div>
-              <div className="mt-0.5 text-xs text-muted-foreground">
-                默认 39528（与像素图图 39527 错开），修改后自动重启生效
+          {/* 监听端口（仅桌面独立回环模式显示） */}
+          {!isCloudMcp && (
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-[14.5px] font-semibold text-foreground">本地监听端口</div>
+                <div className="mt-0.5 text-xs text-muted-foreground">
+                  默认 39528（与像素图图 39527 错开），修改后自动重启生效
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <Input
+                  value={portDraft}
+                  inputMode="numeric"
+                  onChange={(e) => setPortDraft(e.target.value.replace(/[^\d]/g, '').slice(0, 5))}
+                  className="w-28 font-mono tabular-nums"
+                />
+                <Button variant="secondary" size="sm" disabled={busy} onClick={() => void handleApplyPort()}>
+                  应用
+                </Button>
               </div>
             </div>
-            <div className="flex items-center gap-2">
-              <Input
-                value={portDraft}
-                inputMode="numeric"
-                onChange={(e) => setPortDraft(e.target.value.replace(/[^\d]/g, '').slice(0, 5))}
-                className="w-28 font-mono tabular-nums"
-              />
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => void handleApplyPort()}>
-                应用
-              </Button>
-            </div>
-          </div>
+          )}
 
           {/* Bearer 访问令牌 */}
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -308,7 +335,7 @@ export const McpSettingsSection: React.FC = () => {
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {[
                 { title: '系统与模型配置', desc: '显卡/显存体检、模型套餐查询、读写显存预算与量化、启停/释放显存/取消任务' },
-                { title: '快速创作工作坊', desc: '快速生视频（文生/首尾帧/全能参考）、静帧生图与修图、2x 超清、一键转工程' },
+                { title: '快速创作工作坊', desc: '视频创作（文生/首尾帧/全能参考）、图片创作与编辑、视频超清、一键转工程' },
                 { title: '生成历史与资源库', desc: '全来源生成历史检索与详情查询、全客户端媒体资源库浏览、清理管理' },
                 { title: '视觉审片与媒体处理', desc: '多模态抽帧审片、视频截帧、音轨提取、智能镜头切点检测、RefMod 角色卡' },
                 { title: '导演台全链路编排', desc: '工程增删改复制、共享资产池、分镜轨道、Take 版本、多轨配音、预检渲染与混音导出' }

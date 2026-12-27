@@ -12,7 +12,9 @@ import {
   createEmptyShot,
   createShotId,
   getActiveShotTake,
+  getShotTimelineDuration,
   isProjectRelPathReferenced,
+  MAX_SHOT_DURATION_SEC,
   parseScriptToShots,
   SHOT_MODE_OPTIONS
 } from '@/shared/lib/directorHelpers'
@@ -67,17 +69,17 @@ export const DirectorTimelineDock: React.FC<Props> = ({
         SHOT_MODE_OPTIONS.find((m) => m.value === shot.mode)?.short || shot.mode
       const effAudio = shot.audioOverride ? shot.audioMode : project.canvas.audioMode
 
+      const hasTake = Boolean(take)
       return {
         id: shot.id,
         title: shot.title,
         prompt: shot.prompt,
-        durationSec: shot.durationSec,
+        durationSec: getShotTimelineDuration(shot),
         modeLabel,
         thumbUrl,
         selectedForRun: shot.selectedForRun,
-        hasTake: Boolean(take),
+        hasTake,
         takesCount: shot.takes.length,
-        starred: Boolean(take?.starred),
         hasActiveLora: shot.loras.some((l) => l.active),
         sourceRangeLabel:
           (shot.mode === 'v2v' || shot.mode === 'rv2v') &&
@@ -90,10 +92,12 @@ export const DirectorTimelineDock: React.FC<Props> = ({
         continuityOverlap: shot.continuityOverlap,
         isRunning,
         runningProgress: live?.progress ?? 0,
+        isMediaLoading: shot.id === activeShotId && Boolean(playback.isBuffering),
+        durationResizable: !hasTake,
         canDownloadTake: false
       }
     })
-  }, [project, liveJobs])
+  }, [project, liveJobs, activeShotId, playback.isBuffering])
 
   const libraryAudios = useMemo(
     () =>
@@ -154,7 +158,8 @@ export const DirectorTimelineDock: React.FC<Props> = ({
     const idx = project.shots.findIndex((s) => s.id === targetId)
     if (idx < 0) return
     const shot = project.shots[idx]
-    if (shot.durationSec < 2) {
+    const totalDur = getShotTimelineDuration(shot)
+    if (totalDur < 2) {
       pushToast('info', '当前分镜时长过短，无法继续拆分')
       return
     }
@@ -162,19 +167,19 @@ export const DirectorTimelineDock: React.FC<Props> = ({
     if (playheadSec !== undefined) {
       let acc = 0
       for (let i = 0; i < idx; i++) {
-        acc += Math.max(0.5, Number(project.shots[i].durationSec) || 5)
+        acc += getShotTimelineDuration(project.shots[i])
       }
       const derived = playheadSec - acc
-      if (derived >= 0.5 && derived <= shot.durationSec - 0.5) {
+      if (derived >= 0.5 && derived <= totalDur - 0.5) {
         localCur = derived
       }
     }
     const splitAt =
-      localCur >= 1 && localCur <= shot.durationSec - 1
+      localCur >= 1 && localCur <= totalDur - 1
         ? Math.round(localCur * 2) / 2
-        : Math.round((shot.durationSec / 2) * 2) / 2
+        : Math.round((totalDur / 2) * 2) / 2
     const durA = Math.max(1, splitAt)
-    const durB = Math.max(1, Number((shot.durationSec - durA).toFixed(1)))
+    const durB = Math.max(1, Number((totalDur - durA).toFixed(1)))
 
     const second: DirectorShot = {
       ...shot,
@@ -454,6 +459,7 @@ export const DirectorTimelineDock: React.FC<Props> = ({
           shots: p.shots.map((s) => (s.id === shotId ? { ...s, durationSec: nextDur } : s))
         }))
       }
+      getMaxShotDuration={() => MAX_SHOT_DURATION_SEC}
       onToggleShotRunSelect={(shotId, checked) =>
         updateProject((p) => ({
           ...p,

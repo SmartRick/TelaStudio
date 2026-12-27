@@ -117,7 +117,8 @@ export const QUALITY_PRESETS: Array<{
       turboStrength: 0,
       spectralMode: 'on',
       stepCache: 'liteca',
-      upscaler: 'relayvsr'
+      upscaler: 'relayvsr',
+      latentUpscaler: 'none'
     }
   }
 ]
@@ -155,13 +156,18 @@ export const PROJECT_TEMPLATES: Array<{
   { key: 'blank', label: '空白视频工程', desc: '单镜自由起步，按需混搭所有模式' }
 ]
 
+/** 单镜头支持的最大时长（秒），对应 24fps 下 736 帧（30.67s，17k+5 对齐） */
+export const MAX_SHOT_DURATION_SEC = 30
+/** 超过 15 秒后自动开启滑窗长镜（恒定显存） */
+export const AUTO_WINDOW_THRESHOLD_SEC = 15
+
 /** MiniMax-H3 官方 17k + 5 帧对齐 */
 export function snapMinimaxFrames(durationSec: number, fps = 24): number {
-  const sec = Math.max(0.5, Math.min(20, Number(durationSec) || 5))
+  const sec = Math.max(0.5, Math.min(MAX_SHOT_DURATION_SEC, Number(durationSec) || 5))
   const rate = Math.max(1, Number(fps) || 24)
   const n = Math.max(5, Math.round(sec * rate))
   const rem = (5 + 17 - (n % 17)) % 17
-  return Math.min(515, n + rem)
+  return Math.min(736, n + rem)
 }
 
 export function framesToSeconds(frames: number, fps = 24): number {
@@ -287,6 +293,7 @@ export function isProjectRelPathReferenced(project: DirectorProject, relPath: st
       eq(s.startFrame?.relPath) ||
       eq(s.endFrame?.relPath) ||
       eq(s.maskRelPath) ||
+      eq(s.controlRelPath) ||
       s.refs.some((a) => eq(a.relPath)) ||
       s.refVideos.some((a) => eq(a.relPath)) ||
       s.refAudios.some((a) => eq(a.relPath)) ||
@@ -317,7 +324,12 @@ export function createEmptyShot(index: number, mode: DirectorShotMode = 'r2v', p
     sourceStartSec: null,
     sourceEndSec: null,
     remakeEnabled: false,
+    remakeMode: 'swap',
     remakePins: [],
+    controlRelPath: null,
+    controlStrength: 0.85,
+    controlStart: 0,
+    controlEnd: 1,
     continuityFromPrev: index > 1,
     continuityOverlap: 21,
     continuityRedraw: 0.1,
@@ -346,6 +358,20 @@ export function getActiveShotTake(shot: DirectorShot | null | undefined): Direct
     if (matched) return matched
   }
   return shot.takes[0] || null
+}
+
+/**
+ * 计算分镜在时间轴上的实际占位时长：
+ * - 尚未生成过成片（无 activeTake）：跟随右侧预期时长 shot.durationSec 实时变化；
+ * - 已经生成过成片（有 activeTake）：按当前激活成片的实际长度展示。
+ */
+export function getShotTimelineDuration(shot: DirectorShot | null | undefined): number {
+  if (!shot) return 5
+  const activeTake = getActiveShotTake(shot)
+  if (activeTake && Number.isFinite(activeTake.durationSec) && (activeTake.durationSec as number) >= 0.4) {
+    return Number(activeTake.durationSec)
+  }
+  return Math.max(0.4, Number(shot.durationSec) || 5)
 }
 
 export function officialTagForAsset(kind: DirectorAssetKind, slotNumber: number): string {

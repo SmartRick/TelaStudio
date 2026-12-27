@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import {
   IconBolt,
   IconBox,
+  IconCopy,
   IconCpu,
   IconFolderOpen,
   IconHistory,
@@ -23,7 +24,7 @@ import { GenerationHistoryView } from '@/features/history/GenerationHistoryView'
 import { ModelCenterView } from '@/features/models/ModelCenterView'
 import { SettingsView } from '@/features/settings/SettingsView'
 import { AboutView } from '@/features/about/AboutView'
-import { telaApi } from '@/shared/lib/telaBridge'
+import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore, type HomeSection } from '@/stores/useStudioStore'
 import type { ThemeMode } from '@/hooks/useTheme'
 import { cn } from '@/lib/utils'
@@ -52,6 +53,8 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
   const engine = useStudioStore((s) => s.engine)
   const paths = useStudioStore((s) => s.paths)
   const importProjectPackAndOpen = useStudioStore((s) => s.importProjectPackAndOpen)
+  const pushToast = useStudioStore((s) => s.pushToast)
+  const isDesktop = isTauriRuntime()
 
   const [createOpen, setCreateOpen] = useState(false)
   const [createTpl, setCreateTpl] = useState<string | undefined>(undefined)
@@ -211,7 +214,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-2 min-w-0 text-[13px] font-semibold text-foreground">
                 <IconCpu className="size-4.5 shrink-0 text-[var(--studio-accent)]" />
-                <span className="truncate">{doctor?.gpuName || '本机显卡'}</span>
+                <span className="truncate">{doctor?.gpuName || (isDesktop ? '本机显卡' : '云端 GPU')}</span>
               </span>
               <Badge
                 variant={
@@ -249,11 +252,22 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
               paths?.outputsDir && (
                 <button
                   type="button"
-                  onClick={() => void telaApi.openLocalPath(paths.outputsDir)}
+                  onClick={() => {
+                    if (isDesktop) {
+                      void telaApi.openLocalPath(paths.outputsDir)
+                    } else {
+                      void copyTextToClipboard(paths.outputsDir).then((ok) =>
+                        pushToast(
+                          ok ? 'success' : 'error',
+                          ok ? `已复制输出目录：${paths.outputsDir}` : '复制失败'
+                        )
+                      )
+                    }
+                  }}
                   className="mt-0.5 flex items-center justify-center gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] py-2 text-xs font-medium text-muted-foreground transition hover:text-foreground cursor-pointer"
                 >
-                  <IconFolderOpen className="size-4" />
-                  打开成片输出目录
+                  {isDesktop ? <IconFolderOpen className="size-4" /> : <IconCopy className="size-4" />}
+                  {isDesktop ? '打开成片输出目录' : '复制输出目录路径'}
                 </button>
               )
             )}

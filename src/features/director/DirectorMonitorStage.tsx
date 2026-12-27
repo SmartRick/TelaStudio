@@ -59,7 +59,9 @@ import {
   createEmptyShot,
   formatTimecode,
   getActiveShotTake,
-  getNextSlotIndex
+  getNextSlotIndex,
+  getShotTimelineDuration,
+  MAX_SHOT_DURATION_SEC
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import { cn } from '@/lib/utils'
@@ -69,6 +71,7 @@ export interface DirectorPlaybackState {
   mode: 'program' | 'source'
   playScope: 'movie'
   isPlaying: boolean
+  isBuffering?: boolean
   loopEnabled: boolean
   muted: boolean
   volume: number
@@ -168,6 +171,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
 
     const [mode, setMode] = useState<'program' | 'source'>('program')
     const [isPlaying, setIsPlaying] = useState(false)
+    const [isVideoLoading, setIsVideoLoading] = useState(false)
     const [loopEnabled, setLoopEnabled] = useState(true)
     const [muted, setMuted] = useState(false)
     const [volume, setVolume] = useState(1.0)
@@ -260,7 +264,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       const list: Array<{ id: string; start: number; duration: number; index: number }> = []
       let acc = 0
       ;(project?.shots || []).forEach((s, index) => {
-        const dur = Math.max(0.4, Number(s.durationSec) || 5)
+        const dur = getShotTimelineDuration(s)
         map[s.id] = { start: acc, duration: dur, index }
         list.push({ id: s.id, start: acc, duration: dur, index })
         acc += dur
@@ -311,7 +315,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
 
     const fps = Math.max(1, project?.canvas.fps || 24)
     const activeShotStart = shot ? shotOffsets.map[shot.id]?.start || 0 : 0
-    const activeShotDur = shot ? shotOffsets.map[shot.id]?.duration || shot.durationSec || 5 : 5
+    const activeShotDur = shot ? shotOffsets.map[shot.id]?.duration || getShotTimelineDuration(shot) : 5
     const audioTracks = project?.audioTracks || []
     const videoTrackMuted = Boolean(project?.videoTrackMuted)
     const videoTrackVolume = Math.max(0, Math.min(2, project?.videoTrackVolume ?? 1))
@@ -368,6 +372,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         mode,
         playScope: 'movie',
         isPlaying,
+        isBuffering: isVideoLoading,
         loopEnabled,
         muted,
         volume,
@@ -379,6 +384,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     }, [
       mode,
       isPlaying,
+      isVideoLoading,
       loopEnabled,
       muted,
       volume,
@@ -442,6 +448,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         pendingSwapSlotRef.current = null
         activeSlotRef.current = targetSlot
         setActiveSlot(targetSlot)
+        setIsVideoLoading(false)
 
         if (oldEl) {
           oldEl.pause()
@@ -479,6 +486,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
 
       if (!programVideoUrl) {
         pendingSwapSlotRef.current = null
+        setIsVideoLoading(false)
         videoRefA.current?.pause()
         videoRefB.current?.pause()
         return
@@ -494,6 +502,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         pendingSwapSlotRef.current = null
         const el = getSlotVideoEl(curSlot)
         if (el) {
+          setIsVideoLoading(el.readyState < 2)
           const apply = () => {
             el.currentTime = wantTime
             if (wantAutoPlayNextRef.current) {
@@ -515,6 +524,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           commitSwapToSlot(otherSlot)
         } else {
           pendingSwapSlotRef.current = otherSlot
+          setIsVideoLoading(true)
         }
         return
       }
@@ -522,6 +532,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       // 情况 3：全新 URL -> 装入备槽等待首帧就绪后自动翻面
       pendingSwapSeekSecRef.current = wantTime
       pendingSwapSlotRef.current = otherSlot
+      setIsVideoLoading(true)
       const nextUrls: [string, string] = [urls[0], urls[1]]
       nextUrls[otherSlot] = programVideoUrl
       slotUrlsRef.current = nextUrls
@@ -908,6 +919,31 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const handleSlotReady = (slot: 0 | 1) => {
       if (pendingSwapSlotRef.current === slot) {
         commitSwapToSlot(slot)
+        return
+      }
+      if (slot === activeSlotRef.current && pendingSwapSlotRef.current === null) {
+        setIsVideoLoading(false)
+      }
+    }
+
+    const handleSlotWaiting = (slot: 0 | 1) => {
+      if (slot === activeSlotRef.current && pendingSwapSlotRef.current === null && slotUrlsRef.current[slot]) {
+        setIsVideoLoading(true)
+      }
+    }
+
+    const handleSlotPlaying = (slot: 0 | 1) => {
+      if (slot === activeSlotRef.current && pendingSwapSlotRef.current === null) {
+        setIsVideoLoading(false)
+      }
+    }
+
+    const handleSlotError = (slot: 0 | 1) => {
+      if (slot === pendingSwapSlotRef.current) {
+        pendingSwapSlotRef.current = null
+        setIsVideoLoading(false)
+      } else if (slot === activeSlotRef.current) {
+        setIsVideoLoading(false)
       }
     }
 
@@ -1053,7 +1089,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       const segDur = sourceClip.durationSec / count
       const generated = Array.from({ length: count }, (_, i) => ({
         ...createEmptyShot(i + 1, 'v2v', ''),
-        durationSec: Math.max(1, Math.min(12, Number(segDur.toFixed(1)))),
+        durationSec: Math.max(1, Math.min(MAX_SHOT_DURATION_SEC, Number(segDur.toFixed(1)))),
         sourceStartSec: Number((i * segDur).toFixed(2)),
         sourceEndSec: Number(((i + 1) * segDur).toFixed(2)),
         continuityFromPrev: false
@@ -1070,14 +1106,17 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       const cut = Math.max(0.5, Math.min(sourceClip.durationSec - 0.5, sourceTimeSecRef.current))
       const s1 = {
         ...createEmptyShot(1, 'v2v', ''),
-        durationSec: Math.max(1, Math.min(12, Number(cut.toFixed(1)))),
+        durationSec: Math.max(1, Math.min(MAX_SHOT_DURATION_SEC, Number(cut.toFixed(1)))),
         sourceStartSec: 0,
         sourceEndSec: Number(cut.toFixed(2)),
         continuityFromPrev: false
       }
       const s2 = {
         ...createEmptyShot(2, 'v2v', ''),
-        durationSec: Math.max(1, Math.min(12, Number((sourceClip.durationSec - cut).toFixed(1)))),
+        durationSec: Math.max(
+          1,
+          Math.min(MAX_SHOT_DURATION_SEC, Number((sourceClip.durationSec - cut).toFixed(1)))
+        ),
         sourceStartSec: Number(cut.toFixed(2)),
         sourceEndSec: Number(sourceClip.durationSec.toFixed(2)),
         continuityFromPrev: false
@@ -1099,7 +1138,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         }
         const generated = res.segments.map((seg, i) => ({
           ...createEmptyShot(i + 1, 'v2v', ''),
-          durationSec: Math.max(1, Math.min(12, Number(seg.durationSec.toFixed(1)))),
+          durationSec: Math.max(1, Math.min(MAX_SHOT_DURATION_SEC, Number(seg.durationSec.toFixed(1)))),
           sourceStartSec: seg.startSec,
           sourceEndSec: seg.endSec,
           continuityFromPrev: false
@@ -1329,18 +1368,57 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                   </Tooltip>
                 )}
 
-                {activeTake && doctor?.inventory.hasRelayvsr && mode === 'program' && (
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    disabled={Boolean(isRendering)}
-                    className="shrink-0 whitespace-nowrap rounded-full"
-                    onClick={() => void upscaleTake(shot.id, activeTake.id, 'relayvsr')}
-                  >
-                    <IconSparkles className="text-[var(--studio-accent)]" />
-                    <span>2x 超清</span>
-                  </Button>
-                )}
+                {activeTake &&
+                  mode === 'program' &&
+                  (doctor?.inventory.hasRelayvsr ||
+                    doctor?.inventory.hasRelayvsrX4 ||
+                    doctor?.inventory.hasSeedvr2 ||
+                    doctor?.inventory.hasSeedvr23b ||
+                    doctor?.inventory.hasSeedvr27b) && (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={Boolean(isRendering)}
+                          className="shrink-0 whitespace-nowrap rounded-full"
+                        >
+                          <IconSparkles className="text-[var(--studio-accent)]" />
+                          <span>超清放大</span>
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="w-48">
+                        {doctor?.inventory.hasRelayvsr && (
+                          <DropdownMenuItem
+                            onClick={() => void upscaleTake(shot.id, activeTake.id, 'relayvsr')}
+                          >
+                            RelayVSR 极速 2x
+                          </DropdownMenuItem>
+                        )}
+                        {doctor?.inventory.hasRelayvsrX4 && (
+                          <DropdownMenuItem
+                            onClick={() => void upscaleTake(shot.id, activeTake.id, 'relayvsr-x4')}
+                          >
+                            RelayVSR 极速 4x
+                          </DropdownMenuItem>
+                        )}
+                        {(doctor?.inventory.hasSeedvr23b || doctor?.inventory.hasSeedvr2) && (
+                          <DropdownMenuItem
+                            onClick={() => void upscaleTake(shot.id, activeTake.id, 'seedvr2')}
+                          >
+                            SeedVR2 3B 质感 2x
+                          </DropdownMenuItem>
+                        )}
+                        {doctor?.inventory.hasSeedvr27b && (
+                          <DropdownMenuItem
+                            onClick={() => void upscaleTake(shot.id, activeTake.id, 'seedvr2-7b')}
+                          >
+                            SeedVR2 7B Sharp 2x
+                          </DropdownMenuItem>
+                        )}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  )}
 
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -1403,14 +1481,45 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                       <IconBrush className={cn(shot.maskRelPath && 'text-rose-500')} />
                       {shot.maskRelPath ? '编辑局部重绘蒙版' : '绘制局部重绘蒙版'}
                     </DropdownMenuItem>
-                    {activeTake && doctor?.inventory.hasRelayvsr && mode === 'program' && (
-                      <DropdownMenuItem
-                        disabled={Boolean(isRendering)}
-                        onClick={() => void upscaleTake(shot.id, activeTake.id, 'relayvsr')}
-                      >
-                        <IconSparkles className="text-[var(--studio-accent)]" />
-                        RelayVSR 2x 超清放大
-                      </DropdownMenuItem>
+                    {activeTake && mode === 'program' && (
+                      <>
+                        {doctor?.inventory.hasRelayvsr && (
+                          <DropdownMenuItem
+                            disabled={Boolean(isRendering)}
+                            onClick={() => void upscaleTake(shot.id, activeTake.id, 'relayvsr')}
+                          >
+                            <IconSparkles className="text-[var(--studio-accent)]" />
+                            RelayVSR 2x 超清
+                          </DropdownMenuItem>
+                        )}
+                        {doctor?.inventory.hasRelayvsrX4 && (
+                          <DropdownMenuItem
+                            disabled={Boolean(isRendering)}
+                            onClick={() => void upscaleTake(shot.id, activeTake.id, 'relayvsr-x4')}
+                          >
+                            <IconSparkles className="text-[var(--studio-accent)]" />
+                            RelayVSR 4x 超清
+                          </DropdownMenuItem>
+                        )}
+                        {(doctor?.inventory.hasSeedvr23b || doctor?.inventory.hasSeedvr2) && (
+                          <DropdownMenuItem
+                            disabled={Boolean(isRendering)}
+                            onClick={() => void upscaleTake(shot.id, activeTake.id, 'seedvr2')}
+                          >
+                            <IconSparkles className="text-[var(--studio-accent)]" />
+                            SeedVR2 3B 超清
+                          </DropdownMenuItem>
+                        )}
+                        {doctor?.inventory.hasSeedvr27b && (
+                          <DropdownMenuItem
+                            disabled={Boolean(isRendering)}
+                            onClick={() => void upscaleTake(shot.id, activeTake.id, 'seedvr2-7b')}
+                          >
+                            <IconSparkles className="text-[var(--studio-accent)]" />
+                            SeedVR2 7B Sharp 超清
+                          </DropdownMenuItem>
+                        )}
+                      </>
                     )}
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -1587,6 +1696,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                   activeSlot={activeSlot}
                   muted={muted || videoTrackMuted}
                   isPlaying={isPlaying}
+                  isLoading={isVideoLoading}
                   isFullscreen={isFullscreen}
                   guideMode={guideMode}
                   onSlotLoadedMetadata={handleSlotLoadedMetadata}
@@ -1606,6 +1716,9 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                       flushPendingVideoSeek(slot === 0 ? videoRefA.current : videoRefB.current, false)
                     }
                   }}
+                  onSlotWaiting={handleSlotWaiting}
+                  onSlotPlaying={handleSlotPlaying}
+                  onSlotError={handleSlotError}
                   onVideoClick={() => {
                     if (zoomFactor <= 1) togglePlay()
                   }}

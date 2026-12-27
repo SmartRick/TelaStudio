@@ -46,11 +46,29 @@ pub struct ModelInventory {
     #[serde(default)]
     pub has_viggle_remake: bool,
     #[serde(default)]
+    pub has_viggle_remake_swap: bool,
+    #[serde(default)]
+    pub has_viggle_remake_edit: bool,
+    #[serde(default)]
     pub has_fasth3: bool,
     #[serde(default)]
     pub has_controlnet: bool,
     #[serde(default)]
     pub has_pih3: bool,
+    #[serde(default)]
+    pub has_pih3_4step: bool,
+    #[serde(default)]
+    pub has_pih3_2step: bool,
+    #[serde(default)]
+    pub has_anyflow2: bool,
+    #[serde(default)]
+    pub has_codecopsd: bool,
+    #[serde(default)]
+    pub has_latent_upscaler_3d: bool,
+    #[serde(default)]
+    pub has_taomate_refvsr: bool,
+    #[serde(default)]
+    pub has_video_vae_fp16: bool,
     pub has_text_encoder: bool,
     pub has_video_vae: bool,
     pub has_audio_vae: bool,
@@ -66,8 +84,32 @@ pub struct ModelInventory {
     pub has_seedvr2_7b: bool,
     pub default_ref2va: Option<String>,
     pub default_fl2va: Option<String>,
+    #[serde(default)]
+    pub default_fasth3: Option<String>,
+    #[serde(default)]
+    pub default_viggle_swap: Option<String>,
+    #[serde(default)]
+    pub default_viggle_edit: Option<String>,
+    #[serde(default)]
+    pub default_controlnet: Option<String>,
+    #[serde(default)]
+    pub default_h3_image: Option<String>,
+    #[serde(default)]
+    pub default_ideogram: Option<String>,
     pub default_ref2va_turbo: Option<String>,
     pub default_fl2va_turbo: Option<String>,
+    #[serde(default)]
+    pub default_anyflow2_ref2va: Option<String>,
+    #[serde(default)]
+    pub default_anyflow2_t2va: Option<String>,
+    #[serde(default)]
+    pub default_pih3_4step: Option<String>,
+    #[serde(default)]
+    pub default_pih3_2step: Option<String>,
+    #[serde(default)]
+    pub default_codecopsd: Option<String>,
+    #[serde(default)]
+    pub default_latent_upscaler_3d: Option<String>,
     pub video_ready: bool,
     pub missing_for_video: Vec<String>,
 }
@@ -268,8 +310,16 @@ fn compute_recommendation(
     if !gpu_ok {
         warnings.push("未检测到可用的 NVIDIA CUDA 显卡，请确认已安装最新 NVIDIA 显卡驱动。".to_string());
     }
-    if driver_ver > 0 && runtime_ver > 0 && driver_ver < runtime_ver {
+    let same_cuda_major = driver_ver / 1000 == runtime_ver / 1000;
+    if driver_ver > 0
+        && runtime_ver > 0
+        && driver_ver < runtime_ver
+        && (!(gpu_ok && kernel_ok) || !same_cuda_major)
+    {
+        #[cfg(windows)]
         warnings.push("当前显卡驱动版本偏低，请更新至最新 NVIDIA Game Ready / Studio 驱动。".to_string());
+        #[cfg(not(windows))]
+        warnings.push("当前显卡驱动版本偏低，请升级宿主机 NVIDIA 驱动或切换更高版本 GPU 镜像。".to_string());
     }
     if gpu_ok && !kernel_ok {
         supported = false;
@@ -385,25 +435,56 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         &diffusion_models,
         &["fl2va", "minimax_h3_fl2va", "minimax-h3-fl2va"],
     );
-    let has_h3_image = diffusion_models
-        .iter()
-        .any(|m| m.to_lowercase().contains("minimax_h3_image") || m.to_lowercase().contains("h3-image"));
-    let has_ideogram = diffusion_models
-        .iter()
-        .any(|m| m.to_lowercase().contains("ideogram_4.6") || m.to_lowercase().contains("ideogram-4.6"));
-    let has_viggle_remake = diffusion_models
-        .iter()
-        .any(|m| m.to_lowercase().contains("viggle_remake") || m.to_lowercase().contains("viggle-remake"));
-    let has_fasth3 = diffusion_models
-        .iter()
-        .any(|m| m.to_lowercase().contains("fasth3"));
-    let has_controlnet = model_patches
-        .iter()
-        .any(|m| m.to_lowercase().contains("controlnet"));
-    let has_pih3 = loras
+    let default_fasth3 = pick_best(&diffusion_models, &["fasth3_omniref", "fasth3"]);
+    let default_viggle_swap = pick_best(&diffusion_models, &["viggle_remake_swap", "viggle-remake-swap"]);
+    let default_viggle_edit = pick_best(&diffusion_models, &["viggle_remake_edit", "viggle-remake-edit"]);
+    let default_h3_image = pick_best(
+        &diffusion_models,
+        &["minimax_h3_image", "minimax-h3-image", "h3-image"],
+    );
+    let default_ideogram = pick_best(&diffusion_models, &["ideogram_4.6", "ideogram-4.6"]);
+    let default_controlnet = pick_best(&model_patches, &["controlnet"]);
+
+    let has_h3_image = default_h3_image.is_some();
+    let has_ideogram = default_ideogram.is_some();
+    let has_viggle_remake_swap = default_viggle_swap.is_some();
+    let has_viggle_remake_edit = default_viggle_edit.is_some();
+    let has_viggle_remake = has_viggle_remake_swap
+        || has_viggle_remake_edit
+        || diffusion_models
+            .iter()
+            .any(|m| m.to_lowercase().contains("viggle_remake") || m.to_lowercase().contains("viggle-remake"));
+    let has_fasth3 = default_fasth3.is_some();
+    let has_controlnet = default_controlnet.is_some();
+
+    let all_adapters: Vec<String> = loras
         .iter()
         .chain(diffusion_models.iter())
-        .any(|m| m.to_lowercase().contains("pi_h3"));
+        .cloned()
+        .collect();
+    let default_pih3_4step = pick_best(&all_adapters, &["pi_h3_1_5_4step", "pi_h3_4step"]);
+    let default_pih3_2step = pick_best(&all_adapters, &["pi_h3_1_5_2step", "pi_h3_2step"]);
+    let has_pih3_4step = default_pih3_4step.is_some();
+    let has_pih3_2step = default_pih3_2step.is_some();
+    let has_pih3 = has_pih3_4step
+        || has_pih3_2step
+        || all_adapters.iter().any(|m| m.to_lowercase().contains("pi_h3"));
+
+    let default_anyflow2_ref2va = pick_best(&loras, &["anyflow2_h3_ref2va", "anyflow2-h3-ref2va"]);
+    let default_anyflow2_t2va = pick_best(&loras, &["anyflow2_h3_t2va", "anyflow2-h3-t2va"]);
+    let has_anyflow2 = default_anyflow2_ref2va.is_some() || default_anyflow2_t2va.is_some();
+
+    let default_codecopsd = pick_best(&loras, &["codecopsd_minimax_h3", "codecopsd"]);
+    let has_codecopsd = default_codecopsd.is_some();
+
+    let default_latent_upscaler_3d = pick_best(&upscalers, &["minimax_h3_latent_upscaler_3d", "latent_upscaler_3d"]);
+    let has_latent_upscaler_3d = default_latent_upscaler_3d.is_some();
+    let has_taomate_refvsr = upscalers
+        .iter()
+        .any(|m| m.to_ascii_lowercase().contains("taomate_refvsr"))
+        && loras
+            .iter()
+            .any(|m| m.to_ascii_lowercase().contains("taomate_refvsr"));
 
     let has_text_encoder = text_encoders
         .iter()
@@ -411,6 +492,9 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
     let has_video_vae = vaes
         .iter()
         .any(|m| m.to_lowercase().contains("minimax_h3_video_vae") && m.to_lowercase().contains("int8"));
+    let has_video_vae_fp16 = vaes
+        .iter()
+        .any(|m| m.to_lowercase().contains("minimax_h3_video_vae") && m.to_lowercase().contains("fp16"));
     let has_video_vae_any = vaes
         .iter()
         .any(|m| m.to_lowercase().contains("minimax_h3_video_vae"));
@@ -504,9 +588,18 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         has_h3_image,
         has_ideogram,
         has_viggle_remake,
+        has_viggle_remake_swap,
+        has_viggle_remake_edit,
         has_fasth3,
         has_controlnet,
         has_pih3,
+        has_pih3_4step,
+        has_pih3_2step,
+        has_anyflow2,
+        has_codecopsd,
+        has_latent_upscaler_3d,
+        has_taomate_refvsr,
+        has_video_vae_fp16,
         has_text_encoder,
         has_video_vae: has_video_vae_any,
         has_audio_vae,
@@ -519,8 +612,20 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         has_seedvr2_7b,
         default_ref2va,
         default_fl2va,
+        default_fasth3,
+        default_viggle_swap,
+        default_viggle_edit,
+        default_controlnet,
+        default_h3_image,
+        default_ideogram,
         default_ref2va_turbo,
         default_fl2va_turbo,
+        default_anyflow2_ref2va,
+        default_anyflow2_t2va,
+        default_pih3_4step,
+        default_pih3_2step,
+        default_codecopsd,
+        default_latent_upscaler_3d,
         video_ready,
         missing_for_video: missing,
     }
@@ -664,15 +769,80 @@ pub fn validate_upscaler_ready(inv: &ModelInventory, upscaler: &str) -> AppResul
     Ok(spec.to_string())
 }
 
+/// 判断 loras/ 内的特殊适配器（DWD / CodecOPSD / TaoMate），避免被误当普通 :fold 风格 LoRA 挂载
+pub fn is_special_non_style_lora(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("dwd_adapter")
+        || low.contains("pi_h3")
+        || low.contains("codecopsd")
+        || low.contains("taomate_refvsr")
+}
+
+/// 为静帧生图 / 修图解析可用的已安装主模型（支持用户显式指定 "auto" | "h3_image" | "ideogram" 或具体文件名）
+pub fn resolve_image_model(
+    inv: &ModelInventory,
+    requested: Option<&str>,
+    is_edit: bool,
+) -> Option<String> {
+    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let low = raw.to_ascii_lowercase();
+        if low != "auto" {
+            if low == "ideogram" || low.contains("ideogram") {
+                if let Some(m) = inv
+                    .default_ideogram
+                    .clone()
+                    .or_else(|| pick_best(&inv.diffusion_models, &["ideogram_4.6", "ideogram-4.6"]))
+                {
+                    return Some(m);
+                }
+            } else if low == "h3_image" || low == "h3-image" || low.contains("h3_image") {
+                if let Some(m) = inv.default_h3_image.clone().or_else(|| {
+                    pick_best(
+                        &inv.diffusion_models,
+                        &["minimax_h3_image", "minimax-h3-image", "h3-image"],
+                    )
+                }) {
+                    return Some(m);
+                }
+            } else if let Some(exact) = inv
+                .diffusion_models
+                .iter()
+                .find(|m| m.eq_ignore_ascii_case(raw))
+            {
+                return Some(exact.clone());
+            } else {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    pick_best_image_model(inv, is_edit)
+}
+
 /// 为静帧生图 / 修图解析可用的已安装主模型（确保 CLI 回退时必传 `--checkpoint`，绝不回落到不存在的 default.txt）
 pub fn pick_best_image_model(inv: &ModelInventory, is_edit: bool) -> Option<String> {
     if is_edit {
-        if let Some(ideo) = pick_best(&inv.diffusion_models, &["ideogram_4.6", "ideogram-4.6"]) {
+        if let Some(ideo) = inv
+            .default_ideogram
+            .clone()
+            .or_else(|| pick_best(&inv.diffusion_models, &["ideogram_4.6", "ideogram-4.6"]))
+        {
             return Some(ideo);
         }
     }
-    if let Some(h3_img) = pick_best(&inv.diffusion_models, &["minimax_h3_image", "minimax-h3-image", "h3-image"]) {
+    if let Some(h3_img) = inv.default_h3_image.clone().or_else(|| {
+        pick_best(
+            &inv.diffusion_models,
+            &["minimax_h3_image", "minimax-h3-image", "h3-image"],
+        )
+    }) {
         return Some(h3_img);
+    }
+    if let Some(ideo) = inv
+        .default_ideogram
+        .clone()
+        .or_else(|| pick_best(&inv.diffusion_models, &["ideogram_4.6", "ideogram-4.6"]))
+    {
+        return Some(ideo);
     }
     inv.default_ref2va
         .clone()
@@ -697,9 +867,18 @@ mod tests {
             has_h3_image: false,
             has_ideogram: false,
             has_viggle_remake: false,
+            has_viggle_remake_swap: false,
+            has_viggle_remake_edit: false,
             has_fasth3: false,
             has_controlnet: false,
             has_pih3: false,
+            has_pih3_4step: false,
+            has_pih3_2step: false,
+            has_anyflow2: false,
+            has_codecopsd: false,
+            has_latent_upscaler_3d: false,
+            has_taomate_refvsr: false,
+            has_video_vae_fp16: false,
             has_text_encoder: false,
             has_video_vae: false,
             has_audio_vae: false,
@@ -712,8 +891,20 @@ mod tests {
             has_seedvr2_7b: false,
             default_ref2va: None,
             default_fl2va: None,
+            default_fasth3: None,
+            default_viggle_swap: None,
+            default_viggle_edit: None,
+            default_controlnet: None,
+            default_h3_image: None,
+            default_ideogram: None,
             default_ref2va_turbo: None,
             default_fl2va_turbo: None,
+            default_anyflow2_ref2va: None,
+            default_anyflow2_t2va: None,
+            default_pih3_4step: None,
+            default_pih3_2step: None,
+            default_codecopsd: None,
+            default_latent_upscaler_3d: None,
             video_ready: false,
             missing_for_video: vec![],
         }
@@ -766,5 +957,53 @@ mod tests {
             pick_best_image_model(&inv, true).as_deref(),
             Some("ideogram_4.6_int8_convrot.safetensors")
         );
+    }
+
+    #[test]
+    fn test_compute_recommendation_allows_same_cuda_major_minor_compat() {
+        // CUDA 13.3 宿主机驱动 + CUDA 13.4 运行时，kernel_image_ok = true 时不应误报驱动偏低
+        let rec = compute_recommendation(
+            "RTX 4090",
+            89,
+            true,
+            true,
+            "",
+            13030,
+            13040,
+            24109,
+            49152,
+            true,
+        );
+        assert!(rec.warnings.is_empty(), "unexpected warnings: {:?}", rec.warnings);
+
+        // 跨大版本（CUDA 12.x 驱动运行 CUDA 13.4）必须给出警告
+        let old_major = compute_recommendation(
+            "RTX 4090",
+            89,
+            true,
+            true,
+            "",
+            12080,
+            13040,
+            24109,
+            49152,
+            true,
+        );
+        assert!(old_major.warnings.iter().any(|w| w.contains("驱动版本偏低")));
+
+        // 同大版本但内核校验未通过时仍应警告
+        let bad_kernel = compute_recommendation(
+            "RTX 4090",
+            89,
+            true,
+            false,
+            "ptx mismatch",
+            13030,
+            13040,
+            24109,
+            49152,
+            true,
+        );
+        assert!(bad_kernel.warnings.iter().any(|w| w.contains("驱动版本偏低")));
     }
 }

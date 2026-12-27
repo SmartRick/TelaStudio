@@ -20,9 +20,10 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/controls'
 import { McpSettingsSection } from '@/features/settings/McpSettingsSection'
-import { telaApi } from '@/shared/lib/telaBridge'
+import { formatBytes } from '@/shared/lib/directorHelpers'
+import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
-import type { LicenseBundle } from '@/shared/types/director'
+import type { LicenseBundle, StorageDiagnostics } from '@/shared/types/director'
 import type { ThemeMode } from '@/hooks/useTheme'
 import { cn } from '@/lib/utils'
 
@@ -76,23 +77,38 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
   const [vramBudget, setVramBudget] = useState(config?.vramBudget || 'auto')
   const [ramBudget, setRamBudget] = useState(config?.ramBudget || 'auto')
   const [quantProfile, setQuantProfile] = useState(config?.quantProfile || 'auto')
+  const [videoVaePrecision, setVideoVaePrecision] = useState(config?.videoVaePrecision || 'auto')
   const [idleUnload, setIdleUnload] = useState(String(config?.idleUnloadSeconds ?? 300))
   const [saving, setSaving] = useState(false)
   const [licenses, setLicenses] = useState<LicenseBundle | null>(null)
   const [licenseTab, setLicenseTab] = useState<'tela' | 'third'>('tela')
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [storageDiag, setStorageDiag] = useState<StorageDiagnostics | null>(null)
+  const [cleaningCache, setCleaningCache] = useState(false)
+  const isDesktop = isTauriRuntime()
+
+  const refreshStorageDiag = async () => {
+    try {
+      const diag = await telaApi.getStorageDiagnostics()
+      setStorageDiag(diag)
+    } catch {
+      // ignore
+    }
+  }
 
   useEffect(() => {
     if (config) {
       setVramBudget(config.vramBudget)
       setRamBudget(config.ramBudget)
       setQuantProfile(config.quantProfile)
+      setVideoVaePrecision(config.videoVaePrecision || 'auto')
       setIdleUnload(String(config.idleUnloadSeconds))
     }
   }, [config])
 
   useEffect(() => {
     void telaApi.readLicenseNotices().then(setLicenses).catch(() => {})
+    void refreshStorageDiag()
   }, [])
 
   // 左侧菜单仅作锚点跳转，滚动右侧内容时自动同步高亮
@@ -136,6 +152,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
       (vramBudget !== config.vramBudget ||
         ramBudget !== config.ramBudget ||
         quantProfile !== config.quantProfile ||
+        videoVaePrecision !== (config.videoVaePrecision || 'auto') ||
         String(config.idleUnloadSeconds) !== idleUnload)
   )
 
@@ -144,19 +161,25 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
     setVramBudget(config.vramBudget)
     setRamBudget(config.ramBudget)
     setQuantProfile(config.quantProfile)
+    setVideoVaePrecision(config.videoVaePrecision || 'auto')
     setIdleUnload(String(config.idleUnloadSeconds))
   }
 
   const handleApplyAndRestart = async () => {
     setSaving(true)
     try {
-      await saveConfig({
-        vramBudget,
-        ramBudget,
-        quantProfile,
-        idleUnloadSeconds: Number(idleUnload) || 0
-      })
-      await restartEngine()
+      await saveConfig(
+        {
+          vramBudget,
+          ramBudget,
+          quantProfile,
+          videoVaePrecision,
+          idleUnloadSeconds: Number(idleUnload) || 0
+        },
+        { skipEngineRestart: true }
+      )
+      const engine = await telaApi.engineRestart()
+      useStudioStore.setState({ engine })
       pushToast('success', '硬件性能配置已保存并热重启生效')
     } catch (err) {
       pushToast('error', String(err))
@@ -166,11 +189,37 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
   }
 
   const handleCopy = (key: string, text: string) => {
-    void navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) {
+        pushToast('error', '复制失败，请手动选中复制')
+        return
+      }
       setCopiedKey(key)
       pushToast('success', '已复制到剪贴板')
       setTimeout(() => setCopiedKey(null), 1600)
     })
+  }
+
+  const handleCleanupCaches = async (stopEngineFirst: boolean) => {
+    setCleaningCache(true)
+    try {
+      const res = await telaApi.cleanupTempCaches(stopEngineFirst)
+      await Promise.all([refreshStorageDiag(), refreshEngineStatus()])
+      if (res.freedBytes > 0) {
+        pushToast(
+          'success',
+          `已清理 ${formatBytes(res.freedBytes)} 临时缓存${res.stoppedEngine ? '（已停止闲置引擎释放溢写文件）' : ''}`
+        )
+      } else if (res.skippedActiveSpill) {
+        pushToast('info', '推理引擎运行中，溢写缓存正被占用；请点击「停引擎并回收溢写」')
+      } else {
+        pushToast('info', '暂无可清理的临时缓存')
+      }
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setCleaningCache(false)
+    }
   }
 
   return (
@@ -180,7 +229,11 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
         <div className="px-2 pb-3">
           <h1 className="text-lg font-bold tracking-tight text-foreground">系统设置</h1>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            {paths?.portable ? '便携模式 · 零 C 盘写入' : '开发模式 · 本地配置'}
+            {!isDesktop
+              ? '云端 WebUI 模式'
+              : paths?.portable
+                ? '便携模式 · 零 C 盘写入'
+                : '开发模式 · 本地配置'}
           </p>
         </div>
 
@@ -415,6 +468,31 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
 
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
+                    <div className="text-[14.5px] font-semibold text-foreground">视频解码精度 (Video VAE)</div>
+                    <div className="mt-0.5 text-xs text-muted-foreground">
+                      FP16 高精解码可进一步抑制细节色带（需已安装 Video VAE FP16）
+                    </div>
+                  </div>
+                  <Select value={videoVaePrecision} onValueChange={setVideoVaePrecision}>
+                    <SelectTrigger className="w-56">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="auto">默认 INT8（推荐）</SelectItem>
+                        <SelectItem
+                          value="fp16"
+                          disabled={Boolean(doctor && !doctor.inventory.hasVideoVaeFp16)}
+                        >
+                          FP16 高精解码{doctor && !doctor.inventory.hasVideoVaeFp16 ? '（未安装）' : ''}
+                        </SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
                     <div className="text-[14.5px] font-semibold text-foreground">系统内存上限保护</div>
                     <div className="mt-0.5 text-xs text-muted-foreground">
                       内存紧张时启用磁盘流式溢写，防止系统卡死
@@ -509,13 +587,85 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
             >
               <div className="flex items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-xl font-bold tracking-tight text-foreground">存储与便携目录</h2>
+                  <h2 className="text-xl font-bold tracking-tight text-foreground">
+                    {isDesktop ? '存储与便携目录' : '存储目录与磁盘清理'}
+                  </h2>
                   <p className="mt-1 text-sm text-muted-foreground">
-                    全部工程、素材、模型与缓存严格隔离在独立根目录，绝不写入系统 C 盘
+                    {isDesktop
+                      ? '全部工程、素材、模型与缓存严格隔离在独立根目录，绝不写入系统 C 盘'
+                      : '全部工程、素材、模型与缓存隔离在独立工作根目录，支持一键回收溢写与临时缓存'}
                   </p>
                 </div>
-                <Badge variant="success">{paths.portable ? '绿色便携模式' : '开发模式'}</Badge>
+                <Badge variant="success">
+                  {!isDesktop ? '云端 WebUI' : paths.portable ? '绿色便携模式' : '开发模式'}
+                </Badge>
               </div>
+
+              {storageDiag && (
+                <Card>
+                  <CardContent className="p-4 flex flex-col gap-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground tabular-nums">
+                        {storageDiag.diskAvailBytes !== null && storageDiag.diskTotalBytes !== null && (
+                          <span>
+                            磁盘可用{' '}
+                            <strong className="font-mono text-foreground">
+                              {formatBytes(storageDiag.diskAvailBytes)}
+                            </strong>{' '}
+                            / {formatBytes(storageDiag.diskTotalBytes)}
+                          </span>
+                        )}
+                        <span>
+                          模型权重{' '}
+                          <strong className="font-mono text-foreground">
+                            {formatBytes(storageDiag.modelsBytes)}
+                          </strong>
+                        </span>
+                        <span>
+                          可清理临时缓存{' '}
+                          <strong className="font-mono text-foreground">
+                            {formatBytes(storageDiag.reclaimableBytes)}
+                          </strong>
+                          {storageDiag.spillBytes > 0
+                            ? `（含溢写 ${formatBytes(storageDiag.spillBytes)}）`
+                            : ''}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={cleaningCache}
+                          onClick={() => void refreshStorageDiag()}
+                        >
+                          <IconRefresh />
+                          刷新
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={cleaningCache}
+                          onClick={() => void handleCleanupCaches(false)}
+                        >
+                          <IconTrash />
+                          清理临时缓存
+                        </Button>
+                        {storageDiag.spillBytes > 0 && engine?.running && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={cleaningCache}
+                            onClick={() => void handleCleanupCaches(true)}
+                          >
+                            <IconTrash />
+                            停引擎并回收溢写
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
 
               <Card>
                 <CardContent className="p-4 flex flex-col gap-2.5">
@@ -547,14 +697,16 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                         >
                           {copiedKey === row.key ? <IconCheck className="text-emerald-500" /> : <IconCopy />}
                         </Button>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => void telaApi.openLocalPath(row.val)}
-                        >
-                          <IconFolderOpen />
-                          打开
-                        </Button>
+                        {isDesktop && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void telaApi.openLocalPath(row.val)}
+                          >
+                            <IconFolderOpen />
+                            打开
+                          </Button>
+                        )}
                       </div>
                     </div>
                   ))}

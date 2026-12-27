@@ -6,6 +6,7 @@ import {
   IconBox,
   IconCheck,
   IconCircleCheck,
+  IconCopy,
   IconCpu,
   IconDatabase,
   IconDownload,
@@ -37,8 +38,9 @@ import {
   DialogTitle
 } from '@/components/ui/dialog'
 import { BRAND_CONFIG } from '@/shared/constants/brand'
+import { ServerFolderDialog } from '@/components/studio/ServerFolderDialog'
 import { formatBytes } from '@/shared/lib/directorHelpers'
-import { telaApi } from '@/shared/lib/telaBridge'
+import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type { ModelFileSpec, ModelsStorageSummary } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
@@ -66,6 +68,8 @@ export const ModelCenterView: React.FC = () => {
   const [storage, setStorage] = useState<ModelsStorageSummary | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ModelFileSpec | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false)
+  const isDesktop = isTauriRuntime()
 
   const loadStorage = async () => {
     try {
@@ -90,12 +94,20 @@ export const ModelCenterView: React.FC = () => {
     }
   }
 
-  const handleLinkComfyModels = async () => {
-    const dir = await telaApi.pickFolder('选择本机已有的 ComfyUI / 像素图图 models 目录')
-    if (!dir) return
+  const applyLinkedComfyModels = async (dir: string) => {
     await saveConfig({ comfyuiModelsDir: dir })
     await loadStorage()
     pushToast('success', '已关联外部模型目录，兼容权重将零复制直接复用')
+  }
+
+  const handleLinkComfyModels = async () => {
+    if (!isDesktop) {
+      setFolderPickerOpen(true)
+      return
+    }
+    const dir = await telaApi.pickFolder('选择本机已有的 ComfyUI / 像素图图 models 目录')
+    if (!dir) return
+    await applyLinkedComfyModels(dir)
   }
 
   const handleUnlinkComfyModels = async () => {
@@ -157,7 +169,7 @@ export const ModelCenterView: React.FC = () => {
       { label: '文本编码器', ok: Boolean(inv?.hasTextEncoder) },
       { label: '音视频解码', ok: Boolean(inv?.hasVideoVae && inv?.hasAudioVae) },
       { label: '极速加速', ok: Boolean(inv?.defaultRef2vaTurbo || inv?.defaultFl2vaTurbo || inv?.hasPih3) },
-      { label: '静帧 / 修图', ok: Boolean(inv?.hasIdeogram || inv?.hasH3Image || inv?.hasImageVae) },
+      { label: '图片创作', ok: Boolean(inv?.hasIdeogram || inv?.hasH3Image || inv?.hasImageVae) },
       { label: '高清放大', ok: Boolean(inv?.hasRelayvsr || inv?.hasRelayvsrX4 || inv?.hasSeedvr2) },
       { label: '编辑控图', ok: Boolean(inv?.hasViggleRemake || inv?.hasControlnet) }
     ]
@@ -182,7 +194,7 @@ export const ModelCenterView: React.FC = () => {
   const filterTabs: Array<{ key: PackFilter; label: string; icon: React.ReactNode; count?: number }> = [
     { key: 'all', label: '全部方案', icon: <IconBox className="size-4" />, count: modelPacks.length },
     { key: 'core', label: '核心视频', icon: <IconVideo className="size-4" />, count: categoryCounts.core || 0 },
-    { key: 'image', label: '静帧修图', icon: <IconPhoto className="size-4" />, count: categoryCounts.image || 0 },
+    { key: 'image', label: '图片创作', icon: <IconPhoto className="size-4" />, count: categoryCounts.image || 0 },
     { key: 'turbo', label: '加速蒸馏', icon: <IconBolt className="size-4" />, count: categoryCounts.turbo || 0 },
     { key: 'upscale', label: '高清放大', icon: <IconSparkles className="size-4" />, count: categoryCounts.upscale || 0 },
     { key: 'editing', label: '编辑控图', icon: <IconWand className="size-4" />, count: categoryCounts.editing || 0 },
@@ -220,10 +232,18 @@ export const ModelCenterView: React.FC = () => {
               <Button
                 variant="secondary"
                 size="pill"
-                onClick={() => void telaApi.openLocalPath(paths.modelsDir)}
+                onClick={() => {
+                  if (isDesktop) {
+                    void telaApi.openLocalPath(paths.modelsDir)
+                  } else {
+                    void copyTextToClipboard(paths.modelsDir).then((ok) =>
+                      pushToast(ok ? 'success' : 'error', ok ? `已复制模型目录：${paths.modelsDir}` : '复制失败')
+                    )
+                  }
+                }}
               >
-                <IconFolderOpen data-icon="inline-start" />
-                打开模型目录
+                {isDesktop ? <IconFolderOpen data-icon="inline-start" /> : <IconCopy data-icon="inline-start" />}
+                {isDesktop ? '打开模型目录' : '复制模型路径'}
               </Button>
             )}
             <Button
@@ -250,7 +270,7 @@ export const ModelCenterView: React.FC = () => {
                   </div>
                   <div className="min-w-0">
                     <div className="truncate text-[15px] font-semibold text-foreground">
-                      {doctor?.gpuName || '本机显卡检测中'}
+                      {doctor?.gpuName || (isDesktop ? '本机显卡检测中' : '云端显卡检测中')}
                     </div>
                     <div className="font-mono text-xs tabular-nums text-muted-foreground mt-0.5">
                       显存 {vramGb} GB · 内存 {ramGb} GB · v{doctor?.telaVersion || '--'}
@@ -608,13 +628,21 @@ export const ModelCenterView: React.FC = () => {
                                   <TooltipTrigger asChild>
                                     <button
                                       type="button"
-                                      onClick={() => void telaApi.revealLocalPath(f.installedLocation!).catch(() => {})}
+                                      onClick={() => {
+                                        if (isDesktop) {
+                                          void telaApi.revealLocalPath(f.installedLocation!).catch(() => {})
+                                        } else {
+                                          void copyTextToClipboard(f.installedLocation!).then((ok) =>
+                                            pushToast(ok ? 'success' : 'error', ok ? '已复制模型文件路径' : '复制失败')
+                                          )
+                                        }
+                                      }}
                                       className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-[var(--studio-surface)] hover:text-foreground group-hover:opacity-100 cursor-pointer"
                                     >
-                                      <IconFolderOpen className="size-3.5" />
+                                      {isDesktop ? <IconFolderOpen className="size-3.5" /> : <IconCopy className="size-3.5" />}
                                     </button>
                                   </TooltipTrigger>
-                                  <TooltipContent>在文件夹中定位</TooltipContent>
+                                  <TooltipContent>{isDesktop ? '在文件夹中定位' : '复制文件路径'}</TooltipContent>
                                 </Tooltip>
                               )}
                               {f.installed && !f.isExternal && (
@@ -697,6 +725,16 @@ export const ModelCenterView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* 云端服务器目录选择器 */}
+      <ServerFolderDialog
+        open={folderPickerOpen}
+        onOpenChange={setFolderPickerOpen}
+        initialPath={config?.comfyuiModelsDir}
+        title="关联服务器模型目录"
+        description="选择云端已有的 ComfyUI / 共享模型目录，兼容权重将零复制直接复用"
+        onSelect={(dir) => void applyLinkedComfyModels(dir)}
+      />
 
       {/* 安全删除本地权重确认 Dialog */}
       <Dialog open={Boolean(deleteTarget)} onOpenChange={(v) => !v && setDeleteTarget(null)}>

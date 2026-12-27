@@ -124,8 +124,20 @@ pub struct DirectorShot {
     pub source_end_sec: Option<f64>,
     #[serde(default)]
     pub remake_enabled: bool,
+    /// Viggle Remake 子模式："swap"（人物替换，默认）| "edit"（视频编辑/擦除）
+    #[serde(default = "default_remake_mode")]
+    pub remake_mode: String,
     #[serde(default)]
     pub remake_pins: Vec<DirectorRemakePin>,
+    /// TELA 原生：ControlNet-Union v2 结构控制参考（深度/线稿/姿态图或视频相对路径）
+    #[serde(default)]
+    pub control_rel_path: Option<String>,
+    #[serde(default = "default_control_strength")]
+    pub control_strength: f64,
+    #[serde(default)]
+    pub control_start: f64,
+    #[serde(default = "default_one")]
+    pub control_end: f64,
     /// TELA 原生：基于上一镜成片进行 --extend 顺延续写
     #[serde(default)]
     pub continuity_from_prev: bool,
@@ -168,6 +180,12 @@ pub struct DirectorShot {
     pub active_take_id: Option<String>,
 }
 
+fn default_remake_mode() -> String {
+    "swap".to_string()
+}
+fn default_control_strength() -> f64 {
+    0.85
+}
 fn default_overlap() -> u32 {
     21
 }
@@ -270,15 +288,24 @@ pub struct DirectorPipelineConfig {
     pub auto_random_seed: bool,
     pub use_turbo_lora: bool,
     pub turbo_strength: f64,
+    /// 极速蒸馏加速引擎："auto" | "anyflow2" | "pih3_4step" | "pih3_2step" | "fasth3"
+    #[serde(default = "default_auto_str")]
+    pub turbo_engine: String,
     /// TELA 原生光谱加速 (--spectral off|on|speed)
     #[serde(default = "default_off")]
     pub spectral_mode: String,
     /// TELA 步数缓存 (--step-cache off|liteca|tea)
     #[serde(default = "default_off")]
     pub step_cache: String,
-    /// TELA 超分器 ("none" | "relayvsr" | "seedvr2" | "seedvr2-7b")
+    /// TELA 像素超分器 ("none" | "relayvsr" | "relayvsr-x4" | "seedvr2" | "seedvr2-7b")
     #[serde(default = "default_none")]
     pub upscaler: String,
+    /// TELA 潜空间 3D 2x 精修 ("none" | "h3_3d")
+    #[serde(default = "default_none")]
+    pub latent_upscaler: String,
+    /// TELA CodecOPSD 参考视频加速（需安装 codecopsd_minimax_h3_ref2va）
+    #[serde(default)]
+    pub codec_opsd: bool,
     #[serde(default)]
     pub window_frames: u32,
     #[serde(default)]
@@ -293,6 +320,9 @@ pub struct DirectorPipelineConfig {
     pub ref2va_turbo_lora: Option<String>,
 }
 
+fn default_auto_str() -> String {
+    "auto".to_string()
+}
 fn default_off() -> String {
     "off".to_string()
 }

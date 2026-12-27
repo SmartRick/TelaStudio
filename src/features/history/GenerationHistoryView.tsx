@@ -6,6 +6,7 @@ import {
   IconClock,
   IconColumns,
   IconCopy,
+  IconDownload,
   IconExternalLink,
   IconFolderOpen,
   IconHistory,
@@ -40,7 +41,7 @@ import {
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
 import { openMediaLightbox } from '@pixlab-studio/studio'
-import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type {
   DirectorQualityPreset,
@@ -79,8 +80,8 @@ const PRESET_LABELS: Record<string, string> = {
   spectral_fast: '光谱加速',
   standard: '电影标准',
   master_vsr: '2x 超清母带',
-  generate: '文生高清静帧',
-  edit: '参考无蒙版修图',
+  generate: '文生图',
+  edit: '图片编辑',
   native: '原画质导出',
   canvas: '工程画幅导出',
   '1080p': '1080p 导出',
@@ -193,7 +194,11 @@ export const GenerationHistoryView: React.FC = () => {
 
   const handleCopy = (key: string, text: string) => {
     if (!text) return
-    void navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) {
+        pushToast('error', '复制失败，请手动选中复制')
+        return
+      }
       setCopiedKey(key)
       pushToast('success', '已复制到剪贴板')
       setTimeout(() => {
@@ -771,8 +776,8 @@ export const GenerationHistoryView: React.FC = () => {
                           className="shrink-0 whitespace-nowrap"
                           onClick={() => void handleRevealOutput(selected)}
                         >
-                          <IconFolderOpen />
-                          打开所在文件夹
+                          {isTauriRuntime() ? <IconFolderOpen /> : <IconDownload />}
+                          {isTauriRuntime() ? '打开所在文件夹' : '下载文件'}
                         </Button>
                       )}
                       {selected.projectId && (

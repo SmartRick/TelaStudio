@@ -7,14 +7,18 @@
 //! - 支持 `initialize` / `ping` / `tools/list` / `tools/call` / `resources/list` / `resources/templates/list` / `resources/read` / `prompts/list` / `prompts/get`
 //! - 支持单条与批量 JSON-RPC 请求、GET 服务发现信息与优雅启停。
 
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
+use futures_util::stream;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -26,7 +30,8 @@ use crate::paths::{McpConfig, MCP_DEFAULT_PORT};
 use crate::project::store;
 
 use super::access::{
-    generate_mcp_token, is_allowed_loopback_origin, verify_bearer_token, McpAccessMode,
+    generate_mcp_token, is_allowed_cloud_origin, is_allowed_loopback_origin, verify_bearer_token,
+    McpAccessMode,
 };
 use super::guides::{
     get_mcp_prompt, list_mcp_prompts, list_mcp_resource_templates, list_mcp_resources,
@@ -34,7 +39,8 @@ use super::guides::{
     MCP_SERVER_NAME, MCP_SERVER_VERSION, MCP_SUPPORTED_PROTOCOLS,
 };
 use super::tools::{
-    count_tools, dispatch_tool, list_visible_tools_json, summarize_project_for_agent, McpContext,
+    count_tools, dispatch_tool, is_long_running_tool, list_visible_tools_json,
+    summarize_project_for_agent, McpContext,
 };
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -52,6 +58,8 @@ pub struct McpStatus {
     pub error: String,
     pub tool_count: usize,
     pub visible_tool_count: usize,
+    /// "local"（桌面独立回环端口） | "cloud_embedded"（云端 WebUI 同端口挂载 /mcp）
+    pub transport_mode: String,
 }
 
 struct RunningHandle {
@@ -60,10 +68,16 @@ struct RunningHandle {
     join: tokio::task::JoinHandle<()>,
 }
 
+struct EmbeddedConfig {
+    port: u16,
+    public_base_url: Option<String>,
+}
+
 pub struct McpService {
     ctx: McpContext,
     runtime: Mutex<Option<RunningHandle>>,
     last_error: Mutex<String>,
+    embedded: Option<EmbeddedConfig>,
 }
 
 impl McpService {
@@ -72,6 +86,23 @@ impl McpService {
             ctx,
             runtime: Mutex::new(None),
             last_error: Mutex::new(String::new()),
+            embedded: None,
+        }
+    }
+
+    /// 云端 WebUI 同端口挂载模式：复用 WebUI 主监听端口的 `/mcp` 路由，无需另开回环端口
+    pub fn new_embedded(ctx: McpContext, port: u16, public_base_url: Option<String>) -> Self {
+        let cleaned = public_base_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            ctx,
+            runtime: Mutex::new(None),
+            last_error: Mutex::new(String::new()),
+            embedded: Some(EmbeddedConfig {
+                port,
+                public_base_url: cleaned,
+            }),
         }
     }
 
@@ -108,6 +139,10 @@ impl McpService {
 
     pub async fn start(&self) -> AppResult<McpStatus> {
         let mcp_cfg = self.ensure_config().await?;
+        if self.embedded.is_some() {
+            *self.last_error.lock().await = String::new();
+            return Ok(self.status().await);
+        }
         {
             let guard = self.runtime.lock().await;
             if let Some(h) = guard.as_ref() {
@@ -180,6 +215,9 @@ impl McpService {
         if port < 1024 {
             return Err(AppError::msg("端口需在 1024-65535 之间"));
         }
+        if self.embedded.is_some() {
+            return Ok(self.status().await);
+        }
         let was_enabled = {
             let mut cfg = self.ctx.config.write().await;
             cfg.mcp.port = port;
@@ -216,6 +254,30 @@ impl McpService {
 
     pub async fn status(&self) -> McpStatus {
         let mcp_cfg = self.ensure_config().await.unwrap_or_default();
+        let mode = McpAccessMode::from_str(&mcp_cfg.access_mode);
+        let (tool_count, visible_tool_count) = count_tools(mode);
+        let error = self.last_error.lock().await.clone();
+
+        if let Some(emb) = &self.embedded {
+            let url = match &emb.public_base_url {
+                Some(base) => format!("{base}/mcp"),
+                None => "/mcp".to_string(),
+            };
+            return McpStatus {
+                enabled: mcp_cfg.enabled,
+                running: mcp_cfg.enabled,
+                host: "0.0.0.0".to_string(),
+                port: emb.port,
+                token: mcp_cfg.token,
+                url,
+                access_mode: mode.as_str().to_string(),
+                error,
+                tool_count,
+                visible_tool_count,
+                transport_mode: "cloud_embedded".to_string(),
+            };
+        }
+
         let (running, active_port) = {
             let guard = self.runtime.lock().await;
             match guard.as_ref() {
@@ -223,9 +285,6 @@ impl McpService {
                 _ => (false, mcp_cfg.port),
             }
         };
-        let mode = McpAccessMode::from_str(&mcp_cfg.access_mode);
-        let (tool_count, visible_tool_count) = count_tools(mode);
-        let error = self.last_error.lock().await.clone();
 
         McpStatus {
             enabled: mcp_cfg.enabled,
@@ -238,6 +297,7 @@ impl McpService {
             error,
             tool_count,
             visible_tool_count,
+            transport_mode: "local".to_string(),
         }
     }
 }
@@ -246,6 +306,13 @@ pub fn build_mcp_router(ctx: McpContext) -> Router {
     Router::new()
         .route("/mcp", any(handle_mcp_http))
         .fallback(handle_not_found)
+        .with_state(Arc::new(ctx))
+}
+
+/// 云端 WebUI 主端口直接挂载的 `/mcp` 路由（受 `cfg.mcp.enabled` 动态开关与 Bearer Token 保护）
+pub fn build_cloud_mcp_router(ctx: McpContext) -> Router {
+    Router::new()
+        .route("/mcp", any(handle_cloud_mcp_http))
         .with_state(Arc::new(ctx))
 }
 
@@ -264,12 +331,41 @@ async fn handle_mcp_http(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    handle_mcp_http_inner(ctx, method, headers, body, false).await
+}
+
+pub async fn handle_cloud_mcp_http(
+    State(ctx): State<Arc<McpContext>>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_mcp_http_inner(ctx, method, headers, body, true).await
+}
+
+async fn handle_mcp_http_inner(
+    ctx: Arc<McpContext>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    body: Bytes,
+    cloud_mode: bool,
+) -> Response {
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    if !is_allowed_loopback_origin(origin.as_deref()) {
+    let origin_ok = if cloud_mode {
+        let req_host = headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(header::HOST))
+            .and_then(|v| v.to_str().ok());
+        is_allowed_cloud_origin(origin.as_deref(), req_host)
+    } else {
+        is_allowed_loopback_origin(origin.as_deref())
+    };
+
+    if !origin_ok {
         return json_response(
             StatusCode::FORBIDDEN,
             &jsonrpc_err(Value::Null, -32000, "Forbidden Origin"),
@@ -284,13 +380,27 @@ async fn handle_mcp_http(
         return resp;
     }
 
-    let (expected_token, access_mode) = {
+    let (enabled, expected_token, access_mode) = {
         let cfg = ctx.config.read().await;
         (
+            cfg.mcp.enabled,
             cfg.mcp.token.clone(),
             McpAccessMode::from_str(&cfg.mcp.access_mode),
         )
     };
+
+    if cloud_mode && !enabled {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &jsonrpc_err(
+                Value::Null,
+                -32000,
+                "MCP 服务当前未开启：请在 TELA Studio「系统设置 → MCP 服务」打开开关",
+            ),
+            origin.as_deref(),
+            MCP_DEFAULT_PROTOCOL,
+        );
+    }
 
     let auth_header = headers
         .get(header::AUTHORIZATION)
@@ -398,6 +508,61 @@ async fn handle_mcp_http(
             origin.as_deref(),
             &negotiated_proto,
         );
+    }
+
+    // 云端防反代 504 保活：若客户端声明接受 text/event-stream 且同步调用耗时 GPU/FFmpeg 工具，
+    // 按 MCP Streamable HTTP 规范返回 SSE 流并每 15s 发送 keepalive 注释帧，执行完毕后推送最终 JSON-RPC 响应。
+    let accepts_sse = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    let is_sync_long_tool_call = parsed
+        .as_object()
+        .filter(|obj| obj.get("method").and_then(|v| v.as_str()) == Some("tools/call"))
+        .and_then(|obj| obj.get("params"))
+        .and_then(|p| p.as_object())
+        .map(|p| {
+            let name = p
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let wants_async = p
+                .get("arguments")
+                .and_then(|a| a.get("async"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            !wants_async && is_long_running_tool(name)
+        })
+        .unwrap_or(false);
+
+    if accepts_sse && is_sync_long_tool_call {
+        let ctx_sse = ctx.clone();
+        let msg_sse = parsed;
+        let stream = stream::once(async move {
+            let payload = match handle_jsonrpc_message(&ctx_sse, access_mode, &msg_sse).await {
+                Some((resp_val, _)) => {
+                    serde_json::to_string(&resp_val).unwrap_or_else(|_| "{}".to_string())
+                }
+                None => "{}".to_string(),
+            };
+            Ok::<Event, Infallible>(Event::default().event("message").data(payload))
+        });
+        let sse = Sse::new(stream).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        );
+        let mut resp = sse.into_response();
+        apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_proto);
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
+        resp.headers_mut()
+            .insert("x-accel-buffering", HeaderValue::from_static("no"));
+        return resp;
     }
 
     match handle_jsonrpc_message(&ctx, access_mode, &parsed).await {
@@ -728,6 +893,7 @@ fn json_response(status: StatusCode, body: &Value, origin: Option<&str>, protoco
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::tasks::McpTaskRegistry;
     use crate::paths::{AppConfig, AppPaths};
     use crate::tela::client::RenderController;
     use crate::tela::supervisor::TelaSupervisor;
@@ -775,6 +941,7 @@ mod tests {
             media_server: None,
             supervisor: Arc::new(TelaSupervisor::new(paths.clone())),
             render_ctrl: Arc::new(RenderController::new()),
+            tasks: Arc::new(McpTaskRegistry::new()),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -834,12 +1001,15 @@ mod tests {
             .unwrap();
         let full_tools = list_full["result"]["tools"].as_array().unwrap();
         let full_count = full_tools.len();
-        assert!(full_count >= 35, "expected >= 35 MCP tools, got {full_count}");
+        assert!(full_count >= 40, "expected >= 40 MCP tools, got {full_count}");
         let tool_names: Vec<&str> = full_tools
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
             .collect();
         for required in [
+            "tela_get_task_status",
+            "tela_get_storage_diagnostics",
+            "tela_cleanup_caches",
             "tela_quick_run_image",
             "tela_quick_upscale_video",
             "tela_quick_promote_to_project",
@@ -911,6 +1081,244 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(validated["result"]["structuredContent"]["ok"], true);
+
+        // 4b. 验证配置新字段（auto + videoVaePrecision）、model_patches 分类、高级分镜字段与源视频管理
+        let upd_cfg: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_update_config",
+                    "arguments": { "quantProfile": "auto", "videoVaePrecision": "fp16" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(upd_cfg["result"]["isError"], false);
+        assert_eq!(upd_cfg["result"]["structuredContent"]["config"]["quantProfile"], "auto");
+        assert_eq!(upd_cfg["result"]["structuredContent"]["config"]["videoVaePrecision"], "fp16");
+
+        let patches_res: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_list_models",
+                    "arguments": { "category": "model_patches" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patches_res["result"]["isError"], false);
+        assert!(patches_res["result"]["structuredContent"]["modelPatches"].is_array());
+
+        let fake_src = paths.cache_dir.join("src_clip.mp4");
+        std::fs::write(&fake_src, b"fake_mp4").unwrap();
+        let set_src: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_director_manage_assets",
+                    "arguments": {
+                        "projectId": project_id,
+                        "action": "set_source_video",
+                        "localPath": fake_src.to_string_lossy().to_string()
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_src["result"]["isError"], false);
+        assert!(set_src["result"]["structuredContent"]["sourceClip"]["relPath"].is_string());
+
+        let arrange_adv: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_director_arrange_shots",
+                    "arguments": {
+                        "projectId": project_id,
+                        "action": "update",
+                        "shotIndex": 0,
+                        "compact": false,
+                        "shot": {
+                            "mode": "v2v",
+                            "durationSec": 20,
+                            "remakeEnabled": true,
+                            "remakeMode": "edit",
+                            "sourceStartSec": 1.0,
+                            "sourceEndSec": 6.0,
+                            "controlRelPath": "projects/missing/depth.png",
+                            "controlStart": 0.1,
+                            "controlEnd": 0.8,
+                            "continuityRedraw": 0.15
+                        }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(arrange_adv["result"]["isError"], false);
+        let shot0 = &arrange_adv["result"]["structuredContent"]["shots"][0];
+        assert_eq!(shot0["remakeEnabled"], true);
+        assert_eq!(shot0["remakeMode"], "edit");
+        assert_eq!(shot0["controlStart"], 0.1);
+        assert_eq!(shot0["controlEnd"], 0.8);
+        assert_eq!(shot0["sourceStartSec"], 1.0);
+        assert_eq!(
+            arrange_adv["result"]["structuredContent"]["sourceTimeline"]["clips"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // ControlNet > 15s 且文件缺失应在 validate_project 中报错
+        let val_err: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 45,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_director_validate_project",
+                    "arguments": { "projectId": project_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(val_err["result"]["structuredContent"]["ok"], false);
+        assert!(val_err["result"]["structuredContent"]["errorCount"].as_u64().unwrap() >= 2);
+
+        // 4c. 验证 async=true 后台异步任务提交与 tela_get_task_status 轮询，以及 Accept: text/event-stream SSE 响应
+        let async_submit: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 46,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_director_export_movie",
+                    "arguments": { "projectId": project_id, "async": true }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(async_submit["result"]["structuredContent"]["async"], true);
+        let task_id = async_submit["result"]["structuredContent"]["taskId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let task_status: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 47,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_get_task_status",
+                    "arguments": { "taskId": task_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(task_status["result"]["isError"], false);
+        assert_eq!(task_status["result"]["structuredContent"]["task"]["status"], "failed");
+
+        let sse_resp = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 48,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_director_export_movie",
+                    "arguments": { "projectId": project_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let ct = sse_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"), "expected SSE content-type, got {ct}");
+        let sse_text = sse_resp.text().await.unwrap();
+        assert!(sse_text.contains("event: message"));
+        assert!(sse_text.contains("\"jsonrpc\":\"2.0\""));
+
+        // 4d. 验证存储诊断与缓存清理工具
+        let storage_diag: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 49,
+                "method": "tools/call",
+                "params": {
+                    "name": "tela_get_storage_diagnostics",
+                    "arguments": {}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(storage_diag["result"]["isError"], false);
+        assert!(storage_diag["result"]["structuredContent"]["reclaimableBytes"].is_number());
 
         // 5. 切换为 read_only 模式后立即生效：仅保留只读工具并拒绝写入工具
         config.write().await.mcp.access_mode = "read_only".to_string();
@@ -1014,6 +1422,80 @@ mod tests {
             .await
             .unwrap();
         assert!(hist_res["result"]["contents"][0]["text"].is_string());
+
+        let _ = tx.send(());
+        let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&paths.root_dir);
+    }
+
+    #[tokio::test]
+    async fn test_cloud_mcp_router_enabled_gate_and_origin() {
+        let paths = test_paths("cloud");
+        let mut cfg = AppConfig::default();
+        cfg.mcp.enabled = false;
+        cfg.mcp.token = "mcp_cloud_token_999".to_string();
+        cfg.mcp.access_mode = "read_only".to_string();
+        let config = Arc::new(RwLock::new(cfg));
+
+        let ctx = McpContext {
+            app: None,
+            paths: paths.clone(),
+            config: config.clone(),
+            media_server: None,
+            supervisor: Arc::new(TelaSupervisor::new(paths.clone())),
+            render_ctrl: Arc::new(RenderController::new()),
+            tasks: Arc::new(McpTaskRegistry::new()),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = oneshot::channel();
+        let router = build_cloud_mcp_router(ctx);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}/mcp");
+
+        // 1. MCP 关闭时应返回 503
+        let disabled = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_cloud_token_999")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 2. 开启 MCP 后，允许无 Origin 及同源云端域名
+        config.write().await.mcp.enabled = true;
+        let ok_resp = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_cloud_token_999")
+            .header("X-Forwarded-Host", "demo-8188.container.x-gpu.com")
+            .header("Origin", "https://demo-8188.container.x-gpu.com")
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // 3. 第三方跨站 Origin 应被拒绝 (403)
+        let evil_resp = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_cloud_token_999")
+            .header("X-Forwarded-Host", "demo-8188.container.x-gpu.com")
+            .header("Origin", "https://evil.example.com")
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
 
         let _ = tx.send(());
         let _ = server_task.await;

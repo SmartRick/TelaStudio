@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { toast } from 'sonner'
-import { configureMediaServer, telaApi } from '@/shared/lib/telaBridge'
+import { configureMediaServer, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { createAssetId, createEmptyShot, getNextSlotIndex } from '@/shared/lib/directorHelpers'
 import type {
   AppConfig,
@@ -82,7 +82,7 @@ interface StudioState {
   clearQuickPrefill: () => void
   setHomeSection: (section: HomeSection) => void
   goHome: (section?: HomeSection) => Promise<void>
-  saveConfig: (patch: Partial<AppConfig>) => Promise<void>
+  saveConfig: (patch: Partial<AppConfig>, options?: { skipEngineRestart?: boolean }) => Promise<void>
   startEngine: () => Promise<void>
   restartEngine: () => Promise<void>
   stopEngine: () => Promise<void>
@@ -222,6 +222,20 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             liveJobs: { ...s.liveJobs, [ev.shotId]: ev }
           }))
           if (ev.status === 'completed') {
+            if (!isTauriRuntime()) {
+              void get().refreshProjects()
+              const cur = get().activeProject
+              if (cur && ev.projectId === cur.id && !get().dirty) {
+                void telaApi
+                  .getProject(cur.id)
+                  .then((fresh) => {
+                    if (get().activeProject?.id === fresh.id && !get().dirty) {
+                      set({ activeProject: fresh })
+                    }
+                  })
+                  .catch(() => {})
+              }
+            }
             setTimeout(() => {
               set((s) => {
                 const next = { ...s.liveJobs }
@@ -272,14 +286,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         })
       }
 
-      const [projects, packs, refmods, historyPage] = await Promise.all([
+      const [projects, packs, refmods, historyPage, runtimeState] = await Promise.all([
         telaApi.listProjects().catch(() => []),
         telaApi.listModelPacks().catch(() => []),
         telaApi.listRefmods().catch(() => []),
-        telaApi.listGenerationHistory({ limit: 1 }).catch(() => null)
+        telaApi.listGenerationHistory({ limit: 1 }).catch(() => null),
+        telaApi.getWebRuntimeState().catch(() => null)
       ])
 
-      set({
+      set((s) => ({
         projects,
         activeProject: null,
         activeShotId: null,
@@ -288,9 +303,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         modelPacks: packs,
         refmods,
         historyCount: historyPage?.total ?? 0,
+        liveJobs: runtimeState?.liveJobs
+          ? { ...runtimeState.liveJobs, ...s.liveJobs }
+          : s.liveJobs,
+        downloads: runtimeState?.downloads
+          ? { ...runtimeState.downloads, ...s.downloads }
+          : s.downloads,
         initialized: true,
         initializing: false
-      })
+      }))
 
       if (boot.doctor.ok && !boot.engine.running) {
         void get().startEngine()
@@ -331,18 +352,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  saveConfig: async (patch) => {
+  saveConfig: async (patch, options) => {
     const cur = get().config
     if (!cur) return
     const coldChanged =
       (patch.comfyuiModelsDir !== undefined && patch.comfyuiModelsDir !== cur.comfyuiModelsDir) ||
       (patch.vramBudget !== undefined && patch.vramBudget !== cur.vramBudget) ||
       (patch.ramBudget !== undefined && patch.ramBudget !== cur.ramBudget) ||
-      (patch.quantProfile !== undefined && patch.quantProfile !== cur.quantProfile)
+      (patch.quantProfile !== undefined && patch.quantProfile !== cur.quantProfile) ||
+      (patch.videoVaePrecision !== undefined &&
+        (patch.videoVaePrecision || 'auto') !== (cur.videoVaePrecision || 'auto')) ||
+      (patch.idleUnloadSeconds !== undefined && patch.idleUnloadSeconds !== cur.idleUnloadSeconds)
     const next: AppConfig = { ...cur, ...patch }
     const saved = await telaApi.saveConfig(next)
     set({ config: saved })
     await Promise.all([get().refreshDoctor(), get().refreshModels()])
+    if (options?.skipEngineRestart) return
     const doc = get().doctor
     const eng = get().engine
     if (doc?.ok) {

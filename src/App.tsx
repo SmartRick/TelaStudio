@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react'
-import { Loader2 } from 'lucide-react'
+import { Loader2, Lock } from 'lucide-react'
 import { TooltipProvider } from '@/components/ui/popover'
 import { StudioToaster } from '@/components/ui/sonner'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { MediaLightbox } from '@pixlab-studio/studio'
 import { StudioTitlebar } from '@/components/studio/StudioTitlebar'
 import { HomeShell } from '@/features/home/HomeShell'
 import { DirectorStudioView } from '@/features/director/DirectorStudioView'
 import { OnboardingModal } from '@/features/onboarding/OnboardingModal'
 import { useTheme } from '@/hooks/useTheme'
+import { isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 
 export const App: React.FC = () => {
@@ -19,33 +22,127 @@ export const App: React.FC = () => {
   const refreshEngineStatus = useStudioStore((s) => s.refreshEngineStatus)
 
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [authChecked, setAuthChecked] = useState(isTauriRuntime())
+  const [authLocked, setAuthLocked] = useState(false)
+  const [passwordDraft, setPasswordDraft] = useState('')
+  const [loginBusy, setLoginBusy] = useState(false)
+  const [loginError, setLoginError] = useState<string | null>(null)
 
   useEffect(() => {
-    void bootstrap()
+    const onAuthRequired = () => {
+      setAuthChecked(true)
+      setAuthLocked(true)
+    }
+    window.addEventListener('tela-auth-required', onAuthRequired)
+    return () => window.removeEventListener('tela-auth-required', onAuthRequired)
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    const start = async () => {
+      if (!isTauriRuntime()) {
+        const st = await telaApi.getWebAuthStatus().catch(() => ({
+          authRequired: false,
+          authenticated: true
+        }))
+        if (cancelled) return
+        setAuthChecked(true)
+        if (st.authRequired && !st.authenticated) {
+          setAuthLocked(true)
+          return
+        }
+        setAuthLocked(false)
+      }
+      if (!cancelled) {
+        void bootstrap()
+      }
+    }
+    void start()
+    return () => {
+      cancelled = true
+    }
+  }, [bootstrap])
+
+  useEffect(() => {
+    if (authLocked || !authChecked) return
     const timer = setInterval(() => {
       void refreshEngineStatus()
     }, 6000)
     return () => clearInterval(timer)
-  }, [bootstrap, refreshEngineStatus])
+  }, [authLocked, authChecked, refreshEngineStatus])
 
-  // 桌面端全局禁用系统浏览器自带右键菜单（不影响 Radix 自定义 ContextMenu，也不影响可编辑输入框的粘贴/剪贴板快捷键）
+  // 禁用默认右键菜单（保留 Radix 自定义 ContextMenu 与原生可编辑输入框右键菜单）
   useEffect(() => {
     const onContextMenu = (e: MouseEvent) => {
       if (e.defaultPrevented) return
       const target = e.target as HTMLElement | null
       if (target?.closest('[data-allow-native-menu="true"]')) return
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return
       e.preventDefault()
     }
     window.addEventListener('contextmenu', onContextMenu)
     return () => window.removeEventListener('contextmenu', onContextMenu)
   }, [])
 
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!passwordDraft.trim()) return
+    setLoginBusy(true)
+    setLoginError(null)
+    try {
+      await telaApi.webAuthLogin(passwordDraft.trim())
+      setPasswordDraft('')
+      setAuthLocked(false)
+      void bootstrap()
+    } catch (err) {
+      setLoginError(String(err).replace(/^Error:\s*/, ''))
+    } finally {
+      setLoginBusy(false)
+    }
+  }
+
   const inImmersiveProject = viewMode === 'project' && Boolean(activeProject)
 
   return (
     <TooltipProvider delayDuration={300}>
       <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--studio-bg)] text-foreground">
-        {!initialized ? (
+        {authLocked ? (
+          <div className="studio-stage-bg flex flex-1 items-center justify-center p-6">
+            <form
+              onSubmit={(e) => void handleLoginSubmit(e)}
+              className="flex w-full max-w-sm flex-col gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-6 shadow-xl"
+            >
+              <div className="flex items-center gap-3">
+                <div className="flex size-11 items-center justify-center rounded-xl bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]">
+                  <Lock className="size-5" />
+                </div>
+                <div>
+                  <h1 className="text-base font-bold text-foreground">TELA Studio</h1>
+                  <p className="text-xs text-muted-foreground">输入访问密码解锁云端工作台</p>
+                </div>
+              </div>
+
+              <Input
+                autoFocus
+                type="password"
+                value={passwordDraft}
+                onChange={(e) => setPasswordDraft(e.target.value)}
+                placeholder="请输入访问密码"
+              />
+
+              {loginError && (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+                  {loginError}
+                </div>
+              )}
+
+              <Button type="submit" size="lg" disabled={loginBusy || !passwordDraft.trim()}>
+                {loginBusy ? <Loader2 className="animate-spin" /> : null}
+                {loginBusy ? '验证中…' : '解锁进入'}
+              </Button>
+            </form>
+          </div>
+        ) : !authChecked || !initialized ? (
           <div className="studio-stage-bg flex flex-1 flex-col items-center justify-center gap-3.5 text-muted-foreground">
             <Loader2 className="size-7 animate-spin text-[var(--studio-accent)]" />
             <div className="text-sm font-medium">正在初始化 TELA Studio 与硬件体检…</div>

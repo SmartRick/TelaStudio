@@ -562,7 +562,7 @@ pub fn delete_local_model_file(paths: &AppPaths, dest_rel: &str) -> AppResult<()
     Ok(())
 }
 
-/// 统计便携 models/ 目录下的已下载权重总占用
+/// 统计便携 models/ 目录下的已下载权重总占用（跟随符号链接以兼容云端去重链接）
 pub fn compute_models_storage(paths: &AppPaths, cfg: &AppConfig) -> ModelsStorageSummary {
     fn walk_dir(dir: &Path, depth: usize, bytes: &mut u64, count: &mut usize) {
         if depth > 3 {
@@ -571,9 +571,13 @@ pub fn compute_models_storage(paths: &AppPaths, cfg: &AppConfig) -> ModelsStorag
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
+                // 使用 std::fs::metadata 跟随符号链接（云平台常将大模型文件软链至只读去重池）
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() {
                     walk_dir(&p, depth + 1, bytes, count);
-                } else if let Ok(meta) = entry.metadata() {
+                } else if meta.is_file() {
                     if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                         let low = ext.to_ascii_lowercase();
                         if low == "safetensors" || low == "part" || low == "gguf" || low == "pt" {
@@ -1456,6 +1460,69 @@ mod tests {
         ] {
             assert!(pack_ids.contains(expected_id), "missing expected pack {expected_id}");
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_compute_models_storage_counts_files_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tela_storage_test_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let models_dir = tmp.join("models");
+        let target_dir = tmp.join("dedup_pool");
+        std::fs::create_dir_all(models_dir.join("vae")).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let real_a = models_dir.join("vae").join("a.safetensors");
+        std::fs::write(&real_a, vec![0u8; 4096]).unwrap();
+
+        let pooled = target_dir.join("pooled_blob");
+        std::fs::write(&pooled, vec![1u8; 8192]).unwrap();
+
+        let mut expected_bytes = 4096u64;
+        let mut expected_count = 1usize;
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&pooled, models_dir.join("vae").join("b.safetensors"))
+                .unwrap();
+            expected_bytes += 8192;
+            expected_count += 1;
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(
+                &pooled,
+                models_dir.join("vae").join("b.safetensors"),
+            )
+            .is_ok()
+            {
+                expected_bytes += 8192;
+                expected_count += 1;
+            }
+        }
+
+        let paths = AppPaths {
+            portable: true,
+            root_dir: tmp.clone(),
+            models_dir,
+            projects_dir: tmp.join("projects"),
+            outputs_dir: tmp.join("outputs"),
+            data_dir: tmp.join("data"),
+            cache_dir: tmp.join("cache"),
+            spill_dir: tmp.join("spill"),
+            live_preview_dir: tmp.join("live"),
+            logs_dir: tmp.join("logs"),
+            config_path: tmp.join("config.json"),
+            tela_runtime_dir: tmp.join("runtime"),
+            tela_bin: tmp.join("tela"),
+            ffmpeg_bin: tmp.join("ffmpeg"),
+            ffprobe_bin: tmp.join("ffprobe"),
+        };
+        let summary = compute_models_storage(&paths, &AppConfig::default());
+        assert_eq!(summary.local_bytes, expected_bytes);
+        assert_eq!(summary.local_file_count, expected_count);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
