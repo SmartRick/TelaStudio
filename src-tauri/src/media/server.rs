@@ -1,0 +1,211 @@
+//! 本地 loopback 流式媒体 HTTP 服务：
+//! 完整支持 HTTP 206 Partial Content (Range) 秒拖 MP4，彻底告别 base64 与全量读盘。
+
+use std::io::SeekFrom;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use rand::distributions::Alphanumeric;
+use rand::Rng;
+use serde::Deserialize;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::net::TcpListener;
+use tokio_util::io::ReaderStream;
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::error::{AppError, AppResult};
+use crate::paths::AppPaths;
+
+#[derive(Clone)]
+struct MediaServerState {
+    root_dir: PathBuf,
+    token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalMediaServer {
+    pub base_url: String,
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    token: String,
+    path: String,
+}
+
+impl LocalMediaServer {
+    pub async fn start(paths: &AppPaths) -> AppResult<Self> {
+        let token: String = rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(28)
+            .map(char::from)
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| AppError::msg(format!("媒体流端口绑定失败: {e}")))?;
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let state = Arc::new(MediaServerState {
+            root_dir: paths.root_dir.clone(),
+            token: token.clone(),
+        });
+
+        let cors = CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any);
+
+        let app = Router::new()
+            .route("/media", get(serve_media_file))
+            .layer(cors)
+            .with_state(state);
+
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Ok(Self { base_url, token })
+    }
+
+    pub fn media_url(&self, rel_path: &str) -> String {
+        let norm = rel_path.trim().replace('\\', "/");
+        format!(
+            "{}/media?token={}&path={}",
+            self.base_url,
+            self.token,
+            urlencoding::encode(&norm)
+        )
+    }
+}
+
+async fn serve_media_file(
+    State(state): State<Arc<MediaServerState>>,
+    Query(q): Query<MediaQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if q.token != state.token {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+
+    let cleaned = q.path.trim().replace('\\', "/");
+    if cleaned.is_empty()
+        || cleaned.starts_with('/')
+        || cleaned.contains("..")
+        || cleaned.contains(':')
+    {
+        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+    }
+
+    // 仅允许读取便携根目录下的 projects / outputs / data/live_preview
+    let allowed = cleaned.starts_with("projects/")
+        || cleaned.starts_with("outputs/")
+        || cleaned.starts_with("data/live_preview/");
+    if !allowed {
+        return (StatusCode::FORBIDDEN, "forbidden path").into_response();
+    }
+
+    let full_path = state.root_dir.join(&cleaned);
+    let mut file = match File::open(&full_path).await {
+        Ok(f) => f,
+        Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+    let meta = match file.metadata().await {
+        Ok(m) if m.is_file() => m,
+        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+
+    let file_size = meta.len();
+    let mime = mime_guess::from_path(&full_path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+
+    let cache_ctrl = if cleaned.starts_with("data/live_preview/") {
+        "no-store"
+    } else {
+        "public, max-age=3600"
+    };
+
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((start, end)) = parse_byte_range(range_hdr, file_size) {
+            let chunk_len = end - start + 1;
+            if file.seek(SeekFrom::Start(start)).await.is_err() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
+            }
+            let stream = ReaderStream::new(file.take(chunk_len));
+            let mut resp = Response::new(Body::from_stream(stream));
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let h = resp.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&mime) {
+                h.insert(header::CONTENT_TYPE, v);
+            }
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(v) = HeaderValue::from_str(&chunk_len.to_string()) {
+                h.insert(header::CONTENT_LENGTH, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{file_size}")) {
+                h.insert(header::CONTENT_RANGE, v);
+            }
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+            return resp;
+        }
+        let mut resp = (StatusCode::RANGE_NOT_SATISFIABLE, "invalid range").into_response();
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes */{file_size}")) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+        return resp;
+    }
+
+    let stream = ReaderStream::new(file);
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&mime) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&file_size.to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctrl));
+    resp
+}
+
+fn parse_byte_range(range: &str, file_size: u64) -> Option<(u64, u64)> {
+    if file_size == 0 {
+        return None;
+    }
+    let spec = range.strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (s_part, e_part) = spec.split_once('-')?;
+    if s_part.is_empty() {
+        let suffix: u64 = e_part.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = file_size.saturating_sub(suffix);
+        return Some((start, file_size - 1));
+    }
+    let start: u64 = s_part.parse().ok()?;
+    if start >= file_size {
+        return None;
+    }
+    let end = if e_part.is_empty() {
+        file_size - 1
+    } else {
+        e_part.parse::<u64>().ok()?.min(file_size - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}

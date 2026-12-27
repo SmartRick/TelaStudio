@@ -1,0 +1,1499 @@
+import React, { useMemo, useState } from 'react'
+import {
+  IconAdjustmentsHorizontal,
+  IconArrowRightCircle,
+  IconArrowsLeftRight,
+  IconChevronDown,
+  IconClock,
+  IconFileDescription,
+  IconFolderOpen,
+  IconHistory,
+  IconLayersSubtract,
+  IconLink,
+  IconLoader2,
+  IconLock,
+  IconMovie,
+  IconMusic,
+  IconPhoto,
+  IconPin,
+  IconPlus,
+  IconRefresh,
+  IconScissors,
+  IconSparkles,
+  IconStar,
+  IconTrash,
+  IconUpload,
+  IconUsers,
+  IconVideo,
+  IconX
+} from '@tabler/icons-react'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Input, Textarea } from '@/components/ui/input'
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue, Slider } from '@/components/ui/controls'
+import { Switch } from '@/components/ui/primitives'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/popover'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuTrigger
+} from '@/components/ui/menus'
+import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
+import {
+  buildMentionCatalog,
+  checkCanInsertMentionForShot,
+  createAssetId,
+  createEmptyShot,
+  framesToSeconds,
+  getActiveShotTake,
+  getNextSlotIndex,
+  getShotActiveRefUsage,
+  officialTagForAsset,
+  snapMinimaxFrames
+} from '@/shared/lib/directorHelpers'
+import { DirectorMentionEditor } from '@/features/director/DirectorMentionEditor'
+import { useStudioStore } from '@/stores/useStudioStore'
+import type {
+  DirectorAssetKind,
+  DirectorAudioMode,
+  DirectorShot,
+  DirectorShotMode,
+  DirectorShotTake
+} from '@/shared/types/director'
+import { cn } from '@/lib/utils'
+
+interface Props {
+  width: number
+  onOpenWorkshop: (target: 'sharedCast' | 'startFrame' | 'endFrame') => void
+}
+
+type WorkflowTab = 'keyframe' | 'ref' | 'video'
+
+function inferKeyframeMode(
+  shot: DirectorShot,
+  override?: Partial<Pick<DirectorShot, 'startFrame' | 'endFrame'>>
+): DirectorShotMode {
+  const sf = override && 'startFrame' in override ? override.startFrame : shot.startFrame
+  const ef = override && 'endFrame' in override ? override.endFrame : shot.endFrame
+  if (ef?.relPath) return 'fl2v'
+  if (sf?.relPath) return 'i2v'
+  return 't2v'
+}
+
+const WORKFLOW_TABS: Array<{ key: WorkflowTab; label: string; icon: React.ReactNode; hint: string }> = [
+  {
+    key: 'keyframe',
+    label: '首尾帧',
+    icon: <IconPhoto className="size-4 shrink-0" />,
+    hint: '不填首尾帧即纯文生视频；填首帧即图生视频；填首尾帧即精准过渡'
+  },
+  {
+    key: 'ref',
+    label: '全能参考',
+    icon: <IconUsers className="size-4 shrink-0" />,
+    hint: '挂载角色/场景/参考视频/参考音色，输入 @ 精准调用'
+  },
+  {
+    key: 'video',
+    label: '视频重绘',
+    icon: <IconMovie className="size-4 shrink-0" />,
+    hint: '基于源视频重绘、换装换人或无损重配音'
+  }
+]
+
+export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }) => {
+  const project = useStudioStore((s) => s.activeProject)
+  const activeShotId = useStudioStore((s) => s.activeShotId)
+  const doctor = useStudioStore((s) => s.doctor)
+  const liveJobs = useStudioStore((s) => s.liveJobs)
+  const refmods = useStudioStore((s) => s.refmods)
+  const pendingMentionInsert = useStudioStore((s) => s.pendingMentionInsert)
+  const setActiveShotId = useStudioStore((s) => s.setActiveShotId)
+  const goHome = useStudioStore((s) => s.goHome)
+  const updateProject = useStudioStore((s) => s.updateProject)
+  const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
+  const requestInsertMention = useStudioStore((s) => s.requestInsertMention)
+  const runShot = useStudioStore((s) => s.runShot)
+  const pushToast = useStudioStore((s) => s.pushToast)
+
+  const [showMoreOptions, setShowMoreOptions] = useState(false)
+  const [commonOpen, setCommonOpen] = useState(false)
+  const [relaying, setRelaying] = useState(false)
+  const [importingSource, setImportingSource] = useState(false)
+
+  const shotIndex = useMemo(
+    () => project?.shots.findIndex((s) => s.id === activeShotId) ?? -1,
+    [project, activeShotId]
+  )
+  const shot = shotIndex >= 0 && project ? project.shots[shotIndex] : project?.shots[0] || null
+  const prevShot = shotIndex > 0 && project ? project.shots[shotIndex - 1] : null
+  const activeTake = useMemo(() => getActiveShotTake(shot), [shot])
+  const mentionCatalog = useMemo(
+    () => buildMentionCatalog(project, shot, buildMediaUrl),
+    [project, shot]
+  )
+  const refUsage = useMemo(() => getShotActiveRefUsage(project, shot), [project, shot])
+  const activeMentions = useMemo(
+    () => mentionCatalog.filter((m) => m.activeNumber !== null),
+    [mentionCatalog]
+  )
+
+  if (!project || !shot) return null
+
+  const activeWorkflowTab: WorkflowTab =
+    shot.mode === 'v2v' || shot.mode === 'rv2v'
+      ? 'video'
+      : shot.mode === 'r2v'
+        ? 'ref'
+        : 'keyframe'
+
+  const isKeyframeTab = activeWorkflowTab === 'keyframe'
+  const isVideoEditTab = activeWorkflowTab === 'video'
+
+  const activeJob = liveJobs[shot.id]
+  const isThisShotRunning = Boolean(
+    activeJob &&
+      (activeJob.status === 'queued' ||
+        activeJob.status === 'in_progress' ||
+        activeJob.status === 'saving')
+  )
+  const anyJobRunning = Object.values(liveJobs).some(
+    (j) => j.status === 'queued' || j.status === 'in_progress' || j.status === 'saving'
+  )
+  const hasGeneratedTakes = shot.takes.length > 0
+
+  const alignedFrames = snapMinimaxFrames(shot.durationSec, project.canvas.fps)
+  const alignedSeconds = framesToSeconds(alignedFrames, project.canvas.fps)
+  const hasPrevTake = Boolean(prevShot && prevShot.takes.length > 0)
+  const canGrabPrevLastFrame = Boolean(
+    prevShot && (prevShot.takes.length > 0 || prevShot.endFrame || prevShot.startFrame)
+  )
+  const sourceClip = project.sourceTimeline.clips[0] || null
+
+  const keyframeModeBadge = shot.endFrame
+    ? '首尾帧过渡'
+    : shot.startFrame
+      ? '图生视频'
+      : '纯文生视频'
+
+  const customMoreSummary = [
+    shot.continuityFromPrev && shotIndex > 0 ? '续拍' : '',
+    shot.dubMode ? '无损配音' : '',
+    shot.remakeEnabled ? `换装重制${shot.remakePins.length ? `(${shot.remakePins.length}锚)` : ''}` : '',
+    shot.refmodId ? '角色卡' : '',
+    shot.maskRelPath ? '蒙版' : '',
+    shot.loras.length ? `${shot.loras.length} LoRA` : ''
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  const switchWorkflowTab = (tab: WorkflowTab) => {
+    if (tab === 'video') {
+      const hasRefs = Boolean(shot.refs.length || /<Picture\s+\d+\s*>/i.test(shot.prompt || ''))
+      updateActiveShot((s) => ({ ...s, mode: hasRefs ? 'rv2v' : 'v2v' }))
+    } else if (tab === 'ref') {
+      updateActiveShot((s) => ({ ...s, mode: 'r2v', remakeEnabled: false }))
+    } else {
+      updateActiveShot((s) => ({ ...s, mode: inferKeyframeMode(s), remakeEnabled: false }))
+    }
+  }
+
+  const handleRunThisShot = () => {
+    if (doctor && !doctor.inventory.videoReady) {
+      pushToast('error', '请先在「模型中心」安装或关联视频核心模型')
+      void goHome('models')
+      return
+    }
+    void runShot(shot.id)
+  }
+
+  const handlePickFrame = async (field: 'startFrame' | 'endFrame') => {
+    const files = await telaApi.pickMediaFiles('image', false)
+    if (!files.length) return
+    try {
+      const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
+      updateActiveShot((s) => {
+        const patch = { [field]: res.media } as Pick<DirectorShot, 'startFrame' | 'endFrame'>
+        return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
+      })
+    } catch (err) {
+      pushToast('error', String(err))
+    }
+  }
+
+  const handleClearFrame = (field: 'startFrame' | 'endFrame') => {
+    updateActiveShot((s) => {
+      const patch = { [field]: null } as Pick<DirectorShot, 'startFrame' | 'endFrame'>
+      return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
+    })
+  }
+
+  const handleSwapFrames = () => {
+    updateActiveShot((s) => {
+      const patch = { startFrame: s.endFrame, endFrame: s.startFrame }
+      return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
+    })
+  }
+
+  const handleGrabPrevLastFrame = async () => {
+    if (!prevShot) return
+    const prevActive = getActiveShotTake(prevShot)
+    if (prevActive) {
+      setRelaying(true)
+      try {
+        const at = Math.max(0, (prevActive.durationSec || prevShot.durationSec || 5) - 0.08)
+        const res = await telaApi.captureVideoFrame(project.id, prevActive.relPath, at)
+        updateActiveShot((s) => {
+          const patch = { startFrame: res.media }
+          return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
+        })
+        pushToast('success', '已截取上一镜尾帧作为本镜首帧')
+      } catch (err) {
+        pushToast('error', String(err))
+      } finally {
+        setRelaying(false)
+      }
+      return
+    }
+    const fallback = prevShot.endFrame || prevShot.startFrame
+    if (fallback) {
+      updateActiveShot((s) => {
+        const patch = { startFrame: fallback }
+        return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
+      })
+      pushToast('success', '已承接上一镜参考帧作为本镜首帧')
+    }
+  }
+
+  const handleImportSourceVideo = async () => {
+    const files = await telaApi.pickMediaFiles('video', false)
+    if (!files.length) return
+    setImportingSource(true)
+    try {
+      const clip = await telaApi.importSourceClip(project.id, files[0])
+      updateProject(
+        (p) => ({
+          ...p,
+          sourceTimeline: { clips: [clip] }
+        }),
+        true
+      )
+      pushToast('success', `已载入源视频（${clip.durationSec.toFixed(1)}s）`)
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setImportingSource(false)
+    }
+  }
+
+  const handleAddLocalRef = async (kind: DirectorAssetKind) => {
+    const quota = refUsage[kind]
+    if (quota.remaining <= 0) {
+      pushToast('error', `当前分镜该类参考素材已达上限 (${quota.count}/${quota.limit})`)
+      return
+    }
+    const files = await telaApi.pickMediaFiles(kind, true)
+    if (!files.length) return
+    const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
+    const sharedOffset =
+      kind === 'image'
+        ? project.shared.images.length
+        : kind === 'video'
+          ? project.shared.videos.length
+          : project.shared.audios.length
+    const nextList = [...shot[listKey]]
+    let rem = quota.remaining
+    let added = 0
+    for (const fp of files) {
+      if (rem <= 0) break
+      try {
+        const res = await telaApi.importProjectMedia(project.id, fp, kind)
+        const slotIndex = getNextSlotIndex(nextList, sharedOffset)
+        const rawName = (res.media.originalName || '').replace(/\.[^.]+$/, '')
+        nextList.push({
+          id: createAssetId(),
+          kind,
+          slotIndex,
+          alias: rawName.slice(0, 12) || (kind === 'image' ? '参考图' : kind === 'video' ? '参考视频' : '参考音色'),
+          relPath: res.media.relPath,
+          originalName: res.media.originalName,
+          thumbRelPath: res.thumbRelPath
+        })
+        rem -= 1
+        added += 1
+      } catch (err) {
+        pushToast('error', String(err))
+      }
+    }
+    if (added > 0) {
+      updateActiveShot((s) => ({
+        ...s,
+        [listKey]: nextList,
+        mode: isVideoEditTab ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v'
+      }))
+      pushToast('success', `已添加 ${added} 份本镜参考素材`)
+    }
+  }
+
+  const handleRemoveLocalRef = async (kind: DirectorAssetKind, assetId: string, relPath: string) => {
+    const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
+    updateActiveShot((s) => {
+      const nextList = s[listKey].filter((a) => a.id !== assetId)
+      const hasMention = /<Picture\s+\d+\s*>/i.test(s.prompt || '')
+      return {
+        ...s,
+        [listKey]: nextList,
+        mode:
+          isVideoEditTab && kind === 'image' && nextList.length === 0 && !hasMention
+            ? 'v2v'
+            : s.mode
+      }
+    })
+    await telaApi.removeProjectFile(project.id, relPath).catch(() => {})
+  }
+
+  const handlePromptChange = (val: string) => {
+    updateActiveShot((s) => {
+      const hasTag = /<(Picture|Video|Audio)\s+\d+\s*>/i.test(val)
+      const hasPicTag = /<Picture\s+\d+\s*>/i.test(val)
+      let nextMode = s.mode
+      if (isKeyframeTab && hasTag) {
+        nextMode = 'r2v'
+      } else if (s.mode === 'v2v' && hasPicTag) {
+        nextMode = 'rv2v'
+      }
+      return { ...s, prompt: val, mode: nextMode }
+    })
+  }
+
+  const handleAddRemakePin = async () => {
+    const files = await telaApi.pickMediaFiles('image', false)
+    if (!files.length) return
+    try {
+      const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
+      updateActiveShot((s) => ({
+        ...s,
+        remakePins: [
+          ...s.remakePins,
+          { id: createAssetId(), relPath: res.media.relPath, frame: 0 }
+        ]
+      }))
+      pushToast('success', '已添加关键帧换装定锚图')
+    } catch (err) {
+      pushToast('error', String(err))
+    }
+  }
+
+  const handleRemoveRemakePin = async (pinId: string, relPath: string) => {
+    updateActiveShot((s) => ({
+      ...s,
+      remakePins: s.remakePins.filter((p) => p.id !== pinId)
+    }))
+    await telaApi.removeProjectFile(project.id, relPath).catch(() => {})
+  }
+
+  const handleClearMask = async () => {
+    const old = shot.maskRelPath
+    updateActiveShot((s) => ({ ...s, maskRelPath: null, facefix: false }))
+    if (old) await telaApi.removeProjectFile(project.id, old).catch(() => {})
+  }
+
+  const handleDeleteTake = async (take: DirectorShotTake) => {
+    try {
+      const updated = await telaApi.deleteShotTake(project.id, shot.id, take.id)
+      useStudioStore.setState({ activeProject: updated })
+      pushToast('info', '已删除该版本成片')
+    } catch (err) {
+      pushToast('error', String(err))
+    }
+  }
+
+  const handleRelayTailFrame = async (take: DirectorShotTake) => {
+    setRelaying(true)
+    try {
+      const captureAt = Math.max(0, (take.durationSec || shot.durationSec || 5) - 0.08)
+      const res = await telaApi.captureVideoFrame(project.id, take.relPath, captureAt)
+      const nextShot = project.shots[shotIndex + 1]
+      if (nextShot) {
+        updateProject(
+          (p) => ({
+            ...p,
+            shots: p.shots.map((s) =>
+              s.id === nextShot.id
+                ? {
+                    ...s,
+                    mode: s.mode === 't2v' ? 'i2v' : s.mode,
+                    startFrame: res.media
+                  }
+                : s
+            )
+          }),
+          true
+        )
+        setActiveShotId(nextShot.id)
+        pushToast('success', `已截取尾帧并设为「${nextShot.title}」首帧`)
+      } else {
+        const created = {
+          ...createEmptyShot(project.shots.length + 1, 'i2v', ''),
+          startFrame: res.media
+        }
+        updateProject((p) => ({ ...p, shots: [...p.shots, created] }), true)
+        setActiveShotId(created.id)
+        pushToast('success', `已截取尾帧并新建接力分镜「${created.title}」`)
+      }
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setRelaying(false)
+    }
+  }
+
+  const handleToggleStar = (takeId: string) => {
+    updateActiveShot((s) => ({
+      ...s,
+      takes: s.takes.map((t) => (t.id === takeId ? { ...t, starred: !t.starred } : t))
+    }))
+  }
+
+  const handleLockSeed = (seed: number) => {
+    updateProject((p) => ({
+      ...p,
+      pipeline: { ...p.pipeline, seed, autoRandomSeed: false }
+    }))
+    pushToast('success', `已固定种子 ${seed}`)
+  }
+
+  return (
+    <aside
+      style={{ width }}
+      className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--studio-surface)]"
+    >
+      {/* 顶部标题条：编号 + 分镜名称 + 右侧「生成本镜」按钮 */}
+      <div className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--studio-border)] px-3.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-[var(--studio-primary)] font-mono text-xs font-bold tabular-nums text-[var(--studio-primary-ink)]">
+            {String(shotIndex + 1).padStart(2, '0')}
+          </span>
+          <Input
+            value={shot.title}
+            onChange={(e) => updateActiveShot((s) => ({ ...s, title: e.target.value }))}
+            aria-label="分镜名称"
+            className="h-8.5 min-w-0 flex-1 border-transparent bg-transparent px-2 text-[15px] font-semibold hover:bg-[var(--studio-surface-2)] focus:border-[var(--studio-accent)] focus:bg-[var(--studio-surface)]"
+          />
+        </div>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="sm"
+              variant={hasGeneratedTakes ? 'secondary' : 'default'}
+              disabled={anyJobRunning}
+              onClick={handleRunThisShot}
+              className="shrink-0 rounded-full px-3.5 font-semibold"
+            >
+              {isThisShotRunning ? (
+                <>
+                  <IconLoader2 className="animate-spin text-[var(--studio-accent)]" />
+                  生成中
+                </>
+              ) : hasGeneratedTakes ? (
+                <>
+                  <IconRefresh />
+                  重新生成
+                </>
+              ) : (
+                <>
+                  <IconSparkles />
+                  生成本镜
+                </>
+              )}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {hasGeneratedTakes ? '重新生成当前分镜 (Ctrl+Enter)' : '单独生成当前分镜 (Ctrl+Enter)'}
+          </TooltipContent>
+        </Tooltip>
+      </div>
+
+      {/* 主可滚动区 */}
+      <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4.5">
+        {/* 精简 3 模式分段切换（参考工作台：首尾帧 / 全能参考 / 视频重绘） */}
+        <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--studio-surface-2)] p-1.5">
+          {WORKFLOW_TABS.map((tab) => {
+            const active = activeWorkflowTab === tab.key
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                title={tab.hint}
+                onClick={() => switchWorkflowTab(tab.key)}
+                className={cn(
+                  'inline-flex items-center justify-center gap-1.5 rounded-lg py-2 px-2 text-[13.5px] font-medium transition cursor-pointer',
+                  active
+                    ? 'bg-[var(--studio-surface)] text-foreground shadow-xs font-semibold'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <span className={cn(active ? 'text-[var(--studio-accent)]' : 'opacity-75')}>
+                  {tab.icon}
+                </span>
+                <span>{tab.label}</span>
+              </button>
+            )
+          })}
+        </div>
+
+        {/* 模式 1：首 / 尾帧（可选：空=纯文生，填首帧=图生，填首尾帧=首尾帧过渡） */}
+        {isKeyframeTab && (
+          <div className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[13px] font-semibold text-foreground">首 / 尾帧（可选）</span>
+                <Badge variant="secondary" className="text-[11px] px-2 py-0.5">
+                  {keyframeModeBadge}
+                </Badge>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onOpenWorkshop('startFrame')}
+                  className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-[var(--studio-accent)] hover:bg-blue-500/20 cursor-pointer"
+                >
+                  <IconSparkles className="size-3.5" />
+                  AI生图
+                </button>
+                {canGrabPrevLastFrame && (
+                  <button
+                    type="button"
+                    disabled={relaying}
+                    onClick={() => void handleGrabPrevLastFrame()}
+                    className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    <IconLink className="size-3.5" />
+                    接上镜尾帧
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {(['startFrame', 'endFrame'] as const).map((field, idx) => {
+                const label = field === 'startFrame' ? '首帧' : '尾帧'
+                const refMedia = shot[field]
+                return (
+                  <React.Fragment key={field}>
+                    {idx === 1 && (shot.startFrame || shot.endFrame) && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            onClick={handleSwapFrames}
+                            className="flex size-7 shrink-0 items-center justify-center rounded-full border border-[var(--studio-border)] bg-[var(--studio-surface-2)] text-muted-foreground hover:text-foreground cursor-pointer"
+                          >
+                            <IconArrowsLeftRight className="size-3.5" />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>互换首尾帧</TooltipContent>
+                      </Tooltip>
+                    )}
+
+                    <div className="group relative flex-1">
+                      <button
+                        type="button"
+                        onClick={() => void handlePickFrame(field)}
+                        className="relative flex aspect-video w-full flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/55 text-xs text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground cursor-pointer"
+                      >
+                        {refMedia ? (
+                          <img
+                            src={buildMediaUrl(refMedia.relPath)}
+                            alt={label}
+                            className="absolute inset-0 size-full bg-[#141518] object-contain"
+                          />
+                        ) : (
+                          <>
+                            <IconUpload className="size-4.5 opacity-75" />
+                            <span>{label}（可选）</span>
+                          </>
+                        )}
+                        <span className="absolute left-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10.5px] font-semibold text-white">
+                          {label}
+                        </span>
+                      </button>
+
+                      {refMedia && (
+                        <button
+                          type="button"
+                          title={`清除${label}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleClearFrame(field)
+                          }}
+                          className="absolute right-1.5 top-1.5 flex size-6 items-center justify-center rounded-full bg-black/70 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100 cursor-pointer"
+                        >
+                          <IconX className="size-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </React.Fragment>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 模式 3：源视频片段区间裁剪（视频重绘 / 无损配音） */}
+        {(isVideoEditTab || shot.dubMode) && (
+          <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 p-3">
+            <div className="flex items-center justify-between text-[13px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+                <IconScissors className="size-4 text-[var(--studio-accent)]" />
+                源视频片段范围
+              </span>
+              {sourceClip ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateActiveShot((s) => ({ ...s, sourceStartSec: null, sourceEndSec: null }))
+                  }
+                  className="text-xs text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
+                >
+                  全段 ({sourceClip.durationSec.toFixed(1)}s)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={importingSource}
+                  onClick={() => void handleImportSourceVideo()}
+                  className="inline-flex items-center gap-1 rounded-full bg-blue-500/12 px-2.5 py-0.5 text-xs font-medium text-[var(--studio-accent)] hover:bg-blue-500/20 cursor-pointer"
+                >
+                  <IconUpload className="size-3.5" />
+                  {importingSource ? '载入中…' : '导入源视频'}
+                </button>
+              )}
+            </div>
+
+            {sourceClip ? (
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs text-muted-foreground">起始时间 (秒)</span>
+                  <Input
+                    type="number"
+                    step={0.1}
+                    min={0}
+                    max={Math.max(0, sourceClip.durationSec - 0.3)}
+                    value={shot.sourceStartSec ?? 0}
+                    onChange={(e) => {
+                      const v = Math.max(
+                        0,
+                        Math.min(sourceClip.durationSec - 0.2, Number(e.target.value) || 0)
+                      )
+                      updateActiveShot((s) => ({
+                        ...s,
+                        sourceStartSec: Number(v.toFixed(2)),
+                        sourceEndSec: s.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))
+                      }))
+                    }}
+                    className="h-8.5 tabular-nums"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs text-muted-foreground">结束时间 (秒)</span>
+                  <Input
+                    type="number"
+                    step={0.1}
+                    min={0.3}
+                    max={sourceClip.durationSec}
+                    value={shot.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))}
+                    onChange={(e) => {
+                      const st = shot.sourceStartSec ?? 0
+                      const v = Math.max(
+                        st + 0.3,
+                        Math.min(
+                          sourceClip.durationSec,
+                          Number(e.target.value) || sourceClip.durationSec
+                        )
+                      )
+                      updateActiveShot((s) => ({
+                        ...s,
+                        sourceStartSec: s.sourceStartSec ?? 0,
+                        sourceEndSec: Number(v.toFixed(2))
+                      }))
+                    }}
+                    className="h-8.5 tabular-nums"
+                  />
+                </label>
+              </div>
+            ) : (
+              <p className="text-xs text-amber-600 dark:text-amber-300">
+                请先导入一段源视频作为重绘底片（也可在左侧「源片轨」管理）
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* 模式 2 & 3：本镜参考素材快捷区（全能参考 / 视频重绘） */}
+        {!isKeyframeTab && (
+          <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="font-semibold text-foreground text-[13px]">本镜参考</span>
+                <span className="rounded-full bg-[var(--studio-surface)] px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                  图 {refUsage.image.count}/{refUsage.image.limit}
+                  {refUsage.video.count > 0 ? ` · 视 ${refUsage.video.count}/${refUsage.video.limit}` : ''}
+                  {refUsage.audio.count > 0 ? ` · 音 ${refUsage.audio.count}/${refUsage.audio.limit}` : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void handleAddLocalRef('image')}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface)] px-2 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
+                >
+                  <IconPhoto className="size-3.5 text-emerald-500" />
+                  +图
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleAddLocalRef('audio')}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface)] px-2 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
+                >
+                  <IconMusic className="size-3.5 text-amber-500" />
+                  +音
+                </button>
+                {!isVideoEditTab && (
+                  <button
+                    type="button"
+                    onClick={() => void handleAddLocalRef('video')}
+                    className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface)] px-2 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
+                  >
+                    <IconVideo className="size-3.5 text-sky-500" />
+                    +视
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {shot.refs.length > 0 && (
+              <div className="grid grid-cols-3 gap-2">
+                {shot.refs.map((img) => {
+                  const tag = officialTagForAsset('image', img.slotIndex + 1)
+                  return (
+                    <div
+                      key={img.id}
+                      onClick={() => requestInsertMention(tag)}
+                      title={`点击插入 ${tag}`}
+                      className="group relative aspect-square cursor-pointer overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[#141518]"
+                    >
+                      <img
+                        src={buildMediaUrl(img.relPath)}
+                        alt={img.alias}
+                        className="size-full object-cover"
+                      />
+                      <span className="absolute left-1 top-1 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                        {img.alias || `图${img.slotIndex + 1}`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleRemoveLocalRef('image', img.id, img.relPath)
+                        }}
+                        className="absolute right-1 top-1 flex size-5 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100 cursor-pointer"
+                      >
+                        <IconX className="size-3" />
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            {(shot.refVideos.length > 0 || shot.refAudios.length > 0) && (
+              <div className="flex flex-wrap gap-1.5">
+                {shot.refVideos.map((vid) => {
+                  const tag = officialTagForAsset('video', vid.slotIndex + 1)
+                  return (
+                    <span
+                      key={vid.id}
+                      onClick={() => requestInsertMention(tag)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-xs font-medium text-sky-700 dark:text-sky-300"
+                    >
+                      <IconVideo className="size-3.5" />
+                      <span className="max-w-[96px] truncate">{vid.alias || `视${vid.slotIndex + 1}`}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleRemoveLocalRef('video', vid.id, vid.relPath)
+                        }}
+                        className="hover:text-rose-500 cursor-pointer"
+                      >
+                        <IconX className="size-3" />
+                      </button>
+                    </span>
+                  )
+                })}
+                {shot.refAudios.map((aud) => {
+                  const tag = officialTagForAsset('audio', aud.slotIndex + 1)
+                  return (
+                    <span
+                      key={aud.id}
+                      onClick={() => requestInsertMention(tag)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-700 dark:text-amber-300"
+                    >
+                      <IconMusic className="size-3.5" />
+                      <span className="max-w-[96px] truncate">{aud.alias || `音${aud.slotIndex + 1}`}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleRemoveLocalRef('audio', aud.id, aud.relPath)
+                        }}
+                        className="hover:text-rose-500 cursor-pointer"
+                      >
+                        <IconX className="size-3" />
+                      </button>
+                    </span>
+                  )
+                })}
+              </div>
+            )}
+
+            {shot.refs.length === 0 && shot.refVideos.length === 0 && shot.refAudios.length === 0 && (
+              <div className="text-xs text-muted-foreground">
+                可在提示词中输入 <span className="font-mono font-semibold text-foreground">@</span> 引用左侧剧组资产，或点击右上角添加本镜专属参考
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 提示词与 @ 芯片编辑器 */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-foreground">
+              <IconFileDescription className="size-4 text-[var(--studio-accent)]" />
+              画面与动作描述
+            </span>
+            <button
+              type="button"
+              onClick={() => setCommonOpen((o) => !o)}
+              className="text-[13px] font-medium text-muted-foreground hover:text-[var(--studio-accent)] transition-colors cursor-pointer"
+            >
+              {commonOpen ? '收起全局风格' : '全局风格前缀'}
+            </button>
+          </div>
+
+          {commonOpen && (
+            <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 p-3">
+              <div className="flex items-center justify-between text-[13px]">
+                <span className="font-medium text-foreground">全片统一叠加画风前缀</span>
+                <Switch
+                  checked={project.shared.commonEnabled}
+                  onCheckedChange={(checked) =>
+                    updateProject((p) => ({
+                      ...p,
+                      shared: { ...p.shared, commonEnabled: checked }
+                    }))
+                  }
+                />
+              </div>
+              <Textarea
+                rows={2}
+                value={project.shared.commonPrompt}
+                onChange={(e) =>
+                  updateProject((p) => ({
+                    ...p,
+                    shared: { ...p.shared, commonPrompt: e.target.value }
+                  }))
+                }
+                placeholder="例如：35mm 电影胶片质感，自然窗光，细腻皮肤纹理…"
+                className="min-h-[72px] text-[15px]"
+              />
+            </div>
+          )}
+
+          <DirectorMentionEditor
+            value={shot.prompt}
+            onChange={handlePromptChange}
+            mentions={mentionCatalog}
+            canInsertMention={(tag) => checkCanInsertMentionForShot(project, shot, tag)}
+            onBlocked={(reason) => pushToast('error', reason)}
+            externalInsert={pendingMentionInsert}
+          />
+
+          {/* 本镜已生效 @ 素材引用状态条 */}
+          {activeMentions.length > 0 && (
+            <div className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-2.5">
+              <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
+                <span className="font-semibold text-foreground">本镜生效参考素材</span>
+                <span>
+                  图 {refUsage.image.count}/{refUsage.image.limit} · 视 {refUsage.video.count}/{refUsage.video.limit} · 音 {refUsage.audio.count}/{refUsage.audio.limit}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {activeMentions.map((m) => (
+                  <span
+                    key={`${m.kind}:${m.slotNumber}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] px-2 py-1 text-xs font-medium text-foreground"
+                  >
+                    {m.thumbUrl && (
+                      <img src={m.thumbUrl} alt="" className="size-4.5 rounded object-cover" />
+                    )}
+                    <span className="max-w-[110px] truncate">{m.displayLabel}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 镜头时长卡片 */}
+        <div className="flex flex-col gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 p-3.5">
+          <div className="flex items-center justify-between text-sm">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+              <IconClock className="size-4 text-[var(--studio-accent)]" />
+              镜头时长
+            </span>
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+              {shot.durationSec.toFixed(1)}s ({alignedFrames}帧 · 约{alignedSeconds}s)
+            </span>
+          </div>
+          <Slider
+            min={1}
+            max={12}
+            step={0.5}
+            value={[Math.min(12, shot.durationSec)]}
+            onValueChange={([v]) => updateActiveShot((s) => ({ ...s, durationSec: v }))}
+          />
+          <div className="grid grid-cols-4 gap-1.5">
+            {[3, 5, 8, 10].map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                onClick={() => updateActiveShot((s) => ({ ...s, durationSec: sec }))}
+                className={cn(
+                  'rounded-lg py-1.5 text-[13px] font-medium tabular-nums transition cursor-pointer',
+                  Math.abs(shot.durationSec - sec) < 0.25
+                    ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                    : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                )}
+              >
+                {sec}秒
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 折叠「更多本镜选项」 */}
+        <div className="border-t border-[var(--studio-border)] pt-2.5">
+          <button
+            type="button"
+            onClick={() => setShowMoreOptions((o) => !o)}
+            className="flex w-full items-center justify-between py-1.5 text-[13.5px] font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 truncate">
+              <IconAdjustmentsHorizontal className="size-4 shrink-0" />
+              更多本镜选项
+              {customMoreSummary && (
+                <span className="ml-1 font-normal text-[var(--studio-accent)]">
+                  ({customMoreSummary})
+                </span>
+              )}
+            </span>
+            <IconChevronDown
+              className={cn('size-4.5 shrink-0 transition-transform', showMoreOptions && 'rotate-180')}
+            />
+          </button>
+
+          {showMoreOptions && (
+            <div className="mt-3 flex flex-col gap-3.5 text-sm">
+              {/* 本镜生成声音（仅视频重绘模式展示「保留源片原声」） */}
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[13px] text-muted-foreground">本镜生成声音</span>
+                {(() => {
+                  const showSourceOption =
+                    isVideoEditTab || (shot.audioOverride && shot.audioMode === 'source')
+                  const opts: Array<{ v: 'follow' | DirectorAudioMode; l: string }> = showSourceOption
+                    ? [
+                        { v: 'follow', l: '跟随工程' },
+                        { v: 'source', l: '保留原声' },
+                        { v: 'generate', l: 'AI 重配' },
+                        { v: 'mute', l: '静音' }
+                      ]
+                    : [
+                        { v: 'follow', l: '跟随工程' },
+                        { v: 'generate', l: 'AI 配音' },
+                        { v: 'mute', l: '静音' }
+                      ]
+                  return (
+                    <div
+                      className={cn(
+                        'grid gap-1 rounded-xl bg-[var(--studio-surface-2)] p-1 text-xs font-medium',
+                        showSourceOption ? 'grid-cols-4' : 'grid-cols-3'
+                      )}
+                    >
+                      {opts.map((opt) => {
+                        const active =
+                          opt.v === 'follow'
+                            ? !shot.audioOverride
+                            : shot.audioOverride && shot.audioMode === opt.v
+                        return (
+                          <button
+                            key={opt.v}
+                            type="button"
+                            onClick={() =>
+                              updateActiveShot((s) =>
+                                opt.v === 'follow'
+                                  ? { ...s, audioOverride: false }
+                                  : { ...s, audioOverride: true, audioMode: opt.v as DirectorAudioMode }
+                              )
+                            }
+                            className={cn(
+                              'rounded-lg py-1.5 transition cursor-pointer',
+                              active
+                                ? 'bg-[var(--studio-surface)] text-foreground shadow-xs'
+                                : 'text-muted-foreground hover:text-foreground'
+                            )}
+                          >
+                            {opt.l}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )
+                })()}
+              </div>
+
+              {/* 承接上一镜续拍 */}
+              {shotIndex > 0 && (
+                <div className="flex flex-col gap-3 rounded-xl bg-[var(--studio-surface-2)]/55 px-3.5 py-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-[13.5px] font-medium text-foreground">承接上一镜续拍</div>
+                      <div className="text-xs text-muted-foreground mt-0.5">
+                        {hasPrevTake ? '基于上镜尾部自然衔接续写' : '需先生成上一镜成片'}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={shot.continuityFromPrev}
+                      onCheckedChange={(checked) =>
+                        updateActiveShot((s) => ({ ...s, continuityFromPrev: checked }))
+                      }
+                    />
+                  </div>
+                  {shot.continuityFromPrev && (
+                    <div className="flex flex-col gap-2.5 pt-1">
+                      <div className="flex flex-col gap-1">
+                        <div className="flex justify-between text-xs text-muted-foreground">
+                          <span>衔接重叠帧</span>
+                          <span className="font-mono tabular-nums text-foreground">
+                            {shot.continuityOverlap} 帧
+                          </span>
+                        </div>
+                        <Slider
+                          min={9}
+                          max={45}
+                          step={1}
+                          value={[shot.continuityOverlap]}
+                          onValueChange={([v]) => updateActiveShot((s) => ({ ...s, continuityOverlap: v }))}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex justify-between text-xs text-muted-foreground">
+                          <span>衔接柔化重绘幅度</span>
+                          <span className="font-mono tabular-nums text-foreground">
+                            {shot.continuityRedraw.toFixed(2)}
+                          </span>
+                        </div>
+                        <Slider
+                          min={0}
+                          max={0.4}
+                          step={0.02}
+                          value={[shot.continuityRedraw]}
+                          onValueChange={([v]) => updateActiveShot((s) => ({ ...s, continuityRedraw: v }))}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 视频重绘专属选项与关键帧换装定锚 */}
+              {isVideoEditTab && (
+                <div className="flex flex-col gap-3 rounded-xl bg-[var(--studio-surface-2)]/55 px-3.5 py-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13.5px] font-medium text-foreground">保留原画面，仅生成配音</span>
+                    <Switch
+                      checked={shot.dubMode}
+                      onCheckedChange={(checked) => updateActiveShot((s) => ({ ...s, dubMode: checked }))}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13.5px] font-medium text-foreground">人物换装 / 换人重制</span>
+                    <Switch
+                      checked={shot.remakeEnabled}
+                      onCheckedChange={(checked) =>
+                        updateActiveShot((s) => ({ ...s, remakeEnabled: checked }))
+                      }
+                    />
+                  </div>
+
+                  {shot.remakeEnabled && (
+                    <div className="flex flex-col gap-2 border-t border-[var(--studio-border)] pt-2.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                          <IconPin className="size-4 text-[var(--studio-accent)]" />
+                          关键帧定锚 ({shot.remakePins.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleAddRemakePin()}
+                          className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                        >
+                          <IconPlus className="size-3.5" />
+                          添加定锚图
+                        </button>
+                      </div>
+                      {shot.remakePins.map((pin) => (
+                        <div
+                          key={pin.id}
+                          className="flex items-center gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] p-1.5"
+                        >
+                          <img
+                            src={buildMediaUrl(pin.relPath)}
+                            alt=""
+                            className="size-10 rounded-md object-cover shrink-0"
+                          />
+                          <div className="flex flex-1 items-center gap-1.5 text-xs">
+                            <span className="text-muted-foreground shrink-0">第</span>
+                            <Input
+                              type="number"
+                              min={0}
+                              max={515}
+                              value={pin.frame}
+                              onChange={(e) =>
+                                updateActiveShot((s) => ({
+                                  ...s,
+                                  remakePins: s.remakePins.map((p) =>
+                                    p.id === pin.id ? { ...p, frame: Math.max(0, Number(e.target.value) || 0) } : p
+                                  )
+                                }))
+                              }
+                              className="h-7.5 w-18 text-center tabular-nums"
+                            />
+                            <span className="text-muted-foreground shrink-0">帧</span>
+                          </div>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            onClick={() => void handleRemoveRemakePin(pin.id, pin.relPath)}
+                          >
+                            <IconTrash className="text-muted-foreground hover:text-rose-500" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 角色固定卡与强度（严格限定 0.1~1.0） */}
+              {refmods.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <span className="text-[13px] text-muted-foreground">角色固定卡</span>
+                  <Select
+                    value={shot.refmodId || '__none__'}
+                    onValueChange={(v) =>
+                      updateActiveShot((s) => ({ ...s, refmodId: v === '__none__' ? null : v }))
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="不使用" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="__none__">不使用</SelectItem>
+                        {refmods.map((rm) => (
+                          <SelectItem key={rm} value={rm}>
+                            {rm}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+
+                  {shot.refmodId && (
+                    <div className="flex flex-col gap-1 px-1">
+                      <div className="flex justify-between text-xs text-muted-foreground">
+                        <span>角色卡约束强度</span>
+                        <span className="font-mono tabular-nums text-foreground">
+                          {Math.min(1, shot.refmodStrength).toFixed(2)}
+                        </span>
+                      </div>
+                      <Slider
+                        min={0.1}
+                        max={1.0}
+                        step={0.05}
+                        value={[Math.min(1, shot.refmodStrength)]}
+                        onValueChange={([v]) => updateActiveShot((s) => ({ ...s, refmodStrength: v }))}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 局部蒙版与人脸精修 */}
+              {shot.maskRelPath && (
+                <div className="flex flex-col gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/8 p-3">
+                  <div className="flex items-center justify-between text-[13px]">
+                    <span className="font-semibold text-rose-600 dark:text-rose-300">已启用局部重绘蒙版</span>
+                    <button
+                      type="button"
+                      onClick={handleClearMask}
+                      className="text-muted-foreground hover:text-foreground cursor-pointer"
+                    >
+                      清除
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between text-[13px]">
+                    <span className="text-foreground">人脸精修增强</span>
+                    <Switch
+                      checked={shot.facefix}
+                      onCheckedChange={(checked) => updateActiveShot((s) => ({ ...s, facefix: checked }))}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* 本镜附加 LoRA */}
+              {doctor && doctor.inventory.loras.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[13px] text-muted-foreground">
+                    <span className="inline-flex items-center gap-1.5">
+                      <IconLayersSubtract className="size-4" />
+                      本镜风格 LoRA ({shot.loras.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateActiveShot((s) => ({
+                          ...s,
+                          loras: [
+                            ...s.loras,
+                            { name: doctor.inventory.loras[0], strength: 0.8, mode: 'fold', active: true }
+                          ]
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                    >
+                      <IconPlus className="size-3.5" />
+                      添加
+                    </button>
+                  </div>
+
+                  {shot.loras.map((lora, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-center gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 p-2"
+                    >
+                      <Select
+                        value={lora.name}
+                        onValueChange={(v) =>
+                          updateActiveShot((s) => ({
+                            ...s,
+                            loras: s.loras.map((x, i) => (i === idx ? { ...x, name: v } : x))
+                          }))
+                        }
+                      >
+                        <SelectTrigger className="h-8.5 flex-1 text-[13px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            {doctor.inventory.loras.map((name) => (
+                              <SelectItem key={name} value={name}>
+                                {name}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                      <Input
+                        type="number"
+                        step={0.1}
+                        min={-2}
+                        max={2}
+                        value={lora.strength}
+                        onChange={(e) =>
+                          updateActiveShot((s) => ({
+                            ...s,
+                            loras: s.loras.map((x, i) =>
+                              i === idx ? { ...x, strength: Number(e.target.value) } : x
+                            )
+                          }))
+                        }
+                        className="h-8.5 w-16 text-center tabular-nums"
+                      />
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        onClick={() =>
+                          updateActiveShot((s) => ({
+                            ...s,
+                            loras: s.loras.filter((_, i) => i !== idx)
+                          }))
+                        }
+                      >
+                        <IconTrash className="text-muted-foreground hover:text-rose-500" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 底部版本历史带（支持右键菜单 + 尾帧接力） */}
+      <div className="shrink-0 border-t border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 px-4 py-3">
+        <div className="mb-2.5 flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-foreground">
+            <IconHistory className="size-4 text-[var(--studio-accent)]" />
+            已生成版本 ({shot.takes.length})
+          </span>
+          {activeTake ? (
+            <div className="flex items-center gap-1.5">
+              {activeTake.width && activeTake.height && (
+                <Badge variant="secondary" className="font-mono text-[11px] px-1.5">
+                  {activeTake.width}×{activeTake.height}
+                </Badge>
+              )}
+              <button
+                type="button"
+                disabled={relaying}
+                onClick={() => void handleRelayTailFrame(activeTake)}
+                title="截取当前版本尾帧并设为下一镜首帧"
+                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--studio-accent)] hover:underline disabled:opacity-50 cursor-pointer"
+              >
+                <IconArrowRightCircle className="size-4" />
+                尾帧接力
+              </button>
+            </div>
+          ) : (
+            <span className="text-xs text-muted-foreground">点选切换成片</span>
+          )}
+        </div>
+
+        {shot.takes.length > 0 ? (
+          <div className="flex gap-2.5 overflow-x-auto pb-1">
+            {shot.takes.map((take, idx) => {
+              const isSelected = activeTake?.id === take.id
+              const thumb = take.thumbRelPath ? buildMediaUrl(take.thumbRelPath) : ''
+              const verLabel = `V${shot.takes.length - idx}`
+              return (
+                <ContextMenu key={take.id}>
+                  <ContextMenuTrigger asChild>
+                    <div
+                      onClick={() => updateActiveShot((s) => ({ ...s, activeTakeId: take.id }))}
+                      className={cn(
+                        'group relative w-28 shrink-0 cursor-pointer overflow-hidden rounded-xl border-2 transition',
+                        isSelected
+                          ? 'border-[var(--studio-accent)] shadow-sm'
+                          : 'border-transparent opacity-75 hover:opacity-100'
+                      )}
+                    >
+                      <div className="relative aspect-video w-full overflow-hidden bg-[#141518]">
+                        {thumb ? (
+                          <img src={thumb} alt="" className="absolute inset-0 size-full object-contain" />
+                        ) : (
+                          <div className="flex size-full items-center justify-center text-xs text-white/75">
+                            {verLabel}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-between bg-[var(--studio-surface)] px-2 py-1.5 text-xs">
+                        <span className="font-semibold tabular-nums text-foreground">{verLabel}</span>
+                        {take.seed && (
+                          <button
+                            type="button"
+                            title={`固定此版本种子 (${take.seed})`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleLockSeed(take.seed!)
+                            }}
+                            className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-[var(--studio-surface-2)] hover:text-[var(--studio-accent)] cursor-pointer"
+                          >
+                            <IconLock className="size-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleToggleStar(take.id)
+                        }}
+                        className="absolute left-1.5 top-1.5 flex size-6 items-center justify-center rounded-full bg-black/65 text-amber-400 cursor-pointer"
+                      >
+                        <IconStar className={cn('size-3.5', take.starred ? 'fill-current' : 'text-white/75')} />
+                      </button>
+                      <button
+                        type="button"
+                        title="删除此版本"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleDeleteTake(take)
+                        }}
+                        className="absolute right-1.5 top-1.5 flex size-6 items-center justify-center rounded-full bg-black/65 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100 cursor-pointer"
+                      >
+                        <IconX className="size-3.5" />
+                      </button>
+                    </div>
+                  </ContextMenuTrigger>
+
+                  <ContextMenuContent>
+                    <ContextMenuLabel>
+                      {verLabel}
+                      {take.wallMs ? ` · 耗时 ${(take.wallMs / 1000).toFixed(1)}s` : ''}
+                    </ContextMenuLabel>
+                    <ContextMenuItem onClick={() => void handleRelayTailFrame(take)}>
+                      <IconArrowRightCircle className="text-[var(--studio-accent)]" />
+                      截取尾帧接力到下一镜
+                    </ContextMenuItem>
+                    {take.seed && (
+                      <ContextMenuItem onClick={() => handleLockSeed(take.seed!)}>
+                        <IconLock className="text-muted-foreground" />
+                        固定此版本种子 ({take.seed})
+                      </ContextMenuItem>
+                    )}
+                    <ContextMenuItem onClick={() => handleToggleStar(take.id)}>
+                      <IconStar className="text-amber-500" />
+                      {take.starred ? '取消收藏' : '标记收藏'}
+                    </ContextMenuItem>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem onClick={() => void telaApi.revealProjectFile(take.relPath).catch(() => {})}>
+                      <IconFolderOpen className="text-muted-foreground" />
+                      在文件夹中定位成片
+                    </ContextMenuItem>
+                    <ContextMenuItem variant="destructive" onClick={() => void handleDeleteTake(take)}>
+                      <IconTrash />
+                      删除此版本
+                    </ContextMenuItem>
+                  </ContextMenuContent>
+                </ContextMenu>
+              )
+            })}
+          </div>
+        ) : (
+          <div className="rounded-xl border border-dashed border-[var(--studio-border-strong)] py-3.5 text-center text-[13px] text-muted-foreground">
+            暂无生成视频，点击上方「生成本镜」即可开始
+          </div>
+        )}
+      </div>
+    </aside>
+  )
+}

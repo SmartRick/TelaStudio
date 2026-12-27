@@ -1,0 +1,294 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { Brush, Check, Eraser, RotateCcw, Trash2 } from 'lucide-react'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Slider } from '@/components/ui/controls'
+
+interface Props {
+  open: boolean
+  imageUrl: string
+  initialFeather: number
+  initialGrow: number
+  initialDenoise: number
+  onClose: () => void
+  onSave: (payload: { pngBytes: number[]; feather: number; grow: number; denoise: number }) => Promise<void>
+}
+
+export const MaskEditorModal: React.FC<Props> = ({
+  open,
+  imageUrl,
+  initialFeather,
+  initialGrow,
+  initialDenoise,
+  onClose,
+  onSave
+}) => {
+  const displayCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const maskCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const historyRef = useRef<ImageData[]>([])
+  const drawingRef = useRef(false)
+  const lastPtRef = useRef<{ x: number; y: number } | null>(null)
+
+  const [tool, setTool] = useState<'brush' | 'eraser'>('brush')
+  const [brushSize, setBrushSize] = useState(44)
+  const [feather, setFeather] = useState(initialFeather)
+  const [grow, setGrow] = useState(initialGrow)
+  const [denoise, setDenoise] = useState(initialDenoise)
+  const [saving, setSaving] = useState(false)
+  const [imgSize, setImgSize] = useState({ w: 0, h: 0 })
+
+  const compositePreview = () => {
+    const disp = displayCanvasRef.current
+    const base = baseCanvasRef.current
+    const mask = maskCanvasRef.current
+    if (!disp || !base || !mask) return
+    const ctx = disp.getContext('2d')
+    if (!ctx) return
+    ctx.clearRect(0, 0, disp.width, disp.height)
+    ctx.drawImage(base, 0, 0)
+
+    const tmp = document.createElement('canvas')
+    tmp.width = mask.width
+    tmp.height = mask.height
+    const tCtx = tmp.getContext('2d')
+    if (tCtx) {
+      tCtx.drawImage(mask, 0, 0)
+      tCtx.globalCompositeOperation = 'source-in'
+      tCtx.fillStyle = 'rgba(244, 63, 94, 0.56)'
+      tCtx.fillRect(0, 0, tmp.width, tmp.height)
+      ctx.drawImage(tmp, 0, 0)
+    }
+  }
+
+  useEffect(() => {
+    if (!open || !imageUrl) return
+    setFeather(initialFeather)
+    setGrow(initialGrow)
+    setDenoise(initialDenoise)
+    historyRef.current = []
+
+    const img = new Image()
+    img.crossOrigin = 'anonymous'
+    img.onload = () => {
+      const w = img.naturalWidth
+      const h = img.naturalHeight
+      setImgSize({ w, h })
+
+      const base = document.createElement('canvas')
+      base.width = w
+      base.height = h
+      base.getContext('2d')?.drawImage(img, 0, 0)
+      baseCanvasRef.current = base
+
+      const mask = document.createElement('canvas')
+      mask.width = w
+      mask.height = h
+      maskCanvasRef.current = mask
+
+      const disp = displayCanvasRef.current
+      if (disp) {
+        disp.width = w
+        disp.height = h
+      }
+      compositePreview()
+    }
+    img.src = imageUrl
+  }, [open, imageUrl, initialFeather, initialGrow, initialDenoise])
+
+  const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const disp = displayCanvasRef.current
+    if (!disp) return { x: 0, y: 0 }
+    const rect = disp.getBoundingClientRect()
+    return {
+      x: (e.clientX - rect.left) * (disp.width / Math.max(1, rect.width)),
+      y: (e.clientY - rect.top) * (disp.height / Math.max(1, rect.height))
+    }
+  }
+
+  const pushHistory = () => {
+    const mask = maskCanvasRef.current
+    const ctx = mask?.getContext('2d', { willReadFrequently: true })
+    if (!mask || !ctx) return
+    historyRef.current.push(ctx.getImageData(0, 0, mask.width, mask.height))
+    if (historyRef.current.length > 25) historyRef.current.shift()
+  }
+
+  const drawSegment = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+    const mask = maskCanvasRef.current
+    const ctx = mask?.getContext('2d')
+    if (!ctx) return
+    ctx.save()
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = brushSize
+    ctx.globalCompositeOperation = tool === 'eraser' ? 'destination-out' : 'source-over'
+    ctx.strokeStyle = tool === 'eraser' ? 'rgba(0,0,0,1)' : '#ffffff'
+    ctx.beginPath()
+    ctx.moveTo(a.x, a.y)
+    ctx.lineTo(b.x, b.y)
+    ctx.stroke()
+    ctx.restore()
+    compositePreview()
+  }
+
+  const handleSave = async () => {
+    const mask = maskCanvasRef.current
+    if (!mask) return
+    setSaving(true)
+    try {
+      const out = document.createElement('canvas')
+      out.width = mask.width
+      out.height = mask.height
+      const ctx = out.getContext('2d')!
+      ctx.fillStyle = '#000000'
+      ctx.fillRect(0, 0, out.width, out.height)
+      ctx.drawImage(mask, 0, 0)
+
+      const blob = await new Promise<Blob | null>((resolve) => out.toBlob(resolve, 'image/png'))
+      if (!blob) throw new Error('生成蒙版 PNG 失败')
+      const buf = await blob.arrayBuffer()
+      await onSave({
+        pngBytes: Array.from(new Uint8Array(buf)),
+        feather,
+        grow,
+        denoise
+      })
+      onClose()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
+      <DialogContent className="flex h-[88vh] max-w-5xl flex-col gap-3.5 p-5">
+        <DialogHeader className="flex-row items-center justify-between pr-9">
+          <div className="flex items-center gap-2.5">
+            <DialogTitle>局部重绘蒙版</DialogTitle>
+            {imgSize.w > 0 && (
+              <Badge variant="secondary" className="font-mono">
+                {imgSize.w}×{imgSize.h}
+              </Badge>
+            )}
+            <DialogDescription className="sr-only">涂抹需要局部修改的区域</DialogDescription>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                const snap = historyRef.current.pop()
+                const ctx = maskCanvasRef.current?.getContext('2d')
+                if (snap && ctx) {
+                  ctx.putImageData(snap, 0, 0)
+                  compositePreview()
+                }
+              }}
+            >
+              <RotateCcw />
+              撤销
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                const mask = maskCanvasRef.current
+                const ctx = mask?.getContext('2d')
+                if (!mask || !ctx) return
+                pushHistory()
+                ctx.clearRect(0, 0, mask.width, mask.height)
+                compositePreview()
+              }}
+            >
+              <Trash2 />
+              清空
+            </Button>
+          </div>
+        </DialogHeader>
+
+        <div className="checker-bg flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl border border-[var(--studio-border)] p-4">
+          <canvas
+            ref={displayCanvasRef}
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId)
+              pushHistory()
+              drawingRef.current = true
+              const pt = getCanvasPoint(e)
+              lastPtRef.current = pt
+              drawSegment(pt, { x: pt.x + 0.1, y: pt.y + 0.1 })
+            }}
+            onPointerMove={(e) => {
+              if (!drawingRef.current || !lastPtRef.current) return
+              const pt = getCanvasPoint(e)
+              drawSegment(lastPtRef.current, pt)
+              lastPtRef.current = pt
+            }}
+            onPointerUp={() => {
+              drawingRef.current = false
+              lastPtRef.current = null
+            }}
+            className="max-h-full max-w-full cursor-crosshair rounded-lg object-contain shadow-xl"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-4 py-3 text-[13px]">
+          <div className="flex items-center gap-2.5">
+            <Button variant={tool === 'brush' ? 'destructive' : 'secondary'} size="sm" onClick={() => setTool('brush')}>
+              <Brush />
+              涂抹重绘区
+            </Button>
+            <Button variant={tool === 'eraser' ? 'default' : 'secondary'} size="sm" onClick={() => setTool('eraser')}>
+              <Eraser />
+              橡皮擦
+            </Button>
+
+            <div className="ml-2 flex items-center gap-2">
+              <span className="text-muted-foreground">笔刷</span>
+              <Slider
+                min={8}
+                max={160}
+                step={2}
+                value={[brushSize]}
+                onValueChange={([v]) => setBrushSize(v)}
+                className="w-26"
+              />
+              <span className="w-8 font-mono tabular-nums text-muted-foreground">{brushSize}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="flex items-center gap-2">
+              <span className="text-muted-foreground">羽化</span>
+              <Slider min={0} max={64} value={[feather]} onValueChange={([v]) => setFeather(v)} className="w-22" />
+              <span className="w-6 font-mono tabular-nums text-muted-foreground">{feather}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-muted-foreground">外扩</span>
+              <Slider min={0} max={32} value={[grow]} onValueChange={([v]) => setGrow(v)} className="w-18" />
+              <span className="w-6 font-mono tabular-nums text-muted-foreground">{grow}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-muted-foreground">幅度</span>
+              <Slider
+                min={0.2}
+                max={1}
+                step={0.05}
+                value={[denoise]}
+                onValueChange={([v]) => setDenoise(v)}
+                className="w-22"
+              />
+              <span className="w-8 font-mono tabular-nums text-muted-foreground">{denoise.toFixed(2)}</span>
+            </div>
+
+            <Button size="pill" disabled={saving} onClick={handleSave}>
+              <Check />
+              {saving ? '保存中…' : '应用蒙版'}
+            </Button>
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}

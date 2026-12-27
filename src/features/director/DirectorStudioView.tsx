@@ -1,0 +1,286 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { IconCloudUpload } from '@tabler/icons-react'
+import { DirectorAssetBin } from '@/features/director/DirectorAssetBin'
+import {
+  DirectorMonitorStage,
+  type DirectorMonitorHandle,
+  type DirectorPlaybackState
+} from '@/features/director/DirectorMonitorStage'
+import { DirectorShotInspector } from '@/features/director/DirectorShotInspector'
+import { DirectorTimelineDock } from '@/features/director/DirectorTimelineDock'
+import { DirectorQuickWorkshopModal } from '@/features/director/DirectorQuickWorkshopModal'
+import { MaskEditorModal } from '@/features/director/MaskEditorModal'
+import { DirectorAdvancedSheet } from '@/features/director/DirectorAdvancedSheet'
+import { ResizerHandle } from '@/components/studio/ResizerHandle'
+import { telaApi } from '@/shared/lib/telaBridge'
+import { useStudioStore } from '@/stores/useStudioStore'
+
+interface Props {
+  advancedOpen: boolean
+  onAdvancedOpenChange: (open: boolean) => void
+}
+
+const DEFAULT_LEFT = 312
+const DEFAULT_RIGHT = 420
+const DEFAULT_DOCK = 316
+
+const INITIAL_PLAYBACK: DirectorPlaybackState = {
+  mode: 'program',
+  playScope: 'movie',
+  isPlaying: false,
+  loopEnabled: true,
+  muted: false,
+  volume: 1,
+  playbackRate: 1,
+  isFullscreen: false,
+  currentSec: 0,
+  totalSec: 5,
+  globalMovieSec: 0,
+  sourceSec: 0
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
+export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOpenChange }) => {
+  const project = useStudioStore((s) => s.activeProject)
+  const activeShotId = useStudioStore((s) => s.activeShotId)
+  const setActiveShotId = useStudioStore((s) => s.setActiveShotId)
+  const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
+  const importLocalPathsToAssets = useStudioStore((s) => s.importLocalPathsToAssets)
+  const undo = useStudioStore((s) => s.undo)
+  const redo = useStudioStore((s) => s.redo)
+  const flushSave = useStudioStore((s) => s.flushSave)
+  const runShot = useStudioStore((s) => s.runShot)
+  const pushToast = useStudioStore((s) => s.pushToast)
+
+  const monitorRef = useRef<DirectorMonitorHandle | null>(null)
+  const [playback, setPlayback] = useState<DirectorPlaybackState>(INITIAL_PLAYBACK)
+
+  const [showAssetBin, setShowAssetBin] = useState(true)
+  const [showInspector, setShowInspector] = useState(true)
+  const [leftWidth, setLeftWidth] = useState(DEFAULT_LEFT)
+  const [rightWidth, setRightWidth] = useState(DEFAULT_RIGHT)
+  const [dockHeight, setDockHeight] = useState(DEFAULT_DOCK)
+  const [dragHovering, setDragHovering] = useState(false)
+
+  const [workshopOpen, setWorkshopOpen] = useState(false)
+  const [workshopTarget, setWorkshopTarget] = useState<'sharedCast' | 'startFrame' | 'endFrame'>('sharedCast')
+
+  const [maskModalOpen, setMaskModalOpen] = useState(false)
+  const [maskImageUrl, setMaskImageUrl] = useState('')
+
+  const activeShot = project?.shots.find((s) => s.id === activeShotId) || project?.shots[0] || null
+
+  const handlePlaybackChange = useCallback((next: DirectorPlaybackState) => {
+    setPlayback(next)
+  }, [])
+
+  // Tauri 原生文件拖放导入
+  useEffect(() => {
+    let unlisten: (() => void) | undefined
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          if (event.payload.type === 'enter' || event.payload.type === 'over') {
+            setDragHovering(true)
+          } else if (event.payload.type === 'drop') {
+            setDragHovering(false)
+            if (event.payload.paths?.length) {
+              void importLocalPathsToAssets(event.payload.paths)
+            }
+          } else {
+            setDragHovering(false)
+          }
+        })
+        .then((fn) => {
+          unlisten = fn
+        })
+        .catch(() => {})
+    } catch {
+      // non-tauri preview
+    }
+    return () => {
+      unlisten?.()
+    }
+  }, [importLocalPathsToAssets])
+
+  // 全局工作台快捷键
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        void flushSave().then(() => pushToast('success', '项目已保存'))
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        if (!activeShot) return
+        e.preventDefault()
+        void runShot(activeShot.id)
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && !isEditableElement(e.target)) {
+        const key = e.key.toLowerCase()
+        if (key === 'z' && !e.shiftKey) {
+          e.preventDefault()
+          undo()
+          return
+        }
+        if (key === 'y' || (key === 'z' && e.shiftKey)) {
+          e.preventDefault()
+          redo()
+          return
+        }
+      }
+      if (e.shiftKey && !isEditableElement(e.target) && project && project.shots.length > 1) {
+        const idx = project.shots.findIndex((s) => s.id === activeShot?.id)
+        if (e.key === 'ArrowLeft' && idx > 0) {
+          e.preventDefault()
+          setActiveShotId(project.shots[idx - 1].id)
+        } else if (e.key === 'ArrowRight' && idx >= 0 && idx < project.shots.length - 1) {
+          e.preventDefault()
+          setActiveShotId(project.shots[idx + 1].id)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [project, activeShot, setActiveShotId, flushSave, runShot, undo, redo, pushToast])
+
+  const handleResetLayout = () => {
+    setShowAssetBin(true)
+    setShowInspector(true)
+    setLeftWidth(DEFAULT_LEFT)
+    setRightWidth(DEFAULT_RIGHT)
+    setDockHeight(DEFAULT_DOCK)
+  }
+
+  const handleOpenWorkshop = (target: 'sharedCast' | 'startFrame' | 'endFrame') => {
+    setWorkshopTarget(target)
+    setWorkshopOpen(true)
+  }
+
+  const handleOpenMaskEditor = (imageUrl: string) => {
+    setMaskImageUrl(imageUrl)
+    setMaskModalOpen(true)
+  }
+
+  const handleSaveMask = async (payload: {
+    pngBytes: number[]
+    feather: number
+    grow: number
+    denoise: number
+  }) => {
+    if (!project) return
+    const oldMask = activeShot?.maskRelPath
+    const relPath = await telaApi.saveShotMaskPng(project.id, payload.pngBytes)
+    updateActiveShot((s) => ({
+      ...s,
+      maskRelPath: relPath,
+      maskFeather: payload.feather,
+      maskGrow: payload.grow,
+      maskDenoise: payload.denoise
+    }))
+    if (oldMask) {
+      await telaApi.removeProjectFile(project.id, oldMask).catch(() => {})
+    }
+    pushToast('success', '局部重绘蒙版已保存')
+  }
+
+  return (
+    <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      {showAssetBin && (
+        <>
+          <DirectorAssetBin width={leftWidth} onOpenWorkshop={handleOpenWorkshop} />
+          <ResizerHandle
+            orientation="vertical"
+            valuePx={leftWidth}
+            minPx={250}
+            maxPx={440}
+            onResize={setLeftWidth}
+            onReset={() => setLeftWidth(DEFAULT_LEFT)}
+          />
+        </>
+      )}
+
+      {/* 中间：审片监视器 + 水平分隔拖拽手柄 + 同步专业 NLE 时间轴 */}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <DirectorMonitorStage
+          ref={monitorRef}
+          showAssetBin={showAssetBin}
+          showInspector={showInspector}
+          onToggleAssetBin={() => setShowAssetBin((v) => !v)}
+          onToggleInspector={() => setShowInspector((v) => !v)}
+          onOpenMaskEditor={handleOpenMaskEditor}
+          onPlaybackChange={handlePlaybackChange}
+        />
+
+        <ResizerHandle
+          orientation="horizontal"
+          valuePx={dockHeight}
+          minPx={230}
+          maxPx={540}
+          invertDelta
+          onResize={setDockHeight}
+          onReset={() => setDockHeight(DEFAULT_DOCK)}
+        />
+
+        <DirectorTimelineDock height={dockHeight} playback={playback} monitorRef={monitorRef} />
+      </div>
+
+      {showInspector && (
+        <>
+          <ResizerHandle
+            orientation="vertical"
+            valuePx={rightWidth}
+            minPx={350}
+            maxPx={540}
+            invertDelta
+            onResize={setRightWidth}
+            onReset={() => setRightWidth(DEFAULT_RIGHT)}
+          />
+          <DirectorShotInspector width={rightWidth} onOpenWorkshop={handleOpenWorkshop} />
+        </>
+      )}
+
+      {/* 原生文件拖放全屏提示层 */}
+      {dragHovering && (
+        <div className="pointer-events-none absolute inset-3 z-50 flex flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed border-[var(--studio-accent)] bg-[var(--studio-surface)]/92 backdrop-blur-md shadow-2xl">
+          <div className="flex size-16 items-center justify-center rounded-2xl bg-blue-500/15 text-[var(--studio-accent)]">
+            <IconCloudUpload className="size-9" />
+          </div>
+          <div className="text-lg font-bold text-foreground">松开鼠标导入到剧组资产库</div>
+          <div className="text-sm text-muted-foreground">
+            自动识别图片（角色/场景）、参考视频与参考音色文件
+          </div>
+        </div>
+      )}
+
+      <DirectorAdvancedSheet
+        open={advancedOpen}
+        onOpenChange={onAdvancedOpenChange}
+        onResetLayout={handleResetLayout}
+      />
+
+      <DirectorQuickWorkshopModal
+        open={workshopOpen}
+        target={workshopTarget}
+        onClose={() => setWorkshopOpen(false)}
+      />
+
+      <MaskEditorModal
+        open={maskModalOpen}
+        imageUrl={maskImageUrl}
+        initialFeather={activeShot?.maskFeather ?? 12}
+        initialGrow={activeShot?.maskGrow ?? 0}
+        initialDenoise={activeShot?.maskDenoise ?? 0.85}
+        onClose={() => setMaskModalOpen(false)}
+        onSave={handleSaveMask}
+      />
+    </div>
+  )
+}

@@ -1,0 +1,109 @@
+pub mod commands;
+pub mod error;
+pub mod media;
+pub mod models;
+pub mod paths;
+pub mod project;
+pub mod quick_lab;
+pub mod tela;
+
+use std::sync::Arc;
+
+use tauri::Manager;
+use tokio::sync::RwLock;
+
+use crate::commands::AppState;
+use crate::media::server::LocalMediaServer;
+use crate::models::manager::ModelDownloadManager;
+use crate::paths::AppPaths;
+use crate::tela::client::RenderController;
+use crate::tela::supervisor::TelaSupervisor;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let paths = AppPaths::discover().expect("failed to initialize portable paths");
+    let config = paths.load_config();
+    let supervisor = Arc::new(TelaSupervisor::new(paths.clone()));
+    let downloader = Arc::new(ModelDownloadManager::new());
+    let render_ctrl = Arc::new(RenderController::new());
+
+    let supervisor_for_exit = supervisor.clone();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(move |app| {
+            let media_server = tauri::async_runtime::block_on(LocalMediaServer::start(&paths))
+                .expect("failed to start local media range server");
+
+            app.manage(AppState {
+                paths: paths.clone(),
+                config: RwLock::new(config.clone()),
+                media_server,
+                supervisor: supervisor.clone(),
+                downloader: downloader.clone(),
+                render_ctrl: render_ctrl.clone(),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_bootstrap_info,
+            commands::run_doctor,
+            commands::get_config,
+            commands::save_config,
+            commands::engine_start,
+            commands::engine_restart,
+            commands::engine_stop,
+            commands::engine_status,
+            commands::engine_free_vram,
+            commands::list_projects,
+            commands::get_project,
+            commands::create_project,
+            commands::rename_project,
+            commands::duplicate_project,
+            commands::open_project_folder,
+            commands::save_project,
+            commands::delete_project,
+            commands::import_project_media,
+            commands::probe_project_audio,
+            commands::import_source_clip,
+            commands::save_shot_mask_png,
+            commands::remove_project_file,
+            commands::delete_shot_take,
+            commands::capture_video_frame,
+            commands::extract_video_audio,
+            commands::detect_video_scenes,
+            commands::export_project_movie,
+            commands::export_project_pack,
+            commands::import_project_pack,
+            commands::run_director_shot,
+            commands::run_director_batch,
+            commands::cancel_render_jobs,
+            commands::upscale_shot_take,
+            commands::generate_workshop_image,
+            commands::create_refmod,
+            commands::list_refmods,
+            commands::list_model_packs,
+            commands::download_model_pack,
+            commands::cancel_model_download,
+            commands::delete_model_file,
+            commands::get_models_storage_summary,
+            commands::read_license_notices,
+            commands::open_path_in_os,
+            commands::reveal_path_in_os,
+            commands::reveal_project_file,
+            commands::list_quick_outputs,
+            commands::delete_quick_output,
+            commands::quick_run_video,
+            commands::quick_run_image,
+            commands::quick_upscale_video,
+            commands::promote_quick_to_project,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building TELA Studio")
+        .run(move |_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(supervisor_for_exit.stop());
+            }
+        });
+}

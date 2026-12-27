@@ -1,0 +1,378 @@
+import React from 'react'
+import {
+  IconAdjustments,
+  IconBolt,
+  IconCpu,
+  IconRotateClockwise,
+  IconTimeline
+} from '@tabler/icons-react'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from '@/components/ui/dialog'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Input, Textarea } from '@/components/ui/input'
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue, Slider } from '@/components/ui/controls'
+import { Switch } from '@/components/ui/primitives'
+import { useStudioStore } from '@/stores/useStudioStore'
+
+interface Props {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onResetLayout: () => void
+}
+
+const VALID_SAMPLERS = new Set([
+  'euler',
+  'lcm',
+  'res_2s',
+  'dpmpp_2m',
+  'euler_ancestral',
+  'res_multistep'
+])
+
+/**
+ * 居中弹窗式高级渲染参数面板（不遮挡镜头检视器）。
+ */
+export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onResetLayout }) => {
+  const project = useStudioStore((s) => s.activeProject)
+  const doctor = useStudioStore((s) => s.doctor)
+  const updateProject = useStudioStore((s) => s.updateProject)
+
+  if (!project) return null
+  const pipe = project.pipeline
+  const diffusionModels = doctor?.inventory.diffusionModels || []
+  const currentSampler = VALID_SAMPLERS.has(pipe.sampler) ? pipe.sampler : 'euler'
+
+  const patchPipe = (patch: Partial<typeof pipe>) => {
+    updateProject((p) => ({
+      ...p,
+      pipeline: { ...p.pipeline, ...patch }
+    }))
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-3xl max-h-[86vh] flex flex-col gap-0 p-0 overflow-hidden">
+        <DialogHeader className="border-b border-[var(--studio-border)] px-6 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex size-9 items-center justify-center rounded-xl bg-blue-500/12 text-[var(--studio-accent)]">
+              <IconAdjustments className="size-5" />
+            </div>
+            <div>
+              <DialogTitle>高级渲染参数</DialogTitle>
+              <DialogDescription>微调采样步数、负向提示词、加速策略、超清联动与主模型权重</DialogDescription>
+            </div>
+          </div>
+        </DialogHeader>
+
+        <div className="flex-1 overflow-y-auto p-6 grid grid-cols-1 md:grid-cols-2 gap-5 text-sm">
+          {/* 左列：采样、负向词与随机种子 */}
+          <div className="flex flex-col gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 text-sm font-semibold text-foreground">
+                <IconAdjustments className="size-4.5 text-[var(--studio-accent)]" />
+                采样与种子控制
+              </span>
+              {pipe.useTurboLora && (
+                <Badge variant="secondary" className="text-[11px]">
+                  极速模式自动 CFG=1.0
+                </Badge>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[13px] font-medium text-foreground">采样步数</span>
+                <Input
+                  type="number"
+                  min={4}
+                  max={50}
+                  value={pipe.steps}
+                  onChange={(e) => patchPipe({ steps: Math.max(4, Number(e.target.value) || 6) })}
+                  className="tabular-nums"
+                />
+              </label>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[13px] font-medium text-foreground">引导强度 (CFG)</span>
+                <Input
+                  type="number"
+                  step={0.5}
+                  min={1}
+                  max={12}
+                  disabled={pipe.useTurboLora}
+                  value={pipe.useTurboLora ? 1.0 : pipe.cfg}
+                  onChange={(e) => patchPipe({ cfg: Math.max(1, Number(e.target.value) || 1.0) })}
+                  className="tabular-nums"
+                />
+              </label>
+            </div>
+
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium text-foreground">采样器算法</span>
+              <Select value={currentSampler} onValueChange={(v) => patchPipe({ sampler: v })}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="euler">Euler（标准通用推荐）</SelectItem>
+                    <SelectItem value="lcm">LCM（Pika 6 步极速专用）</SelectItem>
+                    <SelectItem value="res_2s">RES 2S（高阶二阶求解器）</SelectItem>
+                    <SelectItem value="dpmpp_2m">DPM++ 2M（多步确定性）</SelectItem>
+                    <SelectItem value="res_multistep">RES Multistep（指数多步）</SelectItem>
+                    <SelectItem value="euler_ancestral">Euler Ancestral（随机采样）</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] font-medium text-foreground">负向提示词</span>
+                <span className="text-[11px] text-muted-foreground">CFG &gt; 1.0 时自动生效</span>
+              </div>
+              <Textarea
+                rows={2}
+                value={pipe.negativePrompt || ''}
+                onChange={(e) => patchPipe({ negativePrompt: e.target.value })}
+                placeholder="留空将自动使用内置画质保护负向词（去模糊、去畸变、去抖动与水印）"
+                className="min-h-[66px] text-[13.5px]"
+              />
+            </label>
+
+            <div className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] px-3.5 py-2.5">
+              <div>
+                <div className="text-[13.5px] font-medium text-foreground">每次随机种子</div>
+                <div className="text-xs text-muted-foreground">关闭后可固定构图复现</div>
+              </div>
+              <Switch
+                checked={pipe.autoRandomSeed}
+                onCheckedChange={(checked) => patchPipe({ autoRandomSeed: checked })}
+              />
+            </div>
+
+            {!pipe.autoRandomSeed && (
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[13px] font-medium text-foreground">固定随机种子</span>
+                <Input
+                  type="number"
+                  value={pipe.seed < 0 ? 42 : pipe.seed}
+                  onChange={(e) => patchPipe({ seed: Number(e.target.value) || 42 })}
+                  className="tabular-nums"
+                />
+              </label>
+            )}
+          </div>
+
+          {/* 右列：引擎加速与超清 */}
+          <div className="flex flex-col gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-4">
+            <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <IconBolt className="size-4.5 text-[var(--studio-accent)]" />
+              加速引擎与 2x 超清
+            </div>
+
+            <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] px-3.5 py-2.5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-[13.5px] font-medium text-foreground">启用极速蒸馏加速</div>
+                  <div className="text-xs text-muted-foreground">6–8 步极速预览验证</div>
+                </div>
+                <Switch
+                  checked={pipe.useTurboLora}
+                  onCheckedChange={(checked) =>
+                    patchPipe({
+                      useTurboLora: checked,
+                      cfg: checked ? 1.0 : Math.max(4.5, pipe.cfg)
+                    })
+                  }
+                />
+              </div>
+              {pipe.useTurboLora && (
+                <div className="flex flex-col gap-1 pt-1">
+                  <div className="flex justify-between text-xs text-muted-foreground">
+                    <span>加速权重强度</span>
+                    <span className="font-mono tabular-nums text-foreground">
+                      {pipe.turboStrength.toFixed(2)}
+                    </span>
+                  </div>
+                  <Slider
+                    min={0.4}
+                    max={1.5}
+                    step={0.05}
+                    value={[pipe.turboStrength]}
+                    onValueChange={([v]) => patchPipe({ turboStrength: v })}
+                  />
+                </div>
+              )}
+            </div>
+
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium text-foreground">细节增强加速模式</span>
+              <Select
+                value={pipe.spectralMode}
+                onValueChange={(v) => patchPipe({ spectralMode: v as typeof pipe.spectralMode })}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="off">关闭（标准全频采样）</SelectItem>
+                    <SelectItem value="on">均衡细节增强</SelectItem>
+                    <SelectItem value="speed">极速细节增强</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium text-foreground">多步特征缓存</span>
+              <Select
+                value={pipe.stepCache}
+                onValueChange={(v) => patchPipe({ stepCache: v as typeof pipe.stepCache })}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="off">关闭</SelectItem>
+                    <SelectItem value="liteca">LiteCa 智能步数缓存（推荐 ≥10 步）</SelectItem>
+                    <SelectItem value="tea">TeaCache 动态缓存</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[13px] font-medium text-foreground">出片后自动 2x 超清放大</span>
+              <Select
+                value={pipe.upscaler}
+                onValueChange={(v) => patchPipe({ upscaler: v as typeof pipe.upscaler })}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="none">不放大</SelectItem>
+                    <SelectItem value="relayvsr">RelayVSR 极速 2x 超清</SelectItem>
+                    <SelectItem value="seedvr2">SeedVR2 电影级 2x 超清</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </label>
+          </div>
+
+          {/* 底部左：主模型指定 */}
+          {diffusionModels.length > 0 && (
+            <div className="flex flex-col gap-3.5 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-4">
+              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <IconCpu className="size-4.5 text-[var(--studio-accent)]" />
+                主模型权重指定
+              </div>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[13px] font-medium text-foreground">参考主体 / 重绘主模型</span>
+                <Select
+                  value={pipe.ref2vaModel || '__auto__'}
+                  onValueChange={(v) => patchPipe({ ref2vaModel: v === '__auto__' ? null : v })}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="__auto__">自动选择最佳权重</SelectItem>
+                      {diffusionModels.map((m) => (
+                        <SelectItem key={m} value={m}>
+                          {m}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </label>
+
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[13px] font-medium text-foreground">文生 / 首尾帧主模型</span>
+                <Select
+                  value={pipe.fl2vaModel || '__auto__'}
+                  onValueChange={(v) => patchPipe({ fl2vaModel: v === '__auto__' ? null : v })}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="__auto__">自动选择最佳权重</SelectItem>
+                      {diffusionModels.map((m) => (
+                        <SelectItem key={m} value={m}>
+                          {m}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </label>
+            </div>
+          )}
+
+          {/* 底部右：超长镜滑窗 */}
+          <div className="flex flex-col gap-3.5 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-4">
+            <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <IconTimeline className="size-4.5 text-[var(--studio-accent)]" />
+              超长镜滑窗生成（选填）
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[13px] font-medium text-foreground">单窗帧数（0=自动）</span>
+                <Input
+                  type="number"
+                  min={0}
+                  max={240}
+                  value={pipe.windowFrames}
+                  onChange={(e) => patchPipe({ windowFrames: Math.max(0, Number(e.target.value) || 0) })}
+                  className="tabular-nums"
+                />
+              </label>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[13px] font-medium text-foreground">窗口重叠帧</span>
+                <Input
+                  type="number"
+                  min={0}
+                  max={60}
+                  value={pipe.windowOverlap}
+                  onChange={(e) => patchPipe({ windowOverlap: Math.max(0, Number(e.target.value) || 0) })}
+                  className="tabular-nums"
+                />
+              </label>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              仅在生成超过 12 秒的超长连续镜时调整，默认填 0 由引擎自动优化分段（滑窗时自动使用 CFG=1.0）。
+            </p>
+          </div>
+        </div>
+
+        <DialogFooter className="border-t border-[var(--studio-border)] px-6 py-3.5 justify-between sm:justify-between">
+          <Button
+            variant="outline"
+            onClick={() => {
+              onResetLayout()
+              onOpenChange(false)
+            }}
+          >
+            <IconRotateClockwise className="size-4" />
+            重置工作台分栏宽度
+          </Button>
+          <Button onClick={() => onOpenChange(false)}>完成</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
