@@ -5,6 +5,28 @@ export type DirectorAudioTrackRole = 'sfx' | 'voice' | 'bgm'
 export type DirectorQualityPreset = 'turbo_draft' | 'standard' | 'spectral_fast' | 'master_vsr'
 export type DirectorRefImageSize = 'match' | '1024' | '1280' | '1536' | 'max'
 
+export type McpAccessMode = 'read_only' | 'full'
+
+export interface McpConfig {
+  enabled: boolean
+  port: number
+  token: string
+  accessMode: McpAccessMode
+}
+
+export interface McpStatus {
+  enabled: boolean
+  running: boolean
+  host: string
+  port: number
+  token: string
+  url: string
+  accessMode: McpAccessMode
+  error: string
+  toolCount: number
+  visibleToolCount: number
+}
+
 export interface AppConfig {
   comfyuiModelsDir: string | null
   vramBudget: string
@@ -15,6 +37,7 @@ export interface AppConfig {
   platoKey: string | null
   onboardingCompleted: boolean
   customTelaBin: string | null
+  mcp?: McpConfig
 }
 
 export interface AppPathsInfo {
@@ -436,6 +459,17 @@ export interface WorkshopImageResponse {
 export interface LicenseBundle {
   telaLicense: string
   thirdPartyNotices: string
+}
+
+export interface HistoryAssetItem {
+  id: string
+  mediaType: DirectorAssetKind
+  relPath: string
+  thumbRelPath: string | null
+  filename: string
+  sourceLabel: string
+  subtitle: string | null
+  createdAt: number
 }
 
 export interface QuickOutputItem {

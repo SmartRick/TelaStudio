@@ -6,6 +6,7 @@ use tauri::{AppHandle, State};
 use tokio::sync::RwLock;
 
 use crate::error::{AppError, AppResult};
+use crate::mcp::server::{McpService, McpStatus};
 use crate::media::ffmpeg::{self, AudioMixClip, DetectShotsResponse, ProbedVideoInfo};
 use crate::media::server::LocalMediaServer;
 use crate::models::manager::{
@@ -24,11 +25,12 @@ use crate::tela::supervisor::{EngineStatus, TelaSupervisor};
 
 pub struct AppState {
     pub paths: AppPaths,
-    pub config: RwLock<AppConfig>,
+    pub config: Arc<RwLock<AppConfig>>,
     pub media_server: LocalMediaServer,
     pub supervisor: Arc<TelaSupervisor>,
     pub downloader: Arc<ModelDownloadManager>,
     pub render_ctrl: Arc<RenderController>,
+    pub mcp_service: Arc<McpService>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +60,19 @@ pub struct ImportedMediaResponse {
 pub struct ProbedAudioInfo {
     pub duration_sec: f64,
     pub peaks: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryAssetItem {
+    pub id: String,
+    pub media_type: String, // "image" | "video" | "audio"
+    pub rel_path: String,
+    pub thumb_rel_path: Option<String>,
+    pub filename: String,
+    pub source_label: String,
+    pub subtitle: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,10 +109,45 @@ pub async fn get_config(state: State<'_, AppState>) -> AppResult<AppConfig> {
 }
 
 #[tauri::command]
-pub async fn save_config(state: State<'_, AppState>, config: AppConfig) -> AppResult<AppConfig> {
+pub async fn save_config(state: State<'_, AppState>, mut config: AppConfig) -> AppResult<AppConfig> {
+    // 保留运行期管理的 MCP 配置字段，防止普通保存覆盖刚生成的令牌或运行态开关
+    {
+        let current = state.config.read().await;
+        if config.mcp.token.trim().is_empty() && !current.mcp.token.trim().is_empty() {
+            config.mcp = current.mcp.clone();
+        }
+    }
     state.paths.save_config(&config)?;
     *state.config.write().await = config.clone();
     Ok(config)
+}
+
+#[tauri::command]
+pub async fn mcp_get_status(state: State<'_, AppState>) -> AppResult<McpStatus> {
+    Ok(state.mcp_service.status().await)
+}
+
+#[tauri::command]
+pub async fn mcp_set_enabled(state: State<'_, AppState>, enabled: bool) -> AppResult<McpStatus> {
+    state.mcp_service.set_enabled(enabled).await
+}
+
+#[tauri::command]
+pub async fn mcp_set_port(state: State<'_, AppState>, port: u16) -> AppResult<McpStatus> {
+    state.mcp_service.set_port(port).await
+}
+
+#[tauri::command]
+pub async fn mcp_set_access_mode(
+    state: State<'_, AppState>,
+    access_mode: String,
+) -> AppResult<McpStatus> {
+    state.mcp_service.set_access_mode(&access_mode).await
+}
+
+#[tauri::command]
+pub async fn mcp_regenerate_token(state: State<'_, AppState>) -> AppResult<McpStatus> {
+    state.mcp_service.regenerate_token().await
 }
 
 #[tauri::command]
@@ -816,6 +866,276 @@ pub async fn reveal_project_file(state: State<'_, AppState>, rel_path: String) -
     Ok(())
 }
 
+/// 聚合所有历史生成资产（快速创作历史 + 所有工程的分镜成片、工作坊/截帧/提取音轨资产 + 导出成片），零 base64
+#[tauri::command]
+pub async fn list_history_assets(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> AppResult<Vec<HistoryAssetItem>> {
+    use std::collections::HashSet;
+
+    let max_items = limit.unwrap_or(120).clamp(10, 400);
+    let mut items: Vec<HistoryAssetItem> = Vec::new();
+    let mut seen_rel: HashSet<String> = HashSet::new();
+
+    let mut push_if_exists = |rel: String,
+                              thumb: Option<String>,
+                              media_type: &str,
+                              filename: String,
+                              source_label: &str,
+                              subtitle: Option<String>,
+                              created_at: i64| {
+        let norm = rel.trim().replace('\\', "/");
+        if norm.is_empty() || seen_rel.contains(&norm) {
+            return;
+        }
+        let Ok(abs) = state.paths.resolve_safe_rel_path(&norm) else {
+            return;
+        };
+        if !abs.is_file() {
+            return;
+        }
+        seen_rel.insert(norm.clone());
+        let valid_thumb = thumb.and_then(|t| {
+            let tn = t.trim().replace('\\', "/");
+            state
+                .paths
+                .resolve_safe_rel_path(&tn)
+                .ok()
+                .filter(|p| p.is_file())
+                .map(|_| tn)
+        });
+        items.push(HistoryAssetItem {
+            id: format!("hist_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            media_type: media_type.to_string(),
+            rel_path: norm,
+            thumb_rel_path: valid_thumb,
+            filename,
+            source_label: source_label.to_string(),
+            subtitle,
+            created_at,
+        });
+    };
+
+    // 1. 快速创作历史（视频 / 静帧 / 2x 超清）
+    if let Ok(quick_items) = quick_lab::list_history(&state.paths) {
+        for q in quick_items {
+            let mtype = if q.kind == "image" { "image" } else { "video" };
+            let src_label = match q.kind.as_str() {
+                "image" => "快速静帧",
+                "upscale" => "2x 超清",
+                _ => "快速视频",
+            };
+            let fname = if q.prompt.trim().is_empty() {
+                q.rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("quick_output")
+                    .to_string()
+            } else {
+                q.prompt.chars().take(28).collect()
+            };
+            push_if_exists(
+                q.rel_path,
+                q.thumb_rel_path,
+                mtype,
+                fname,
+                src_label,
+                q.model,
+                q.created_at,
+            );
+        }
+    }
+
+    // 2. 各导演台工程内的分镜成片与共享资产
+    if let Ok(summaries) = store::list_projects(&state.paths) {
+        for sum in summaries {
+            let Ok(proj) = store::get_project(&state.paths, &sum.id) else {
+                continue;
+            };
+            for shot in &proj.shots {
+                for take in &shot.takes {
+                    let fname = format!("{} · {}", proj.title, shot.title);
+                    push_if_exists(
+                        take.rel_path.clone(),
+                        take.thumb_rel_path.clone(),
+                        "video",
+                        fname,
+                        "分镜成片",
+                        take.preset.clone(),
+                        take.created_at,
+                    );
+                }
+            }
+            for img in &proj.shared.images {
+                push_if_exists(
+                    img.rel_path.clone(),
+                    None,
+                    "image",
+                    img.alias
+                        .clone()
+                        .if_empty_or(|| img.original_name.clone().unwrap_or_else(|| "项目图片".into())),
+                    "剧组图片",
+                    Some(proj.title.clone()),
+                    proj.updated_at,
+                );
+            }
+            for vid in &proj.shared.videos {
+                push_if_exists(
+                    vid.rel_path.clone(),
+                    vid.thumb_rel_path.clone(),
+                    "video",
+                    vid.alias
+                        .clone()
+                        .if_empty_or(|| vid.original_name.clone().unwrap_or_else(|| "项目视频".into())),
+                    "剧组视频",
+                    Some(proj.title.clone()),
+                    proj.updated_at,
+                );
+            }
+            for aud in &proj.shared.audios {
+                push_if_exists(
+                    aud.rel_path.clone(),
+                    None,
+                    "audio",
+                    aud.alias
+                        .clone()
+                        .if_empty_or(|| aud.original_name.clone().unwrap_or_else(|| "项目音频".into())),
+                    "剧组音频",
+                    Some(proj.title.clone()),
+                    proj.updated_at,
+                );
+            }
+            // 项目 assets/ 中由 AI 工作坊生成或截帧/提取音轨落盘但尚未入库的文件
+            if let Ok(pdir) = store::project_dir(&state.paths, &proj.id) {
+                let assets_dir = pdir.join("assets");
+                if let Ok(entries) = std::fs::read_dir(&assets_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if !p.is_file() {
+                            continue;
+                        }
+                        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let lower = name.to_ascii_lowercase();
+                        let (mtype, label) = if lower.starts_with("workshop_") && lower.ends_with(".png") {
+                            ("image", "工作坊生图")
+                        } else if lower.starts_with("frame_") && lower.ends_with(".png") {
+                            ("image", "视频截帧")
+                        } else if lower.starts_with("audio_") && (lower.ends_with(".wav") || lower.ends_with(".mp3")) {
+                            ("audio", "提取音轨")
+                        } else {
+                            continue;
+                        };
+                        let mtime = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(proj.updated_at);
+                        if let Some(rel) = state.paths.to_rel_path(&p) {
+                            push_if_exists(
+                                rel,
+                                None,
+                                mtype,
+                                name.to_string(),
+                                label,
+                                Some(proj.title.clone()),
+                                mtime,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 成品导出目录 outputs/*.mp4
+    if let Ok(entries) = std::fs::read_dir(&state.paths.outputs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("mp4") && !ext.eq_ignore_ascii_case("mov") {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("export.mp4")
+                .to_string();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if let Some(rel) = state.paths.to_rel_path(&p) {
+                push_if_exists(rel, None, "video", name, "导出成片", None, mtime);
+            }
+        }
+    }
+
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    items.truncate(max_items);
+    Ok(items)
+}
+
+/// 将任意历史相对路径安全复制导入为当前项目的独立资产（删除锚点隔离，不跨项目互相污染）
+#[tauri::command]
+pub async fn import_project_media_from_rel(
+    state: State<'_, AppState>,
+    project_id: String,
+    source_rel_path: String,
+    kind: String,
+) -> AppResult<ImportedMediaResponse> {
+    let abs_src = state.paths.resolve_safe_rel_path(&source_rel_path)?;
+    if !abs_src.is_file() {
+        return Err(AppError::msg("目标历史文件不存在"));
+    }
+    import_project_media(
+        state,
+        project_id,
+        abs_src.to_string_lossy().to_string(),
+        kind,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_source_clip_from_rel(
+    state: State<'_, AppState>,
+    project_id: String,
+    source_rel_path: String,
+) -> AppResult<DirectorSourceClip> {
+    let abs_src = state.paths.resolve_safe_rel_path(&source_rel_path)?;
+    if !abs_src.is_file() {
+        return Err(AppError::msg("目标历史视频不存在"));
+    }
+    import_source_clip(state, project_id, abs_src.to_string_lossy().to_string()).await
+}
+
+trait StrEmptyFallback {
+    fn if_empty_or(self, f: impl FnOnce() -> String) -> String;
+}
+
+impl StrEmptyFallback for String {
+    fn if_empty_or(self, f: impl FnOnce() -> String) -> String {
+        if self.trim().is_empty() {
+            f()
+        } else {
+            self
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn list_quick_outputs(state: State<'_, AppState>) -> AppResult<Vec<QuickOutputItem>> {
     quick_lab::list_history(&state.paths)
@@ -848,11 +1168,21 @@ pub async fn quick_run_video(
 
 #[tauri::command]
 pub async fn quick_run_image(
+    app: AppHandle,
     state: State<'_, AppState>,
     request: QuickImageRequest,
 ) -> AppResult<QuickOutputItem> {
     let cfg = state.config.read().await.clone();
-    quick_lab::run_quick_image(&state.paths, &state.supervisor, &cfg, request).await
+    state.render_ctrl.begin_run().await;
+    quick_lab::run_quick_image(
+        &app,
+        &state.paths,
+        &state.supervisor,
+        &state.render_ctrl,
+        &cfg,
+        request,
+    )
+    .await
 }
 
 #[tauri::command]

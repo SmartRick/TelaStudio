@@ -214,6 +214,26 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             get().pushToast('error', ev.message || '下载失败')
           }
         })
+
+        // 外部 MCP 客户端修改工程后自动刷新桌面端列表与当前打开的工程
+        void telaApi.onProjectsChanged((ev) => {
+          void get().refreshProjects()
+          const cur = get().activeProject
+          if (cur && (!ev.projectId || ev.projectId === cur.id) && !get().dirty) {
+            void telaApi
+              .getProject(cur.id)
+              .then((fresh) => {
+                if (get().activeProject?.id === fresh.id && !get().dirty) {
+                  const stillHasActive = fresh.shots.some((s) => s.id === get().activeShotId)
+                  set({
+                    activeProject: fresh,
+                    activeShotId: stillHasActive ? get().activeShotId : fresh.shots[0]?.id ?? null
+                  })
+                }
+              })
+              .catch(() => {})
+          }
+        })
       }
 
       const [projects, packs, refmods] = await Promise.all([

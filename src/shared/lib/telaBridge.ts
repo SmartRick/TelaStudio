@@ -12,9 +12,12 @@ import type {
   DoctorReport,
   DownloadProgressEvent,
   EngineStatus,
+  HistoryAssetItem,
   ImportedMediaResponse,
   JobProgressEvent,
   LicenseBundle,
+  McpAccessMode,
+  McpStatus,
   ModelPackInfo,
   ModelsStorageSummary,
   ProbedAudioInfo,
@@ -45,6 +48,13 @@ export const telaApi = {
   getConfig: () => invoke<AppConfig>('get_config'),
   saveConfig: (config: AppConfig) => invoke<AppConfig>('save_config', { config }),
 
+  mcpGetStatus: () => invoke<McpStatus>('mcp_get_status'),
+  mcpSetEnabled: (enabled: boolean) => invoke<McpStatus>('mcp_set_enabled', { enabled }),
+  mcpSetPort: (port: number) => invoke<McpStatus>('mcp_set_port', { port }),
+  mcpSetAccessMode: (accessMode: McpAccessMode) =>
+    invoke<McpStatus>('mcp_set_access_mode', { accessMode }),
+  mcpRegenerateToken: () => invoke<McpStatus>('mcp_regenerate_token'),
+
   engineStart: () => invoke<EngineStatus>('engine_start'),
   engineRestart: () => invoke<EngineStatus>('engine_restart'),
   engineStop: () => invoke<EngineStatus>('engine_stop'),
@@ -70,10 +80,24 @@ export const telaApi = {
 
   importProjectMedia: (projectId: string, sourcePath: string, kind: 'image' | 'video' | 'audio') =>
     invoke<ImportedMediaResponse>('import_project_media', { projectId, sourcePath, kind }),
+  importProjectMediaFromRel: (
+    projectId: string,
+    sourceRelPath: string,
+    kind: 'image' | 'video' | 'audio'
+  ) =>
+    invoke<ImportedMediaResponse>('import_project_media_from_rel', {
+      projectId,
+      sourceRelPath,
+      kind
+    }),
   probeProjectAudio: (relPath: string) =>
     invoke<ProbedAudioInfo>('probe_project_audio', { relPath }),
   importSourceClip: (projectId: string, sourcePath: string) =>
     invoke<DirectorSourceClip>('import_source_clip', { projectId, sourcePath }),
+  importSourceClipFromRel: (projectId: string, sourceRelPath: string) =>
+    invoke<DirectorSourceClip>('import_source_clip_from_rel', { projectId, sourceRelPath }),
+  listHistoryAssets: (limit?: number) =>
+    invoke<HistoryAssetItem[]>('list_history_assets', { limit: limit ?? 120 }),
   saveShotMaskPng: (projectId: string, pngBytes: number[]) =>
     invoke<string>('save_shot_mask_png', { projectId, pngBytes }),
   removeProjectFile: (projectId: string, relPath: string) =>
@@ -140,6 +164,13 @@ export const telaApi = {
     listen<JobProgressEvent>('tela://job-progress', (e) => cb(e.payload)),
   onDownloadProgress: (cb: (ev: DownloadProgressEvent) => void): Promise<UnlistenFn> =>
     listen<DownloadProgressEvent>('tela://download-progress', (e) => cb(e.payload)),
+  onProjectsChanged: (
+    cb: (ev: { projectId?: string | null; source?: string; ts?: number }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ projectId?: string | null; source?: string; ts?: number }>(
+      'tela://projects-changed',
+      (e) => cb(e.payload)
+    ),
 
   pickMediaFiles: async (kind: 'image' | 'video' | 'audio', multiple = true): Promise<string[]> => {
     const filters =

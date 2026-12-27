@@ -7,6 +7,41 @@ use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct McpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub token: String,
+    /// "read_only" | "full"
+    #[serde(default = "default_mcp_access_mode")]
+    pub access_mode: String,
+}
+
+pub const MCP_DEFAULT_PORT: u16 = 39528;
+
+fn default_mcp_port() -> u16 {
+    MCP_DEFAULT_PORT
+}
+
+fn default_mcp_access_mode() -> String {
+    "full".to_string()
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: default_mcp_port(),
+            token: String::new(),
+            access_mode: default_mcp_access_mode(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default)]
     pub comfyui_models_dir: Option<String>,
@@ -26,6 +61,8 @@ pub struct AppConfig {
     pub onboarding_completed: bool,
     #[serde(default)]
     pub custom_tela_bin: Option<String>,
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 fn default_auto() -> String {
@@ -52,6 +89,7 @@ impl Default for AppConfig {
             plato_key: None,
             onboarding_completed: false,
             custom_tela_bin: None,
+            mcp: McpConfig::default(),
         }
     }
 }

@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod error;
+pub mod mcp;
 pub mod media;
 pub mod models;
 pub mod paths;
@@ -13,6 +14,8 @@ use tauri::Manager;
 use tokio::sync::RwLock;
 
 use crate::commands::AppState;
+use crate::mcp::server::McpService;
+use crate::mcp::tools::McpContext;
 use crate::media::server::LocalMediaServer;
 use crate::models::manager::ModelDownloadManager;
 use crate::paths::AppPaths;
@@ -22,12 +25,14 @@ use crate::tela::supervisor::TelaSupervisor;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let paths = AppPaths::discover().expect("failed to initialize portable paths");
-    let config = paths.load_config();
+    let config = Arc::new(RwLock::new(paths.load_config()));
     let supervisor = Arc::new(TelaSupervisor::new(paths.clone()));
     let downloader = Arc::new(ModelDownloadManager::new());
     let render_ctrl = Arc::new(RenderController::new());
 
     let supervisor_for_exit = supervisor.clone();
+    let mcp_for_exit: Arc<RwLock<Option<Arc<McpService>>>> = Arc::new(RwLock::new(None));
+    let mcp_holder_setup = mcp_for_exit.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -36,13 +41,28 @@ pub fn run() {
             let media_server = tauri::async_runtime::block_on(LocalMediaServer::start(&paths))
                 .expect("failed to start local media range server");
 
+            let mcp_ctx = McpContext {
+                app: Some(app.handle().clone()),
+                paths: paths.clone(),
+                config: config.clone(),
+                media_server: Some(media_server.clone()),
+                supervisor: supervisor.clone(),
+                render_ctrl: render_ctrl.clone(),
+            };
+            let mcp_service = Arc::new(McpService::new(mcp_ctx));
+            tauri::async_runtime::block_on(mcp_service.apply_on_startup());
+            tauri::async_runtime::block_on(async {
+                *mcp_holder_setup.write().await = Some(mcp_service.clone());
+            });
+
             app.manage(AppState {
                 paths: paths.clone(),
-                config: RwLock::new(config.clone()),
+                config: config.clone(),
                 media_server,
                 supervisor: supervisor.clone(),
                 downloader: downloader.clone(),
                 render_ctrl: render_ctrl.clone(),
+                mcp_service,
             });
             Ok(())
         })
@@ -51,6 +71,11 @@ pub fn run() {
             commands::run_doctor,
             commands::get_config,
             commands::save_config,
+            commands::mcp_get_status,
+            commands::mcp_set_enabled,
+            commands::mcp_set_port,
+            commands::mcp_set_access_mode,
+            commands::mcp_regenerate_token,
             commands::engine_start,
             commands::engine_restart,
             commands::engine_stop,
@@ -65,8 +90,11 @@ pub fn run() {
             commands::save_project,
             commands::delete_project,
             commands::import_project_media,
+            commands::import_project_media_from_rel,
             commands::probe_project_audio,
             commands::import_source_clip,
+            commands::import_source_clip_from_rel,
+            commands::list_history_assets,
             commands::save_shot_mask_png,
             commands::remove_project_file,
             commands::delete_shot_take,
@@ -103,7 +131,12 @@ pub fn run() {
         .expect("error while building TELA Studio")
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
-                tauri::async_runtime::block_on(supervisor_for_exit.stop());
+                tauri::async_runtime::block_on(async {
+                    if let Some(mcp) = mcp_for_exit.read().await.clone() {
+                        mcp.stop().await;
+                    }
+                    supervisor_for_exit.stop().await;
+                });
             }
         });
 }

@@ -8,6 +8,7 @@ import {
   IconPalette,
   IconPlayerPlay,
   IconPlayerStop,
+  IconPlugConnected,
   IconRefresh,
   IconShieldCheck,
   IconSun,
@@ -18,6 +19,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/controls'
+import { McpSettingsSection } from '@/features/settings/McpSettingsSection'
 import { telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type { LicenseBundle } from '@/shared/types/director'
@@ -29,7 +31,7 @@ interface Props {
   onSetTheme: (mode: ThemeMode) => void
 }
 
-type SettingsAnchor = 'appearance' | 'performance' | 'storage' | 'diagnostics' | 'licenses'
+type SettingsAnchor = 'appearance' | 'performance' | 'mcp' | 'storage' | 'diagnostics' | 'licenses'
 
 const ANCHOR_ITEMS: Array<{
   key: SettingsAnchor
@@ -39,6 +41,7 @@ const ANCHOR_ITEMS: Array<{
 }> = [
   { key: 'appearance', label: '外观与通用', desc: '深浅主题与下载源', icon: <IconPalette className="size-4.5" /> },
   { key: 'performance', label: '显存与性能', desc: 'VRAM 预算与量化精度', icon: <IconCpu className="size-4.5" /> },
+  { key: 'mcp', label: 'MCP 服务', desc: '开放导演台给外部 AI', icon: <IconPlugConnected className="size-4.5" /> },
   { key: 'storage', label: '存储与目录', desc: '便携隔离路径管理', icon: <IconFolderOpen className="size-4.5" /> },
   { key: 'diagnostics', label: '运行诊断', desc: '引擎控制与实时日志', icon: <IconTerminal2 className="size-4.5" /> },
   { key: 'licenses', label: '开源许可', desc: 'BSL 1.1 与第三方声明', icon: <IconShieldCheck className="size-4.5" /> }
@@ -62,6 +65,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
   const sectionRefs = useRef<Record<SettingsAnchor, HTMLElement | null>>({
     appearance: null,
     performance: null,
+    mcp: null,
     storage: null,
     diagnostics: null,
     licenses: null
@@ -486,7 +490,16 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
             </div>
           </section>
 
-          {/* 3. 存储与目录 */}
+          {/* 3. MCP 服务 */}
+          <section
+            ref={(el) => {
+              sectionRefs.current.mcp = el
+            }}
+          >
+            <McpSettingsSection />
+          </section>
+
+          {/* 4. 存储与目录 */}
           {paths && (
             <section
               ref={(el) => {
@@ -521,7 +534,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                           <span className="text-[14.5px] font-semibold text-foreground">{row.label}</span>
                           <span className="text-xs text-muted-foreground hidden sm:inline">· {row.desc}</span>
                         </div>
-                        <div className="mt-1 truncate font-mono text-xs text-muted-foreground" title={row.val}>
+                        <div className="allow-select mt-1 truncate font-mono text-xs text-muted-foreground" title={row.val}>
                           {row.val}
                         </div>
                       </div>
@@ -646,7 +659,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                       </button>
                     ) : null}
                   </div>
-                  <pre className="max-h-64 overflow-auto rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-3.5 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap">
+                  <pre className="allow-select max-h-64 overflow-auto rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-3.5 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap">
                     {engine?.recentLogs?.length ? engine.recentLogs.join('\n') : '暂无引擎运行输出'}
                   </pre>
                 </div>
@@ -701,7 +714,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                   </button>
                 </div>
 
-                <pre className="max-h-72 overflow-auto rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-4 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap">
+                <pre className="allow-select max-h-72 overflow-auto rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-4 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap">
                   {licenseTab === 'tela'
                     ? licenses?.telaLicense || '加载许可协议中…'
                     : licenses?.thirdPartyNotices || '加载第三方声明中…'}

@@ -1,0 +1,257 @@
+//! TELA Studio 内置 MCP 导演指南、MiniMax H3 提示词规范与预置 Prompt 模板。
+
+use serde_json::{json, Value};
+
+pub const MCP_SERVER_NAME: &str = "TELA Studio";
+pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MCP_SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const MCP_DEFAULT_PROTOCOL: &str = "2025-06-18";
+
+pub const MCP_INSTRUCTIONS: &str = "\
+TELA Studio 本地 AI 视频导演工作台 MCP 服务端（基于 sfumato-ai/tela 裸机 CUDA 推理引擎）。
+核心能力：
+1. 观测本机 GPU / 显存 / TELA 引擎与已安装模型资产，并按需启动/释放显存。
+2. 全链路编排导演台项目：新建/修改工程、增量管理剧组共享资产池（自动分配 <Picture N> / @别名）、增删改排分镜轨道、零成本静态预检。
+3. 直接视觉审片：通过 tela_inspect_media 返回工程内图片或已渲染分镜视频的 FFmpeg 关键帧审片图。
+4. 驱动本地 TELA 推理引擎：执行单镜/多镜视频渲染、工作坊原生静帧生成与修图、快速创作生图/生视频、RelayVSR 2x 超分与 FFmpeg 多轨混音导出成片。
+
+导演分镜核心准则（编写分镜前请优先读取资源 tela://director/prompt-guide 与 tela://director/guide）：
+- 用影视导演思维写分镜：明确机位视角、景别阶梯、段内时间切镜（5 秒推荐 2 子镜）与声画卡点；中文对白使用 MiniMax H3 原生 <d>[中文] 台词。</d> 配合说话人 (S1)/(S2)。
+- commonPrompt 仅放全片通用影像美学、焦段景深与声画基调，禁止出现具体角色名、场景名或 @别名/<Picture N>。
+- 单镜提示词可直接写 @别名（如 @女主）或 <Picture N>，服务端自动归一化并在渲染时紧凑重排槽位。
+- 编排完成后先调用 tela_director_validate_project 零成本预检，再提交渲染，渲染完成后可用 tela_inspect_media 抽帧审片。";
+
+pub const DIRECTOR_GUIDE_MARKDOWN: &str = r#"# TELA Studio 视频导演台 AI 编排实操手册
+
+## 1. 标准作业流
+1. **环境探测**：调用 `tela_get_system_status` 查看 GPU 型号、显存、TELA 引擎运行状态、已安装模型（Ref2VA / FL2VA / H3-Image / Ideogram 4.6 / RelayVSR）与工程列表。
+2. **阅读导演规范**：写分镜前读取 `tela://director/prompt-guide`，确认中文导演五段式、`<d>` 原生对白与 `commonPrompt` 隔离规则。
+3. **准备视觉资产**：
+   - 如已有工程，先用 `tela_director_get_project` 查看共享资产池与分镜，并用 `tela_inspect_media` 亲眼查看现有角色/场景原图画风。
+   - 若缺角色图或场景图，可直接调用 `tela_generate_workshop_image`（原生 H3-Image / Ideogram 4.6 生图或修图），并传 `addToSharedAlias` 一步注册到项目公共资产池。
+   - 若有本机现成素材（图片/视频/音频），调用 `tela_director_manage_assets(action="add", localPath="...", alias="...")` 导入并自动分配 `<Picture N>` / `<Video N>` / `<Audio N>`。
+4. **编排轨道与全局基调**：
+   - 用 `tela_director_update_project` 设置画幅比例、预设档位（`turbo_draft` / `spectral_fast` / `standard` / `master_vsr`）与纯净的 `commonPrompt`。
+   - 用 `tela_director_arrange_shots` 执行 `replace_all` / `add` / `update` / `batch_update` / `reorder` / `remove`。提示词里直接写 `@别名` 即可自动归一化为标准 `<Picture N>` 标签。
+5. **预检、渲染与抽帧审片**：
+   - 渲染前务必调用 `tela_director_validate_project` 执行零成本静态预检（检查空提示词、悬空标签、残留 `@`、文件缺失、对白语速与 17k+5 帧对齐）。
+   - 渲染单个分镜调用 `tela_director_render_shot`（支持 `freeVramBeforeRun`）；出片后调用 `tela_inspect_media`（传 `relPath`）抽取关键帧审片，满意后再调用 `tela_director_export_movie` 混音导出完整 MP4 成片。
+
+## 2. 资产引用协议
+- 单镜提示词支持写 **`@别名`**（如 `@豆包`、`@客厅`）或标准 **`<Picture 1>` / `<Video 1>` / `<Audio 1>`**。
+- 服务端会自动将 `@别名` 解析为对应槽位标签，且渲染编译器仅把当前分镜实际提及的素材送入 TELA，并自动紧凑重排编号（单镜上限：9 图 / 3 视频 / 3 音频）。
+- 同场景连续动作设 `continuityFromPrev: true`（TELA 自动走原生 `--extend` 尾帧顺延续写）；跨场景切镜务必设 `continuityFromPrev: false`。
+"#;
+
+pub const H3_PROMPT_GUIDE_MARKDOWN: &str = r#"# MiniMax H3 导演级分镜提示词规范（TELA Studio）
+
+## 1. 核心原则：用导演思维替代流水账
+1. **拍摄机位与视角**：正面平视 / 斜前方45° / 侧面水平 / 过肩 OTS / 贴地低机位仰拍 / 高位俯拍。
+2. **景别阶梯与纵深**：全景 → 中景 → 中近景 → 近景 → 特写；善用前景虚化元素 + 中景主体 + 背景环境的三层纵深。
+3. **段内切镜节奏**：5 秒黄金密度 = 2 个子镜（如 `[子镜1 · 0.0-2.6秒]` -> `[子镜2 · 2.6-5.0秒]`），每个子镜仅采用 1 种明确运镜（固定 / 慢推 / 平移 / 移焦 / 急推 / 环绕）。
+4. **原生对白与声画卡点**：对白使用 MiniMax H3 原生 `<d>[中文] 台词。</d>` + 稳定说话人 `(S1)`/`(S2)`，5 秒内中文对白建议 ≤ 26 字，说完交代闭嘴或表情收尾；常规对白镜写 `无配乐` 避免每 5 秒切换背景音乐造成割裂。
+
+## 2. 全局提示词（`commonPrompt`）安全写法
+仅描述全片通用美学、焦段景深、剪辑节奏与 24fps/32kHz 声画基准，**严禁包含任何角色名、场景名或 `@别名`/`<Picture N>`**：
+```text
+【全局影像美学】现代电影质感，35mm至50mm定焦自然浅景深，色彩干净克制，材质与光影真实细腻。
+【全局导演纪律】段内切镜利落、轴线稳定；每个子镜只采用一种顺滑克制的运镜，善用前景层次与反应切。
+【全局声画基准】24帧流畅动态搭配32kHz清晰立体声，微表情自然，中文对白口型精准同步，无多余字幕水印。
+```
+
+## 3. 单镜五段式模板（直接写 `@别名` 自动归一化为 `<Picture N>`）
+```text
+【主体与空间绑定】
+- @女主：保持五官、发型与服装完整一致。
+- @咖啡馆：雨夜暖光玻璃窗边的木桌与咖啡杯。
+
+【导演机位与视觉策略】
+以温暖慢推中景建立氛围，2.8秒处切入过肩特写捕捉眼神变化。
+
+【时间线分镜与表演】
+[子镜1 · 0.0-2.8秒] 机位在 @咖啡馆 窗边斜前方45度平视拍中景，前景虚化带出雨滴窗框，镜头缓慢前推。@女主 (S1) 轻晃咖啡杯微笑开口：<d>[中文] 雨好像快停了。</d> 说完轻抿嘴唇。
+[子镜2 · 2.8-5.0秒] 2.8秒处硬切近景特写，固定机位。焦点落在 @女主 微微扬起的眉眼，窗外霓虹倒影在她眸中闪烁。
+
+【环境音效与声画节点】
+窗外细雨轻敲玻璃、咖啡馆轻柔环境底噪与瓷杯轻碰声。
+
+【背景配乐】
+无配乐
+```
+"#;
+
+pub fn list_mcp_resources() -> Value {
+    json!({
+        "resources": [
+            {
+                "uri": "tela://system/status",
+                "name": "本机 GPU、TELA 引擎与模型资产实时概况",
+                "description": "当前显卡型号、显存余量、TELA 推理引擎状态、已安装模型清单与工程数量",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "tela://director/projects",
+                "name": "导演台工程列表",
+                "description": "本机所有 TELA Studio 视频导演台工程摘要",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "tela://director/guide",
+                "name": "TELA Studio 视频导演台 AI 编排实操手册",
+                "description": "公共资产 @别名/<Picture N> 协议、工作坊生图、分镜编排、预检与审片工作流",
+                "mimeType": "text/markdown"
+            },
+            {
+                "uri": "tela://director/prompt-guide",
+                "name": "MiniMax H3 导演级分镜提示词规范",
+                "description": "全局/单镜安全分工、中文五段式、段内时间切镜与原生 <d> 对白规范",
+                "mimeType": "text/markdown"
+            }
+        ]
+    })
+}
+
+pub fn list_mcp_resource_templates() -> Value {
+    json!({
+        "resourceTemplates": [
+            {
+                "uriTemplate": "tela://director/projects/{projectId}",
+                "name": "指定导演台工程完整轨道详情",
+                "description": "按工程 ID 读取完整画布、管线、公共资产池、分镜轨道、多轨音频与 Take 版本",
+                "mimeType": "application/json"
+            }
+        ]
+    })
+}
+
+pub fn list_mcp_prompts() -> Value {
+    json!({
+        "prompts": [
+            {
+                "name": "tela_short_drama_director",
+                "description": "TELA Studio 多镜短片全流程导演模板：识图 -> 补资产 -> 中文导演五段式编排 -> 零成本预检 -> 试拍审片。",
+                "arguments": [
+                    { "name": "theme", "description": "短片主题、故事梗概或视觉要求（必填）", "required": true },
+                    { "name": "durationSec", "description": "目标总时长秒数，默认 30", "required": false },
+                    { "name": "projectId", "description": "可选：已有导演台工程 ID；省略则新建工程", "required": false },
+                    { "name": "style", "description": "可选：视觉风格偏好（如电影写实/都市轻喜剧/赛博霓虹）", "required": false }
+                ]
+            },
+            {
+                "name": "tela_h3_prompt_rewrite",
+                "description": "将口语创意改写为符合 MiniMax H3 规范的中文导演五段式分镜提示词。",
+                "arguments": [
+                    { "name": "idea", "description": "原始画面、动作与台词构想（必填）", "required": true },
+                    { "name": "mode", "description": "目标模式：r2v / t2v / i2v / fl2v / v2v，默认 r2v", "required": false },
+                    { "name": "durationSec", "description": "目标分镜时长（秒），默认 5", "required": false },
+                    { "name": "assets", "description": "可选：可用资产说明（如 @女主, @咖啡馆）", "required": false }
+                ]
+            },
+            {
+                "name": "tela_shot_qc_review",
+                "description": "对已渲染分镜调用 tela_inspect_media 抽帧审片，并输出返工优化建议。",
+                "arguments": [
+                    { "name": "projectId", "description": "目标导演台工程 ID（必填）", "required": true },
+                    { "name": "shotId", "description": "可选：仅审指定分镜 ID；省略则审全部已出片分镜", "required": false }
+                ]
+            }
+        ]
+    })
+}
+
+pub fn get_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
+    let get_str = |k: &str| {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    match name.trim() {
+        "tela_short_drama_director" => {
+            let theme = get_str("theme");
+            if theme.is_empty() {
+                return Err("参数 theme 不能为空".to_string());
+            }
+            let dur = {
+                let s = get_str("durationSec");
+                if s.is_empty() { "30".to_string() } else { s }
+            };
+            let style = {
+                let s = get_str("style");
+                if s.is_empty() { "电影写实质感".to_string() } else { s }
+            };
+            let pid = get_str("projectId");
+            let target = if pid.is_empty() {
+                "新建一个导演台工程并编排".to_string()
+            } else {
+                format!("在已有工程 `{pid}` 中编排")
+            };
+            let text = format!(
+                "请作为 TELA Studio 资深影视导演，{target}一部总时长约 {dur} 秒、风格为「{style}」的多镜短片，核心主题：{theme}。\n\n\
+                请按以下 5 步执行：\n\
+                1. 读取资源 `tela://director/prompt-guide` 确认中文导演五段式与 `<d>` 对白规范；调用 `tela_get_system_status` 确认模型就绪情况。\n\
+                2. 若已有工程，先调用 `tela_director_get_project` 并使用 `tela_inspect_media` 查看现有公共资产原图。\n\
+                3. 如缺少角色或场景图且具备静帧模型，用 `tela_generate_workshop_image` 生成并一步加入共享资产池。\n\
+                4. 用 `tela_director_update_project` 写入纯净 `commonPrompt`，再用 `tela_director_arrange_shots` 按五段式编排分镜轨道（同场景连续设 `continuityFromPrev: true`，跨场景切镜设 `false`）。\n\
+                5. 调用 `tela_director_validate_project` 确认 0 错误后再汇报用户或按指示提交渲染。"
+            );
+            Ok(json!({
+                "description": "多镜短片全流程导演编排指令",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+            }))
+        }
+        "tela_h3_prompt_rewrite" => {
+            let idea = get_str("idea");
+            if idea.is_empty() {
+                return Err("参数 idea 不能为空".to_string());
+            }
+            let mode = {
+                let s = get_str("mode");
+                if s.is_empty() { "r2v".to_string() } else { s }
+            };
+            let dur = {
+                let s = get_str("durationSec");
+                if s.is_empty() { "5".to_string() } else { s }
+            };
+            let assets = get_str("assets");
+            let asset_line = if assets.is_empty() {
+                String::new()
+            } else {
+                format!("\n可用参考资产：{assets}")
+            };
+            let text = format!(
+                "请先读取 `tela://director/prompt-guide`，将以下创意改写为 `{mode}` 模式的中文导演五段式分镜提示词（时长 {dur} 秒）：\n\
+                原始构想：{idea}{asset_line}\n\n\
+                要求：严格输出【主体与空间绑定】【导演机位与视觉策略】【时间线分镜与表演】【环境音效与声画节点】【背景配乐】五段，含清晰子镜时间切点与 `<d>[中文] ...</d>` 原生对白。"
+            );
+            Ok(json!({
+                "description": "MiniMax H3 导演级分镜提示词改写指令",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+            }))
+        }
+        "tela_shot_qc_review" => {
+            let pid = get_str("projectId");
+            if pid.is_empty() {
+                return Err("参数 projectId 不能为空".to_string());
+            }
+            let sid = get_str("shotId");
+            let scope = if sid.is_empty() {
+                "全部已渲染分镜".to_string()
+            } else {
+                format!("分镜 `{sid}`")
+            };
+            let text = format!(
+                "请对导演台工程 `{pid}` 的{scope}执行视觉与轨道质检：\n\
+                1. 调用 `tela_director_get_project` 与 `tela_director_validate_project` 检查轨道、引用与预检告警。\n\
+                2. 对已出片分镜的 `activeTake.relPath` 调用 `tela_inspect_media` 抽取关键帧审片，检查机位切镜、人物一致性与画面穿帮。\n\
+                3. 输出逐镜结论与优化后的五段式提示词建议。"
+            );
+            Ok(json!({
+                "description": "导演台分镜抽帧审片与返工诊断指令",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+            }))
+        }
+        other => Err(format!("未知 MCP Prompt 模板: {other}")),
+    }
+}
