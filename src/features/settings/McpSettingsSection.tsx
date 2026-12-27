@@ -147,7 +147,7 @@ export const McpSettingsSection: React.FC = () => {
         <div>
           <h2 className="text-xl font-bold tracking-tight text-foreground">MCP 服务</h2>
           <p className="mt-1 text-sm text-muted-foreground">
-            通过标准 Streamable HTTP 协议将导演台编排、视觉审片与本地渲染开放给外部 AI 客户端（Cursor / Claude / OpenCode / Antigravity 等）
+            通过标准 Streamable HTTP 协议将快速创作、生成历史、全量资源库、模型配置与导演台全链路编排开放给外部 AI 客户端
           </p>
         </div>
 
@@ -300,6 +300,30 @@ export const McpSettingsSection: React.FC = () => {
             <pre className="allow-select overflow-auto rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-3 font-mono text-xs leading-relaxed text-muted-foreground">
               {stdioBridgeCmd}
             </pre>
+          </div>
+
+          {/* 已覆盖能力分组 */}
+          <div className="flex flex-col gap-2">
+            <div className="text-[14px] font-semibold text-foreground">已开放能力范围</div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {[
+                { title: '系统与模型配置', desc: '显卡/显存体检、模型套餐查询、读写显存预算与量化、启停/释放显存/取消任务' },
+                { title: '快速创作工作坊', desc: '快速生视频（文生/首尾帧/全能参考）、静帧生图与修图、2x 超清、一键转工程' },
+                { title: '生成历史与资源库', desc: '全来源生成历史检索与详情查询、全客户端媒体资源库浏览、清理管理' },
+                { title: '视觉审片与媒体处理', desc: '多模态抽帧审片、视频截帧、音轨提取、智能镜头切点检测、RefMod 角色卡' },
+                { title: '导演台全链路编排', desc: '工程增删改复制、共享资产池、分镜轨道、Take 版本、多轨配音、预检渲染与混音导出' }
+              ].map((cap) => (
+                <div
+                  key={cap.title}
+                  className="flex flex-col gap-1 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 p-3"
+                >
+                  <span className="text-xs font-semibold text-foreground">{cap.title}</span>
+                  <span className="text-[11.5px] leading-relaxed text-muted-foreground">
+                    {cap.desc}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
 
           {status?.error && (

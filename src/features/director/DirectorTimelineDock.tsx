@@ -440,7 +440,6 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       onToggleLoop={() => monitorRef.current?.toggleLoop()}
       onToggleMute={() => monitorRef.current?.toggleMute()}
       onSetVolume={(v) => monitorRef.current?.setVolume(v)}
-      onSetPlayScope={(sc) => monitorRef.current?.setPlayScope(sc)}
       onToggleFullscreen={() => monitorRef.current?.toggleFullscreen()}
       onSelectShot={setActiveShotId}
       onAddShot={handleAddShot}

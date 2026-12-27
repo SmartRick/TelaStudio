@@ -72,18 +72,26 @@ export interface ModelInventory {
   vaes: string[]
   loras: string[]
   upscalers: string[]
+  modelPatches?: string[]
   refmods: string[]
   hasRef2va: boolean
   hasFl2va: boolean
   hasH3Image: boolean
   hasIdeogram: boolean
+  hasViggleRemake?: boolean
+  hasFasth3?: boolean
+  hasControlnet?: boolean
+  hasPih3?: boolean
   hasTextEncoder: boolean
   hasVideoVae: boolean
   hasAudioVae: boolean
   hasImageVae: boolean
   hasPreviewTae: boolean
   hasRelayvsr: boolean
+  hasRelayvsrX4?: boolean
   hasSeedvr2: boolean
+  hasSeedvr23b?: boolean
+  hasSeedvr27b?: boolean
   defaultRef2va: string | null
   defaultFl2va: string | null
   defaultRef2vaTurbo: string | null
@@ -364,6 +372,7 @@ export interface ModelFileSpec {
   destRel: string
   bytes: number
   sha256: string | null
+  modelscopeUrl?: string | null
   installed: boolean
   installedLocation: string | null
   isExternal?: boolean
@@ -489,15 +498,20 @@ export interface QuickOutputItem {
   createdAt: number
 }
 
+export type QuickVideoRefMode = 'none' | 'keyframes' | 'omni'
+
 export interface QuickVideoRequest {
   prompt: string
   aspectRatio: string
   durationSec: number
   preset: DirectorQualityPreset
   audioMode: 'generate' | 'mute'
+  refMode?: QuickVideoRefMode
   firstFramePath?: string | null
   lastFramePath?: string | null
   refImagePaths?: string[]
+  refVideoPaths?: string[]
+  refAudioPaths?: string[]
   seed?: number | null
 }
 
@@ -509,4 +523,92 @@ export interface QuickImageRequest {
   sourceImagePath?: string | null
   snapback?: boolean | null
   seed?: number | null
+}
+
+export interface GenerationRecord {
+  id: string
+  source: string
+  sourceLabel: string
+  mediaKind: 'video' | 'image'
+  taskKind: string
+  taskLabel: string
+  status: 'succeeded' | 'failed' | 'cancelled'
+  submittedAt: number
+  finishedAt: number
+  durationMs: number
+  projectId?: string | null
+  projectTitle?: string | null
+  shotId?: string | null
+  shotTitle?: string | null
+  takeId?: string | null
+  quickItemId?: string | null
+  prompt: string
+  negativePrompt?: string | null
+  model?: string | null
+  preset?: string | null
+  aspectRatio?: string | null
+  width?: number | null
+  height?: number | null
+  mediaDurationSec?: number | null
+  fps?: number | null
+  frames?: number | null
+  steps?: number | null
+  cfg?: number | null
+  sampler?: string | null
+  seed?: number | null
+  audioMode?: string | null
+  upscaler?: string | null
+  refMode?: string | null
+  firstFrameRel?: string | null
+  lastFrameRel?: string | null
+  refImageRels: string[]
+  refVideoRels?: string[]
+  refAudioRels?: string[]
+  sourceRelPath?: string | null
+  outputRelPath?: string | null
+  outputAbsPath?: string | null
+  thumbRelPath?: string | null
+  fileSizeBytes?: number | null
+  executionPath?: string | null
+  error?: string | null
+  extraParams?: Record<string, unknown> | null
+}
+
+export interface GenerationHistoryQuery {
+  mediaKind?: 'all' | 'video' | 'image'
+  source?: string
+  status?: 'all' | 'succeeded' | 'failed' | 'cancelled'
+  projectId?: string
+  search?: string
+  limit?: number
+  offset?: number
+}
+
+export interface GenerationHistoryPage {
+  total: number
+  videoCount: number
+  imageCount: number
+  succeededCount: number
+  failedCount: number
+  items: GenerationRecord[]
+}
+
+export interface QuickDraftPrefill {
+  nonce: number
+  tab: 'video' | 'image' | 'upscale'
+  prompt?: string
+  aspectRatio?: string
+  durationSec?: number
+  preset?: DirectorQualityPreset
+  audioMode?: 'generate' | 'mute'
+  refMode?: QuickVideoRefMode
+  firstFramePath?: string | null
+  lastFramePath?: string | null
+  refImagePaths?: string[]
+  refVideoPaths?: string[]
+  refAudioPaths?: string[]
+  imageMode?: 'generate' | 'edit'
+  megapixels?: number
+  sourceImagePath?: string | null
+  upscaleSourcePath?: string | null
 }

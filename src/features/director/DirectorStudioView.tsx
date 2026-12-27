@@ -14,7 +14,7 @@ import { DirectorQuickWorkshopModal } from '@/features/director/DirectorQuickWor
 import { MaskEditorModal } from '@/features/director/MaskEditorModal'
 import { DirectorAdvancedSheet } from '@/features/director/DirectorAdvancedSheet'
 import { ResizerHandle } from '@/components/studio/ResizerHandle'
-import { telaApi } from '@/shared/lib/telaBridge'
+import { isTauriRuntime, telaApi, uploadBrowserFiles } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 
 interface Props {
@@ -93,34 +93,76 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
     })
   }, [])
 
-  // Tauri 原生文件拖放导入
+  // 桌面端 Tauri 原生拖放 + WebUI 浏览器 HTML5 拖放上传导入
   useEffect(() => {
-    let unlisten: (() => void) | undefined
-    try {
-      void getCurrentWebview()
-        .onDragDropEvent((event) => {
-          if (event.payload.type === 'enter' || event.payload.type === 'over') {
-            setDragHovering(true)
-          } else if (event.payload.type === 'drop') {
-            setDragHovering(false)
-            if (event.payload.paths?.length) {
-              void importLocalPathsToAssets(event.payload.paths)
+    if (isTauriRuntime()) {
+      let unlisten: (() => void) | undefined
+      try {
+        void getCurrentWebview()
+          .onDragDropEvent((event) => {
+            if (event.payload.type === 'enter' || event.payload.type === 'over') {
+              setDragHovering(true)
+            } else if (event.payload.type === 'drop') {
+              setDragHovering(false)
+              if (event.payload.paths?.length) {
+                void importLocalPathsToAssets(event.payload.paths)
+              }
+            } else {
+              setDragHovering(false)
             }
-          } else {
-            setDragHovering(false)
-          }
-        })
-        .then((fn) => {
-          unlisten = fn
-        })
-        .catch(() => {})
-    } catch {
-      // non-tauri preview
+          })
+          .then((fn) => {
+            unlisten = fn
+          })
+          .catch(() => {})
+      } catch {
+        // ignore
+      }
+      return () => {
+        unlisten?.()
+      }
     }
+
+    let dragDepth = 0
+    const onDragEnter = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      dragDepth += 1
+      setDragHovering(true)
+    }
+    const onDragOver = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+    }
+    const onDragLeave = (e: DragEvent) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      dragDepth = Math.max(0, dragDepth - 1)
+      if (dragDepth === 0) setDragHovering(false)
+    }
+    const onDrop = (e: DragEvent) => {
+      if (!e.dataTransfer?.files?.length) return
+      e.preventDefault()
+      dragDepth = 0
+      setDragHovering(false)
+      const files = Array.from(e.dataTransfer.files)
+      void uploadBrowserFiles(files)
+        .then((paths) => {
+          if (paths.length) return importLocalPathsToAssets(paths)
+        })
+        .catch((err) => pushToast('error', String(err)))
+    }
+    window.addEventListener('dragenter', onDragEnter)
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('drop', onDrop)
     return () => {
-      unlisten?.()
+      window.removeEventListener('dragenter', onDragEnter)
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('drop', onDrop)
     }
-  }, [importLocalPathsToAssets])
+  }, [importLocalPathsToAssets, pushToast])
 
   // 全局工作台快捷键
   useEffect(() => {

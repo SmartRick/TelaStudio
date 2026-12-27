@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Copy, Minus, Moon, Square, Sun, X } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/popover'
+import { isTauriRuntime } from '@/shared/lib/telaBridge'
 import type { ThemeMode } from '@/hooks/useTheme'
 
 interface Props {
@@ -10,9 +11,11 @@ interface Props {
 }
 
 export const WindowControls: React.FC<Props> = ({ theme, onToggleTheme }) => {
+  const isDesktop = isTauriRuntime()
   const [maximized, setMaximized] = useState(false)
 
   useEffect(() => {
+    if (!isDesktop) return
     let unlisten: (() => void) | undefined
     try {
       const win = getCurrentWindow()
@@ -31,7 +34,7 @@ export const WindowControls: React.FC<Props> = ({ theme, onToggleTheme }) => {
     return () => {
       unlisten?.()
     }
-  }, [])
+  }, [isDesktop])
 
   const handleMinimize = () => {
     try {
@@ -67,32 +70,36 @@ export const WindowControls: React.FC<Props> = ({ theme, onToggleTheme }) => {
         <TooltipContent>{theme === 'dark' ? '切换浅色外观' : '切换深色外观'}</TooltipContent>
       </Tooltip>
 
-      <div className="mx-1.5 h-4.5 w-px bg-[var(--studio-border)]" />
+      {isDesktop && (
+        <>
+          <div className="mx-1.5 h-4.5 w-px bg-[var(--studio-border)]" />
 
-      <button
-        type="button"
-        onClick={handleMinimize}
-        aria-label="最小化"
-        className="flex h-9 w-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
-      >
-        <Minus className="size-4" />
-      </button>
-      <button
-        type="button"
-        onClick={handleMaximize}
-        aria-label={maximized ? '还原窗口' : '最大化'}
-        className="flex h-9 w-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
-      >
-        {maximized ? <Copy className="size-3.5 rotate-90" /> : <Square className="size-3.5" />}
-      </button>
-      <button
-        type="button"
-        onClick={handleClose}
-        aria-label="关闭窗口"
-        className="flex h-9 w-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-rose-600 hover:text-white cursor-pointer"
-      >
-        <X className="size-[18px]" />
-      </button>
+          <button
+            type="button"
+            onClick={handleMinimize}
+            aria-label="最小化"
+            className="flex h-9 w-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
+          >
+            <Minus className="size-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleMaximize}
+            aria-label={maximized ? '还原窗口' : '最大化'}
+            className="flex h-9 w-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
+          >
+            {maximized ? <Copy className="size-3.5 rotate-90" /> : <Square className="size-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="关闭窗口"
+            className="flex h-9 w-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-rose-600 hover:text-white cursor-pointer"
+          >
+            <X className="size-[18px]" />
+          </button>
+        </>
+      )}
     </div>
   )
 }

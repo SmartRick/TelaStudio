@@ -11,23 +11,36 @@ name = "tela_studio_lib"
 crate-type = ["rlib"]
 
 [features]
-default = []
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener", "dep:tauri-build"]
 # Release / 便携打包必须开启 custom-protocol，否则 Tauri 会连接 devUrl (127.0.0.1:1420) 而不是内嵌 dist/
-custom-protocol = ["tauri/custom-protocol"]
+custom-protocol = ["desktop", "tauri/custom-protocol"]
+# 无头 WebUI HTTP 服务模式（Linux 云端/容器部署，零 GTK/WebKit 依赖）
+web = []
+
+[[bin]]
+name = "tela-studio"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "tela-studio-web"
+path = "src/bin/web_server.rs"
+required-features = ["web"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
+tauri = { version = "2", features = [], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-axum = "0.8"
-tower-http = { version = "0.6", features = ["cors"] }
+axum = { version = "0.8", features = ["multipart"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["io"] }
 uuid = { version = "1", features = ["v4"] }

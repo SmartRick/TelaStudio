@@ -8,6 +8,7 @@ import {
   IconMusic,
   IconPhoto,
   IconPlus,
+  IconReplace,
   IconScissors,
   IconSparkles,
   IconTimeline,
@@ -193,6 +194,51 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     }
     if (asset.thumbRelPath && !isProjectRelPathReferenced(nextProj, asset.thumbRelPath)) {
       await telaApi.removeProjectFile(project.id, asset.thumbRelPath).catch(() => {})
+    }
+  }
+
+  const handleReplaceAsset = async (asset: DirectorAsset) => {
+    const files = await telaApi.pickMediaFiles(asset.kind, false)
+    if (!files.length) return
+    setImporting(true)
+    try {
+      const res = await telaApi.importProjectMedia(project.id, files[0], asset.kind)
+      const oldRelPath = asset.relPath
+      const oldThumbRelPath = asset.thumbRelPath
+      const latestProj = useStudioStore.getState().activeProject
+      if (!latestProj || latestProj.id !== project.id) return
+      const mapFn = (list: DirectorAsset[]) =>
+        list.map((a) =>
+          a.id === asset.id
+            ? {
+                ...a,
+                relPath: res.media.relPath,
+                originalName: res.media.originalName,
+                thumbRelPath: res.thumbRelPath
+              }
+            : a
+        )
+      const nextProj = {
+        ...latestProj,
+        shared: {
+          ...latestProj.shared,
+          images: asset.kind === 'image' ? mapFn(latestProj.shared.images) : latestProj.shared.images,
+          videos: asset.kind === 'video' ? mapFn(latestProj.shared.videos) : latestProj.shared.videos,
+          audios: asset.kind === 'audio' ? mapFn(latestProj.shared.audios) : latestProj.shared.audios
+        }
+      }
+      updateProject(() => nextProj, true)
+      if (oldRelPath && oldRelPath !== res.media.relPath && !isProjectRelPathReferenced(nextProj, oldRelPath)) {
+        await telaApi.removeProjectFile(project.id, oldRelPath).catch(() => {})
+      }
+      if (oldThumbRelPath && oldThumbRelPath !== res.thumbRelPath && !isProjectRelPathReferenced(nextProj, oldThumbRelPath)) {
+        await telaApi.removeProjectFile(project.id, oldThumbRelPath).catch(() => {})
+      }
+      pushToast('success', `已替换「${asset.alias || '素材'}」（名称与引用已保留）`)
+    } catch (err) {
+      pushToast('error', `替换失败：${String(err)}`)
+    } finally {
+      setImporting(false)
     }
   }
 
@@ -611,7 +657,7 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                             </span>
                           </button>
 
-                          {/* 预览按钮 */}
+                          {/* 预览 / 替换 / 删除按钮 */}
                           <button
                             type="button"
                             onClick={() => setPreviewAsset(asset)}
@@ -621,15 +667,25 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                             <IconEye className="size-4" />
                           </button>
 
-                          {/* 删除按钮 */}
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteAsset(asset)}
-                            title="删除素材"
-                            className="absolute right-2 top-2 flex size-7 items-center justify-center rounded-full bg-black/70 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100 cursor-pointer"
-                          >
-                            <IconTrash className="size-4" />
-                          </button>
+                          <div className="absolute right-2 top-2 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                            <button
+                              type="button"
+                              disabled={importing}
+                              onClick={() => void handleReplaceAsset(asset)}
+                              title="替换素材（名称不变）"
+                              className="flex size-7 items-center justify-center rounded-full bg-black/70 text-white transition hover:bg-blue-600 disabled:opacity-50 cursor-pointer"
+                            >
+                              <IconReplace className="size-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAsset(asset)}
+                              title="删除素材"
+                              className="flex size-7 items-center justify-center rounded-full bg-black/70 text-white transition hover:bg-rose-600 cursor-pointer"
+                            >
+                              <IconTrash className="size-4" />
+                            </button>
+                          </div>
 
                           <div className="bg-[var(--studio-surface)] px-2 py-1.5">
                             <input
@@ -651,6 +707,10 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                         <ContextMenuItem onClick={() => setPreviewAsset(asset)}>
                           <IconEye className="text-[var(--studio-accent)]" />
                           预览 / 播放素材
+                        </ContextMenuItem>
+                        <ContextMenuItem onClick={() => void handleReplaceAsset(asset)}>
+                          <IconReplace className="text-blue-500" />
+                          替换素材（名称不变）
                         </ContextMenuItem>
                         {asset.kind === 'audio' && (
                           <ContextMenuItem onClick={() => void handleAddAudioAssetToTimeline(asset)}>

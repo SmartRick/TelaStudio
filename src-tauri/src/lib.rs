@@ -1,5 +1,7 @@
 pub mod commands;
 pub mod error;
+pub mod events;
+pub mod history;
 pub mod mcp;
 pub mod media;
 pub mod models;
@@ -8,22 +10,23 @@ pub mod project;
 pub mod quick_lab;
 pub mod tela;
 
-use std::sync::Arc;
-
-use tauri::Manager;
-use tokio::sync::RwLock;
-
-use crate::commands::AppState;
-use crate::mcp::server::McpService;
-use crate::mcp::tools::McpContext;
-use crate::media::server::LocalMediaServer;
-use crate::models::manager::ModelDownloadManager;
-use crate::paths::AppPaths;
-use crate::tela::client::RenderController;
-use crate::tela::supervisor::TelaSupervisor;
-
+#[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use std::sync::Arc;
+    use tauri::Manager;
+    use tokio::sync::RwLock;
+
+    use crate::commands::AppState;
+    use crate::events::AppEventSink;
+    use crate::mcp::server::McpService;
+    use crate::mcp::tools::McpContext;
+    use crate::media::server::LocalMediaServer;
+    use crate::models::manager::ModelDownloadManager;
+    use crate::paths::AppPaths;
+    use crate::tela::client::RenderController;
+    use crate::tela::supervisor::TelaSupervisor;
+
     let paths = AppPaths::discover().expect("failed to initialize portable paths");
     let config = Arc::new(RwLock::new(paths.load_config()));
     let supervisor = Arc::new(TelaSupervisor::new(paths.clone()));
@@ -40,9 +43,10 @@ pub fn run() {
         .setup(move |app| {
             let media_server = tauri::async_runtime::block_on(LocalMediaServer::start(&paths))
                 .expect("failed to start local media range server");
+            let events = AppEventSink::from_tauri(app.handle().clone());
 
             let mcp_ctx = McpContext {
-                app: Some(app.handle().clone()),
+                app: Some(events.clone()),
                 paths: paths.clone(),
                 config: config.clone(),
                 media_server: Some(media_server.clone()),
@@ -63,6 +67,7 @@ pub fn run() {
                 downloader: downloader.clone(),
                 render_ctrl: render_ctrl.clone(),
                 mcp_service,
+                events,
             });
             Ok(())
         })
@@ -113,6 +118,7 @@ pub fn run() {
             commands::list_refmods,
             commands::list_model_packs,
             commands::download_model_pack,
+            commands::download_model_file,
             commands::cancel_model_download,
             commands::delete_model_file,
             commands::get_models_storage_summary,
@@ -122,10 +128,15 @@ pub fn run() {
             commands::reveal_project_file,
             commands::list_quick_outputs,
             commands::delete_quick_output,
+            commands::stage_quick_input,
             commands::quick_run_video,
             commands::quick_run_image,
             commands::quick_upscale_video,
             commands::promote_quick_to_project,
+            commands::list_generation_history,
+            commands::get_generation_record,
+            commands::delete_generation_record,
+            commands::clear_failed_generation_records,
         ])
         .build(tauri::generate_context!())
         .expect("error while building TELA Studio")

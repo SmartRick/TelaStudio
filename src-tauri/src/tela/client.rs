@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use crate::events::AppEventSink;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -47,6 +47,7 @@ impl RenderController {
 }
 
 use crate::error::{AppError, AppResult};
+use crate::history::{self, GenerationRecord};
 use crate::media::ffmpeg;
 use crate::media::server::LocalMediaServer;
 use crate::paths::{AppConfig, AppPaths};
@@ -112,7 +113,7 @@ pub struct WorkshopImageResponse {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn render_director_shot(
-    app: &AppHandle,
+    app: &AppEventSink,
     paths: &AppPaths,
     media_server: &LocalMediaServer,
     supervisor: &TelaSupervisor,
@@ -180,6 +181,33 @@ pub async fn render_director_shot(
         source_video_abs.as_deref().and_then(|p| p.to_str()),
     )?;
 
+    let history_meta = VideoHistoryMeta {
+        source: "director_shot".into(),
+        task_kind: if shot.dub_mode {
+            "dub".into()
+        } else {
+            shot.mode.clone()
+        },
+        project_title: Some(project.title.clone()),
+        prompt: shot.prompt.clone(),
+        aspect_ratio: Some(project.canvas.aspect_ratio.clone()),
+        fps: Some(project.canvas.fps),
+        ref_mode: Some(shot.mode.clone()),
+        first_frame_rel: shot.start_frame.as_ref().map(|m| m.rel_path.clone()),
+        last_frame_rel: shot.end_frame.as_ref().map(|m| m.rel_path.clone()),
+        ref_image_rels: shot.refs.iter().map(|r| r.rel_path.clone()).collect(),
+        ref_video_rels: shot.ref_videos.iter().map(|r| r.rel_path.clone()).collect(),
+        ref_audio_rels: shot.ref_audios.iter().map(|r| r.rel_path.clone()).collect(),
+        source_rel_path: None,
+        upscaler: if project.pipeline.preset == "master_vsr" {
+            Some("relayvsr".into())
+        } else if project.pipeline.upscaler != "none" {
+            Some(project.pipeline.upscaler.clone())
+        } else {
+            None
+        },
+    };
+
     let (port, api_key) = supervisor.ensure_started(cfg).await?;
     let result = submit_and_collect_video_job(
         app,
@@ -197,6 +225,7 @@ pub async fn render_director_shot(
         Some(compiled.seed),
         Some(project.pipeline.preset.clone()),
         Some(compiled.model.clone()),
+        history_meta,
     )
     .await;
 
@@ -208,7 +237,7 @@ pub async fn render_director_shot(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn upscale_shot_take(
-    app: &AppHandle,
+    app: &AppEventSink,
     paths: &AppPaths,
     media_server: &LocalMediaServer,
     supervisor: &TelaSupervisor,
@@ -244,6 +273,23 @@ pub async fn upscale_shot_take(
         "pix_fmt": "yuv420p"
     });
 
+    let history_meta = VideoHistoryMeta {
+        source: "director_upscale".into(),
+        task_kind: "upscale".into(),
+        project_title: Some(project.title.clone()),
+        prompt: format!("2x 超清 · {} · {}", project.title, shot.title),
+        aspect_ratio: Some(project.canvas.aspect_ratio.clone()),
+        fps: Some(project.canvas.fps),
+        ref_mode: None,
+        first_frame_rel: None,
+        last_frame_rel: None,
+        ref_image_rels: Vec::new(),
+        ref_video_rels: Vec::new(),
+        ref_audio_rels: Vec::new(),
+        source_rel_path: Some(take.rel_path.clone()),
+        upscaler: Some(up_name.clone()),
+    };
+
     let (port, api_key) = supervisor.ensure_started(cfg).await?;
     submit_and_collect_video_job(
         app,
@@ -261,13 +307,31 @@ pub async fn upscale_shot_take(
         take.seed,
         Some(format!("upscale:{up_name}")),
         Some(up_name.to_string()),
+        history_meta,
     )
     .await
 }
 
+struct VideoHistoryMeta {
+    source: String,
+    task_kind: String,
+    project_title: Option<String>,
+    prompt: String,
+    aspect_ratio: Option<String>,
+    fps: Option<u32>,
+    ref_mode: Option<String>,
+    first_frame_rel: Option<String>,
+    last_frame_rel: Option<String>,
+    ref_image_rels: Vec<String>,
+    ref_video_rels: Vec<String>,
+    ref_audio_rels: Vec<String>,
+    source_rel_path: Option<String>,
+    upscaler: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn submit_and_collect_video_job(
-    app: &AppHandle,
+    app: &AppEventSink,
     paths: &AppPaths,
     media_server: &LocalMediaServer,
     supervisor: &TelaSupervisor,
@@ -282,7 +346,80 @@ async fn submit_and_collect_video_job(
     seed: Option<i64>,
     preset: Option<String>,
     model_name: Option<String>,
+    history_meta: VideoHistoryMeta,
 ) -> AppResult<DirectorProject> {
+    let submitted_at = now_ms();
+    let wall_timer = Instant::now();
+
+    let record_failure = |status_str: &str, err_msg: Option<String>, exec_path: &str| {
+        let finished_at = now_ms();
+        let _ = history::record_generation(
+            Some(app),
+            paths,
+            GenerationRecord {
+                id: history::new_record_id(),
+                source: history_meta.source.clone(),
+                source_label: history::source_label_for(&history_meta.source).into(),
+                media_kind: "video".into(),
+                task_kind: history_meta.task_kind.clone(),
+                task_label: history::task_label_for(&history_meta.task_kind).into(),
+                status: status_str.into(),
+                submitted_at,
+                finished_at,
+                duration_ms: wall_timer.elapsed().as_millis() as i64,
+                project_id: Some(project_id.to_string()),
+                project_title: history_meta.project_title.clone(),
+                shot_id: Some(shot_id.to_string()),
+                shot_title: Some(shot_title.to_string()),
+                take_id: None,
+                quick_item_id: None,
+                prompt: history_meta.prompt.clone(),
+                negative_prompt: body
+                    .get("prompt_neg")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                model: model_name.clone(),
+                preset: preset.clone(),
+                aspect_ratio: history_meta.aspect_ratio.clone(),
+                width: body.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
+                height: body.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
+                media_duration_sec: None,
+                fps: history_meta.fps,
+                frames: body.get("frames").and_then(|v| v.as_u64()).map(|n| n as u32),
+                steps: body.get("steps").and_then(|v| v.as_u64()).map(|n| n as u32),
+                cfg: body.get("cfg").and_then(|v| v.as_f64()),
+                sampler: body
+                    .get("sampler")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                seed,
+                audio_mode: body
+                    .get("audio")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                upscaler: history_meta.upscaler.clone(),
+                ref_mode: history_meta.ref_mode.clone(),
+                first_frame_rel: history_meta.first_frame_rel.clone(),
+                last_frame_rel: history_meta.last_frame_rel.clone(),
+                ref_image_rels: history_meta.ref_image_rels.clone(),
+                ref_video_rels: history_meta.ref_video_rels.clone(),
+                ref_audio_rels: history_meta.ref_audio_rels.clone(),
+                source_rel_path: history_meta.source_rel_path.clone(),
+                output_rel_path: None,
+                output_abs_path: None,
+                thumb_rel_path: None,
+                file_size_bytes: None,
+                execution_path: Some(exec_path.into()),
+                error: err_msg,
+                extra_params: json!({
+                    "vramBudget": cfg.vram_budget,
+                    "quantProfile": cfg.quant_profile,
+                    "options": body.get("options").cloned().unwrap_or(Value::Null),
+                }),
+            },
+        );
+    };
+
     let http = supervisor.http();
     let payload_bytes = serde_json::to_vec(body)?;
     let submit_url = format!("http://127.0.0.1:{port}/v1/videos");
@@ -300,6 +437,7 @@ async fn submit_and_collect_video_job(
     let resp_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
         let friendly = extract_tela_error(&resp_text);
+        record_failure("failed", Some(friendly.clone()), "serve");
         let _ = app.emit(
             "tela://job-progress",
             JobProgressEvent {
@@ -365,6 +503,7 @@ async fn submit_and_collect_video_job(
                 .await;
             let _ = tokio::fs::remove_file(&preview_file).await;
             controller.set_active_job(None).await;
+            record_failure("cancelled", None, "serve");
             let _ = app.emit(
                 "tela://job-progress",
                 JobProgressEvent {
@@ -451,8 +590,8 @@ async fn submit_and_collect_video_job(
                 .await;
 
             // TELA v0.6.1 serve 模式加载参考图/参考视频时存在上游 shared ledger gate 锁升级缺陷，
-            // 自动无缝切换为直连 `tela render` 推理（先释放常驻显存，杜绝显存冲突）
-            if is_ledger_gate_bug(&err_msg) {
+            // 或常驻显存紧张导致 OOM 时，自动无缝切换为直连 `tela render` 推理（彻底停服释显存并支持自适应流式显存预算重试）
+            if is_ledger_gate_bug(&err_msg) || is_vram_oom_error(&err_msg) {
                 use_cli_fallback = true;
                 final_wall_ms = None;
                 break;
@@ -460,6 +599,7 @@ async fn submit_and_collect_video_job(
 
             let friendly = translate_common_error(&err_msg);
             controller.set_active_job(None).await;
+            record_failure("failed", Some(friendly.clone()), "serve");
             let _ = app.emit(
                 "tela://job-progress",
                 JobProgressEvent {
@@ -550,6 +690,11 @@ async fn submit_and_collect_video_job(
                 controller.set_active_job(None).await;
                 let msg = err.to_string();
                 let is_cancel = msg.contains("已取消");
+                record_failure(
+                    if is_cancel { "cancelled" } else { "failed" },
+                    if is_cancel { None } else { Some(msg.clone()) },
+                    "cli_fallback",
+                );
                 let _ = app.emit(
                     "tela://job-progress",
                     JobProgressEvent {
@@ -651,12 +796,12 @@ async fn submit_and_collect_video_job(
         .ok_or_else(|| AppError::msg("计算成片路径失败"))?;
 
     let take = DirectorShotTake {
-        id: take_id,
-        rel_path: mp4_rel,
-        thumb_rel_path: thumb_rel,
+        id: take_id.clone(),
+        rel_path: mp4_rel.clone(),
+        thumb_rel_path: thumb_rel.clone(),
         seed,
-        preset,
-        model: model_name,
+        preset: preset.clone(),
+        model: model_name.clone(),
         duration_sec: probed.as_ref().map(|p| p.duration_sec),
         width: probed.as_ref().map(|p| p.width),
         height: probed.as_ref().map(|p| p.height),
@@ -666,6 +811,88 @@ async fn submit_and_collect_video_job(
     };
 
     let updated = store::register_take(paths, project_id, shot_id, take)?;
+
+    let finished_at = now_ms();
+    let duration_ms = resolved_wall_ms
+        .map(|w| w.round().max(0.0) as i64)
+        .filter(|&d| d > 0)
+        .unwrap_or_else(|| wall_timer.elapsed().as_millis() as i64);
+    let _ = history::record_generation(
+        Some(app),
+        paths,
+        GenerationRecord {
+            id: history::new_record_id(),
+            source: history_meta.source,
+            source_label: history::source_label_for(if history_meta.task_kind == "upscale" {
+                "director_upscale"
+            } else {
+                "director_shot"
+            })
+            .into(),
+            media_kind: "video".into(),
+            task_kind: history_meta.task_kind.clone(),
+            task_label: history::task_label_for(&history_meta.task_kind).into(),
+            status: "succeeded".into(),
+            submitted_at,
+            finished_at,
+            duration_ms,
+            project_id: Some(project_id.to_string()),
+            project_title: history_meta.project_title,
+            shot_id: Some(shot_id.to_string()),
+            shot_title: Some(shot_title.to_string()),
+            take_id: Some(take_id),
+            quick_item_id: None,
+            prompt: history_meta.prompt,
+            negative_prompt: body
+                .get("prompt_neg")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            model: model_name,
+            preset,
+            aspect_ratio: history_meta.aspect_ratio,
+            width: probed
+                .as_ref()
+                .map(|p| p.width)
+                .or_else(|| body.get("width").and_then(|v| v.as_u64()).map(|n| n as u32)),
+            height: probed
+                .as_ref()
+                .map(|p| p.height)
+                .or_else(|| body.get("height").and_then(|v| v.as_u64()).map(|n| n as u32)),
+            media_duration_sec: probed.as_ref().map(|p| p.duration_sec),
+            fps: history_meta.fps,
+            frames: body.get("frames").and_then(|v| v.as_u64()).map(|n| n as u32),
+            steps: body.get("steps").and_then(|v| v.as_u64()).map(|n| n as u32),
+            cfg: body.get("cfg").and_then(|v| v.as_f64()),
+            sampler: body
+                .get("sampler")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            seed,
+            audio_mode: body
+                .get("audio")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            upscaler: history_meta.upscaler,
+            ref_mode: history_meta.ref_mode,
+            first_frame_rel: history_meta.first_frame_rel,
+            last_frame_rel: history_meta.last_frame_rel,
+            ref_image_rels: history_meta.ref_image_rels,
+            ref_video_rels: history_meta.ref_video_rels,
+            ref_audio_rels: history_meta.ref_audio_rels,
+            source_rel_path: history_meta.source_rel_path,
+            output_rel_path: Some(mp4_rel),
+            output_abs_path: None,
+            thumb_rel_path: thumb_rel,
+            file_size_bytes: history::file_size_of_path(&mp4_path),
+            execution_path: Some(if use_cli_fallback { "cli_fallback" } else { "serve" }.into()),
+            error: None,
+            extra_params: json!({
+                "vramBudget": cfg.vram_budget,
+                "quantProfile": cfg.quant_profile,
+                "options": body.get("options").cloned().unwrap_or(Value::Null),
+            }),
+        },
+    );
 
     let _ = app.emit(
         "tela://job-progress",
@@ -689,6 +916,7 @@ async fn submit_and_collect_video_job(
 
 /// 快速工作坊：直连 TELA `/v1/images/generations` 或 `/v1/images/edits`（response_format=url，零 base64）
 pub async fn generate_workshop_image(
+    app: Option<&AppEventSink>,
     paths: &AppPaths,
     media_server: &LocalMediaServer,
     supervisor: &TelaSupervisor,
@@ -698,6 +926,11 @@ pub async fn generate_workshop_image(
     if req.prompt.trim().is_empty() {
         return Err(AppError::msg("请填写图像描述提示词"));
     }
+    let submitted_at = now_ms();
+    let started = Instant::now();
+    let project_title = store::get_project(paths, &req.project_id)
+        .ok()
+        .map(|p| p.title);
     let (port, api_key) = supervisor.ensure_started(cfg).await?;
     let http = supervisor.http();
 
@@ -780,13 +1013,15 @@ pub async fn generate_workshop_image(
 
     let st = resp.status();
     let txt = resp.text().await.unwrap_or_default();
-    let (png_bytes, used_model) = if !st.is_success() && is_ledger_gate_bug(&txt) {
+    let task_kind = if is_edit { "i2i" } else { "t2i" };
+    let used_fallback = !st.is_success() && (is_ledger_gate_bug(&txt) || is_vram_oom_error(&txt));
+    let (png_bytes, used_model) = if used_fallback {
         let tmp_png = paths.cache_dir.join(format!(
             "workshop_{}.png",
             &Uuid::new_v4().simple().to_string()[..10]
         ));
         let fallback_res = run_tela_cli_render(
-            None,
+            app,
             paths,
             supervisor,
             None,
@@ -802,13 +1037,118 @@ pub async fn generate_workshop_image(
         .await;
         if let Err(err) = fallback_res {
             let _ = tokio::fs::remove_file(&tmp_png).await;
+            let _ = history::record_generation(
+                app,
+                paths,
+                GenerationRecord {
+                    id: history::new_record_id(),
+                    source: "director_workshop".into(),
+                    source_label: history::source_label_for("director_workshop").into(),
+                    media_kind: "image".into(),
+                    task_kind: task_kind.into(),
+                    task_label: history::task_label_for(task_kind).into(),
+                    status: "failed".into(),
+                    submitted_at,
+                    finished_at: now_ms(),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                    project_id: Some(req.project_id.clone()),
+                    project_title,
+                    shot_id: None,
+                    shot_title: None,
+                    take_id: None,
+                    quick_item_id: None,
+                    prompt: req.prompt.trim().to_string(),
+                    negative_prompt: None,
+                    model: Some(resolved_model),
+                    preset: Some(req.mode.clone()),
+                    aspect_ratio: None,
+                    width: Some(w),
+                    height: Some(h),
+                    media_duration_sec: None,
+                    fps: None,
+                    frames: Some(1),
+                    steps: None,
+                    cfg: None,
+                    sampler: None,
+                    seed: req.seed,
+                    audio_mode: None,
+                    upscaler: None,
+                    ref_mode: if is_edit { Some("edit".into()) } else { None },
+                    first_frame_rel: None,
+                    last_frame_rel: None,
+                    ref_image_rels: Vec::new(),
+                    ref_video_rels: Vec::new(),
+                    ref_audio_rels: Vec::new(),
+                    source_rel_path: req.source_rel_path.clone(),
+                    output_rel_path: None,
+                    output_abs_path: None,
+                    thumb_rel_path: None,
+                    file_size_bytes: None,
+                    execution_path: Some("cli_fallback".into()),
+                    error: Some(err.to_string()),
+                    extra_params: json!({ "vramBudget": cfg.vram_budget, "quantProfile": cfg.quant_profile }),
+                },
+            );
             return Err(err);
         }
         let bytes = tokio::fs::read(&tmp_png).await?;
         let _ = tokio::fs::remove_file(&tmp_png).await;
         (bytes, resolved_model.clone())
     } else if !st.is_success() {
-        return Err(AppError::msg(extract_tela_error(&txt)));
+        let friendly = extract_tela_error(&txt);
+        let _ = history::record_generation(
+            app,
+            paths,
+            GenerationRecord {
+                id: history::new_record_id(),
+                source: "director_workshop".into(),
+                source_label: history::source_label_for("director_workshop").into(),
+                media_kind: "image".into(),
+                task_kind: task_kind.into(),
+                task_label: history::task_label_for(task_kind).into(),
+                status: "failed".into(),
+                submitted_at,
+                finished_at: now_ms(),
+                duration_ms: started.elapsed().as_millis() as i64,
+                project_id: Some(req.project_id.clone()),
+                project_title,
+                shot_id: None,
+                shot_title: None,
+                take_id: None,
+                quick_item_id: None,
+                prompt: req.prompt.trim().to_string(),
+                negative_prompt: None,
+                model: Some(resolved_model),
+                preset: Some(req.mode.clone()),
+                aspect_ratio: None,
+                width: Some(w),
+                height: Some(h),
+                media_duration_sec: None,
+                fps: None,
+                frames: Some(1),
+                steps: None,
+                cfg: None,
+                sampler: None,
+                seed: req.seed,
+                audio_mode: None,
+                upscaler: None,
+                ref_mode: if is_edit { Some("edit".into()) } else { None },
+                first_frame_rel: None,
+                last_frame_rel: None,
+                ref_image_rels: Vec::new(),
+                ref_video_rels: Vec::new(),
+                ref_audio_rels: Vec::new(),
+                source_rel_path: req.source_rel_path.clone(),
+                output_rel_path: None,
+                output_abs_path: None,
+                thumb_rel_path: None,
+                file_size_bytes: None,
+                execution_path: Some("serve".into()),
+                error: Some(friendly.clone()),
+                extra_params: json!({ "vramBudget": cfg.vram_budget, "quantProfile": cfg.quant_profile }),
+            },
+        );
+        return Err(AppError::msg(friendly));
     } else {
         let val: Value = serde_json::from_str(&txt)?;
         let img_url = val
@@ -818,8 +1158,9 @@ pub async fn generate_workshop_image(
         let used_model = val
             .get("model")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| resolved_model.clone());
 
         let img_resp = http
             .get(img_url)
@@ -834,6 +1175,65 @@ pub async fn generate_workshop_image(
     };
     let rel_path =
         store::save_raw_png_into_project(paths, &req.project_id, "assets", "workshop", &png_bytes)?;
+
+    let _ = history::record_generation(
+        app,
+        paths,
+        GenerationRecord {
+            id: history::new_record_id(),
+            source: "director_workshop".into(),
+            source_label: history::source_label_for("director_workshop").into(),
+            media_kind: "image".into(),
+            task_kind: task_kind.into(),
+            task_label: history::task_label_for(task_kind).into(),
+            status: "succeeded".into(),
+            submitted_at,
+            finished_at: now_ms(),
+            duration_ms: started.elapsed().as_millis() as i64,
+            project_id: Some(req.project_id.clone()),
+            project_title,
+            shot_id: None,
+            shot_title: None,
+            take_id: None,
+            quick_item_id: None,
+            prompt: req.prompt.trim().to_string(),
+            negative_prompt: None,
+            model: Some(used_model.clone()),
+            preset: Some(req.mode.clone()),
+            aspect_ratio: None,
+            width: Some(w),
+            height: Some(h),
+            media_duration_sec: None,
+            fps: None,
+            frames: Some(1),
+            steps: None,
+            cfg: None,
+            sampler: None,
+            seed: req.seed,
+            audio_mode: None,
+            upscaler: None,
+            ref_mode: if is_edit { Some("edit".into()) } else { None },
+            first_frame_rel: None,
+            last_frame_rel: None,
+            ref_image_rels: Vec::new(),
+            ref_video_rels: Vec::new(),
+            ref_audio_rels: Vec::new(),
+            source_rel_path: req.source_rel_path.clone(),
+            output_rel_path: Some(rel_path.clone()),
+            output_abs_path: None,
+            thumb_rel_path: None,
+            file_size_bytes: Some(png_bytes.len() as u64),
+            execution_path: Some(if used_fallback { "cli_fallback" } else { "serve" }.into()),
+            error: None,
+            extra_params: json!({
+                "vramBudget": cfg.vram_budget,
+                "quantProfile": cfg.quant_profile,
+                "denoise": req.denoise,
+                "maskFeather": req.mask_feather,
+                "snapback": req.snapback,
+            }),
+        },
+    );
 
     let url = media_server.media_url(&rel_path);
     Ok(WorkshopImageResponse {
@@ -911,6 +1311,70 @@ pub fn is_ledger_gate_bug(msg: &str) -> bool {
     msg.to_ascii_lowercase().contains("shared ledger gate")
 }
 
+pub fn is_vram_oom_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("out of memory")
+        || low.contains("lower --vram-budget")
+        || low.contains("cudaerrormemoryallocation")
+        || low.contains("free vram (e.g. taskkill")
+        || low.contains("not enough memory")
+        || low.contains("oom")
+}
+
+/// 解析显存预算字符串为 GB 数值（如 "12gb" -> Some(12)，"auto" -> None）
+fn parse_vram_budget_gb(spec: &str) -> Option<u32> {
+    let s = spec.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "auto" {
+        return None;
+    }
+    let digits = s.trim_end_matches("gib").trim_end_matches("gb").trim();
+    digits.parse::<u32>().ok().filter(|&v| v > 0)
+}
+
+/// 当显存紧张触发 OOM 时，自动计算下一档更稳健的流式显存预算（例如 24G auto -> 14gb -> 10gb -> 6gb）
+pub fn next_lower_vram_budget(current_budget: &str, vram_total_mb: u64) -> Option<String> {
+    let cur_gb = parse_vram_budget_gb(current_budget).unwrap_or_else(|| {
+        let total_gb = (vram_total_mb as f64 / 1024.0).round() as u32;
+        if total_gb >= 6 {
+            total_gb
+        } else {
+            24
+        }
+    });
+    const LADDER: &[u32] = &[14, 10, 6, 4];
+    let ceiling = cur_gb.saturating_sub(2);
+    LADDER
+        .iter()
+        .copied()
+        .find(|&gb| gb <= ceiling && gb < cur_gb)
+        .map(|gb| format!("{gb}gb"))
+}
+
+/// 从 `tela render` 的 stderr 缓冲中精准提取核心报错行（优先保留 OOM 主行，避免只截到末尾提示行）
+pub fn extract_cli_stderr_error(lines: &[String], exit_code: i32) -> String {
+    if let Some(oom) = lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("out of memory") || low.contains("cudaerrormemoryallocation")
+    }) {
+        return oom.clone();
+    }
+    if let Some(err) = lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("error")
+            || low.contains("failed")
+            || low.contains("cannot")
+            || low.contains("missing")
+            || low.contains("invalid")
+            || low.contains("lower --vram-budget")
+    }) {
+        return err.clone();
+    }
+    lines
+        .last()
+        .cloned()
+        .unwrap_or_else(|| format!("渲染进程异常退出 ({exit_code})"))
+}
+
 /// 将 HTTP `/v1/videos` 或 `/v1/images/*` JSON 请求载荷转换为等效 `tela render` CLI 参数。
 /// 用于绕过上游 TELA v0.6.1 `tela serve` 在加载参考素材时触发的 `cannot upgrade shared ledger gate` 缺陷。
 pub fn build_cli_render_args(
@@ -920,6 +1384,7 @@ pub fn build_cli_render_args(
     is_image_output: bool,
     prompt_file: Option<&Path>,
     prompt_neg_file: Option<&Path>,
+    vram_budget_override: Option<&str>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["render".into(), "--offline".into(), "--preview".into(), "off".into()];
 
@@ -1086,10 +1551,14 @@ pub fn build_cli_render_args(
         }
     }
 
-    // 继承应用显存/内存/量化预算设置
-    if !cfg.vram_budget.trim().is_empty() && cfg.vram_budget != "auto" {
+    // 继承应用显存/内存/量化预算设置（允许 OOM 自动降档流式覆盖）
+    let effective_vram = vram_budget_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.vram_budget.trim());
+    if !effective_vram.is_empty() && effective_vram != "auto" {
         args.push("--vram-budget".into());
-        args.push(cfg.vram_budget.clone());
+        args.push(effective_vram.to_string());
     }
     if !cfg.ram_budget.trim().is_empty() && cfg.ram_budget != "auto" {
         args.push("--ram-budget".into());
@@ -1115,7 +1584,7 @@ pub fn build_cli_render_args(
 /// 直连 `tela.exe render` 执行单次推理（自动释放常驻 serve 显存、绑定 JobObject、支持实时阶段进度与取消）
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tela_cli_render(
-    app: Option<&AppHandle>,
+    app: Option<&AppEventSink>,
     paths: &AppPaths,
     supervisor: &TelaSupervisor,
     controller: Option<&RenderController>,
@@ -1133,8 +1602,11 @@ pub async fn run_tela_cli_render(
         return Err(AppError::msg(format!("引擎程序缺失: {}", tela_bin.display())));
     }
 
-    // 先释放常驻 tela serve 占用的显存，防止双进程争抢显存
-    let _ = supervisor.free_vram().await;
+    // 记录当前显卡显存总量用于 OOM 降档预算计算，并彻底停止常驻 `tela serve`，
+    // 确保 Windows WDDM 100% 回收 CUDA 主上下文显存，避免双进程争抢显存触发 OOM。
+    let vram_total_mb = supervisor.status().await.vram_total_mb;
+    supervisor.stop().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let uid = &Uuid::new_v4().simple().to_string()[..10];
     let mut temp_files: Vec<PathBuf> = Vec::new();
@@ -1187,15 +1659,6 @@ pub async fn run_tela_cli_render(
         }
     }
 
-    let args = build_cli_render_args(
-        &effective_body,
-        cfg,
-        out_path,
-        is_image_output,
-        prompt_file.as_deref(),
-        prompt_neg_file.as_deref(),
-    );
-
     let emit_progress = |progress: u32, label: &str, elapsed_s: f64| {
         if let Some(handle) = app {
             let _ = handle.emit(
@@ -1218,153 +1681,199 @@ pub async fn run_tela_cli_render(
     };
 
     let started = Instant::now();
-    emit_progress(5, "准备编码参考素材与提示词...", 0.0);
-
-    let mut cmd = Command::new(&tela_bin);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in paths.build_tela_env(cfg, None) {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::msg(format!("启动直连推理进程失败: {e}")))?;
-
-    let job_obj = WinJobObject::new();
-    if let (Some(jo), Some(pid)) = (&job_obj, child.id()) {
-        jo.assign_pid(pid);
-    }
-
     let total_steps = body.get("steps").and_then(|v| v.as_u64()).unwrap_or(14).max(1) as f64;
-    let err_lines = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut vram_override: Option<String> = None;
 
-    let stderr_task = child.stderr.take().map(|stderr| {
-        let err_buf = err_lines.clone();
-        let app_clone = app.cloned();
-        let job_id_s = job_id.to_string();
-        let project_id_s = project_id.to_string();
-        let shot_id_s = shot_id.to_string();
-        let shot_title_s = shot_title.to_string();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            let mut cur_progress: u32 = 5;
-            while let Ok(Some(line)) = reader.next_line().await {
-                let trimmed = line.trim().to_string();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                {
-                    let mut buf = err_buf.lock().await;
-                    if buf.len() >= 64 {
-                        buf.remove(0);
-                    }
-                    buf.push(trimmed.clone());
-                }
-                let (next_p, label): (Option<u32>, Option<String>) = if trimmed.contains("text_encoder") {
-                    (Some(10), Some("正在编码提示词与参考素材...".into()))
-                } else if trimmed.contains("codecs released") || trimmed.contains("dit_load") {
-                    (Some(24), Some("正在加载视频生成权重...".into()))
-                } else if trimmed.contains("dit_stream") {
-                    (Some(32), Some("视频与原生音频生成中...".into()))
-                } else if let Some(rest) = trimmed.strip_prefix("spectral step=") {
-                    let step_num = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(1.0);
-                    let pct = (34.0 + (step_num / total_steps).clamp(0.0, 1.0) * 50.0) as u32;
-                    (Some(pct), Some(format!("视频与原生音频生成中 ({pct}%)")))
-                } else if trimmed.contains("decode video_vae") || trimmed.contains("video_vae loaded") {
-                    (Some(88), Some("正在解码并封装成片...".into()))
-                } else if trimmed.starts_with("render ") || trimmed.starts_with("clip ") {
-                    (Some(96), Some("正在收尾写入成片...".into()))
-                } else {
-                    (None, None)
-                };
+    for attempt in 0..3u8 {
+        if attempt == 0 {
+            emit_progress(5, "准备编码参考素材与提示词...", 0.0);
+        } else if let Some(budget) = vram_override.as_deref() {
+            emit_progress(
+                6,
+                &format!("显存紧张，自动切换 {budget} 流式预算重试中..."),
+                started.elapsed().as_secs_f64(),
+            );
+        }
 
-                if let (Some(p), Some(lbl)) = (next_p, label) {
-                    if p > cur_progress {
-                        cur_progress = p;
-                    }
-                    if let Some(handle) = &app_clone {
-                        let _ = handle.emit(
-                            "tela://job-progress",
-                            JobProgressEvent {
-                                job_id: job_id_s.clone(),
-                                project_id: project_id_s.clone(),
-                                shot_id: shot_id_s.clone(),
-                                shot_title: shot_title_s.clone(),
-                                status: "in_progress".to_string(),
-                                progress: cur_progress,
-                                phase_label: lbl,
-                                elapsed_s: started.elapsed().as_secs_f64(),
-                                preview_url: None,
-                                preview_seq: 0,
-                                error: None,
-                            },
-                        );
-                    }
-                }
-            }
-        })
-    });
+        let args = build_cli_render_args(
+            &effective_body,
+            cfg,
+            out_path,
+            is_image_output,
+            prompt_file.as_deref(),
+            prompt_neg_file.as_deref(),
+            vram_override.as_deref(),
+        );
 
-    let stdout_task = child.stdout.take().map(|stdout| {
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(_)) = reader.next_line().await {}
-        })
-    });
+        let mut cmd = Command::new(&tela_bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in paths.build_tela_env(cfg, None) {
+            cmd.env(k, v);
+        }
 
-    let status = loop {
-        if let Some(ctrl) = controller {
-            if ctrl.is_cancelled() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                for tmp in temp_files {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                for tmp in &temp_files {
                     let _ = tokio::fs::remove_file(tmp).await;
                 }
-                return Err(AppError::msg("已取消当前生成任务"));
+                return Err(AppError::msg(format!("启动直连推理进程失败: {e}")));
+            }
+        };
+
+        let job_obj = WinJobObject::new();
+        if let (Some(jo), Some(pid)) = (&job_obj, child.id()) {
+            jo.assign_pid(pid);
+        }
+
+        let err_lines = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let err_buf = err_lines.clone();
+            let app_clone = app.cloned();
+            let job_id_s = job_id.to_string();
+            let project_id_s = project_id.to_string();
+            let shot_id_s = shot_id.to_string();
+            let shot_title_s = shot_title.to_string();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                let mut cur_progress: u32 = 5;
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim().to_string();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    {
+                        let mut buf = err_buf.lock().await;
+                        if buf.len() >= 64 {
+                            buf.remove(0);
+                        }
+                        buf.push(trimmed.clone());
+                    }
+                    let (next_p, label): (Option<u32>, Option<String>) =
+                        if trimmed.contains("text_encoder") {
+                            (Some(10), Some("正在编码提示词与参考素材...".into()))
+                        } else if trimmed.contains("codecs released") || trimmed.contains("dit_load") {
+                            (Some(24), Some("正在加载视频生成权重...".into()))
+                        } else if trimmed.contains("dit_stream") {
+                            (Some(32), Some("视频与原生音频生成中...".into()))
+                        } else if let Some(rest) = trimmed.strip_prefix("spectral step=") {
+                            let step_num = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .unwrap_or(1.0);
+                            let pct = (34.0 + (step_num / total_steps).clamp(0.0, 1.0) * 50.0) as u32;
+                            (Some(pct), Some(format!("视频与原生音频生成中 ({pct}%)")))
+                        } else if trimmed.contains("decode video_vae") || trimmed.contains("video_vae loaded") {
+                            (Some(88), Some("正在解码并封装成片...".into()))
+                        } else if trimmed.starts_with("render ") || trimmed.starts_with("clip ") {
+                            (Some(96), Some("正在收尾写入成片...".into()))
+                        } else {
+                            (None, None)
+                        };
+
+                    if let (Some(p), Some(lbl)) = (next_p, label) {
+                        if p > cur_progress {
+                            cur_progress = p;
+                        }
+                        if let Some(handle) = &app_clone {
+                            let _ = handle.emit(
+                                "tela://job-progress",
+                                JobProgressEvent {
+                                    job_id: job_id_s.clone(),
+                                    project_id: project_id_s.clone(),
+                                    shot_id: shot_id_s.clone(),
+                                    shot_title: shot_title_s.clone(),
+                                    status: "in_progress".to_string(),
+                                    progress: cur_progress,
+                                    phase_label: lbl,
+                                    elapsed_s: started.elapsed().as_secs_f64(),
+                                    preview_url: None,
+                                    preview_seq: 0,
+                                    error: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            })
+        });
+
+        let stdout_task = child.stdout.take().map(|stdout| {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(_)) = reader.next_line().await {}
+            })
+        });
+
+        let status = loop {
+            if let Some(ctrl) = controller {
+                if ctrl.is_cancelled() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    for tmp in &temp_files {
+                        let _ = tokio::fs::remove_file(tmp).await;
+                    }
+                    return Err(AppError::msg("已取消当前生成任务"));
+                }
+            }
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        };
+
+        if let Some(t) = stderr_task {
+            let _ = t.await;
+        }
+        if let Some(t) = stdout_task {
+            let _ = t.await;
+        }
+        drop(job_obj);
+
+        if status.success() && out_path.is_file() {
+            for tmp in &temp_files {
+                let _ = tokio::fs::remove_file(tmp).await;
+            }
+            return Ok(started.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let lines = err_lines.lock().await;
+        let raw_err = extract_cli_stderr_error(&lines, status.code().unwrap_or(-1));
+        let full_stderr = lines.join("\n");
+        let is_oom = is_vram_oom_error(&raw_err) || is_vram_oom_error(&full_stderr);
+        drop(lines);
+
+        if is_oom && attempt < 2 {
+            let cur_budget = vram_override
+                .as_deref()
+                .unwrap_or_else(|| cfg.vram_budget.as_str());
+            if let Some(lower) = next_lower_vram_budget(cur_budget, vram_total_mb) {
+                let _ = tokio::fs::remove_file(out_path).await;
+                vram_override = Some(lower);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
             }
         }
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        tokio::time::sleep(Duration::from_millis(180)).await;
-    };
 
-    if let Some(t) = stderr_task {
-        let _ = t.await;
+        for tmp in &temp_files {
+            let _ = tokio::fs::remove_file(tmp).await;
+        }
+        return Err(AppError::msg(translate_common_error(&raw_err)));
     }
-    if let Some(t) = stdout_task {
-        let _ = t.await;
-    }
-    drop(job_obj);
-    for tmp in temp_files {
+
+    for tmp in &temp_files {
         let _ = tokio::fs::remove_file(tmp).await;
     }
-
-    if !status.success() || !out_path.is_file() {
-        let lines = err_lines.lock().await;
-        let last_err = lines
-            .iter()
-            .rev()
-            .find(|l| {
-                let low = l.to_ascii_lowercase();
-                low.contains("error") || low.contains("failed") || low.contains("cannot") || low.contains("missing")
-            })
-            .or_else(|| lines.last())
-            .cloned()
-            .unwrap_or_else(|| format!("渲染进程异常退出 ({})", status.code().unwrap_or(-1)));
-        return Err(AppError::msg(translate_common_error(&last_err)));
-    }
-
-    Ok(started.elapsed().as_secs_f64() * 1000.0)
+    Err(AppError::msg(
+        "显存不足：已自动尝试流式降档仍无法分配显存，请在「系统设置」调低显存预算或关闭其他占用显卡的程序后重试。",
+    ))
 }
 
 pub fn extract_tela_error(raw: &str) -> String {
@@ -1381,8 +1890,8 @@ pub fn extract_tela_error(raw: &str) -> String {
 
 pub fn translate_common_error(msg: &str) -> String {
     let low = msg.to_ascii_lowercase();
-    if low.contains("out of memory") || low.contains("oom") {
-        return "显存不足：请在「系统设置」中调低显存预算档位，或点击顶部「释放显存」后重试。".to_string();
+    if is_vram_oom_error(&low) {
+        return "显存不足：请在「系统设置」中调低显存预算档位（例如 12GB 或 8GB 流式加载），或关闭其他占用显卡的程序后重试。".to_string();
     }
     if low.contains("missing required") && low.contains("prompt") {
         return "请求缺少画面描述，或所选超分模型尚未安装导致引擎回退到普通生成模式，请检查模型中心安装状态后重试。".to_string();
@@ -1421,6 +1930,25 @@ mod tests {
     }
 
     #[test]
+    fn test_vram_oom_detection_and_stepdown() {
+        assert!(is_vram_oom_error("lower --vram-budget (e.g. 6gb/12gb) or pass --device <n>"));
+        assert!(is_vram_oom_error("RTX 4090 out of memory: 19.2 / 24.0 GiB free"));
+        assert_eq!(next_lower_vram_budget("auto", 24564).as_deref(), Some("14gb"));
+        assert_eq!(next_lower_vram_budget("14gb", 24564).as_deref(), Some("10gb"));
+        assert_eq!(next_lower_vram_budget("10gb", 24564).as_deref(), Some("6gb"));
+        assert_eq!(next_lower_vram_budget("6gb", 24564).as_deref(), Some("4gb"));
+        assert_eq!(next_lower_vram_budget("4gb", 24564), None);
+
+        let lines = vec![
+            "RTX 4090 out of memory: 18.5 / 24.0 GiB free [Heap: map]".to_string(),
+            "  top processes holding VRAM on GPU 0:".to_string(),
+            "  lower --vram-budget (e.g. 6gb/12gb) or pass --device <n>".to_string(),
+        ];
+        assert!(extract_cli_stderr_error(&lines, 1).contains("out of memory"));
+        assert!(translate_common_error(&lines[2]).contains("显存不足"));
+    }
+
+    #[test]
     fn test_build_cli_render_args_for_r2v_with_refs_and_options() {
         let body = json!({
             "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
@@ -1452,6 +1980,7 @@ mod tests {
             false,
             Some(Path::new("L:/prompt.txt")),
             Some(Path::new("L:/neg.txt")),
+            None,
         );
         assert!(args.windows(2).any(|w| w == ["--checkpoint", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"]));
         assert!(args.windows(2).any(|w| w == ["--prompt", "@L:/prompt.txt"]));
@@ -1463,5 +1992,16 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--vram-budget", "12gb"]));
         assert!(args.iter().any(|a| a == "--facefix"));
         assert!(args.windows(2).any(|w| w == ["-o", "L:/out.mp4"]));
+
+        let override_args = build_cli_render_args(
+            &body,
+            &cfg,
+            Path::new("L:/out.mp4"),
+            false,
+            None,
+            None,
+            Some("8gb"),
+        );
+        assert!(override_args.windows(2).any(|w| w == ["--vram-budget", "8gb"]));
     }
 }

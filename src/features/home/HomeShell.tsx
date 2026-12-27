@@ -4,6 +4,7 @@ import {
   IconBox,
   IconCpu,
   IconFolderOpen,
+  IconHistory,
   IconInfoCircle,
   IconMovie,
   IconPlus,
@@ -18,6 +19,7 @@ import { WindowControls } from '@/components/studio/WindowControls'
 import { ProjectsHomeView } from '@/features/home/ProjectsHomeView'
 import { CreateProjectDialog } from '@/features/home/CreateProjectDialog'
 import { QuickCreateView } from '@/features/quick/QuickCreateView'
+import { GenerationHistoryView } from '@/features/history/GenerationHistoryView'
 import { ModelCenterView } from '@/features/models/ModelCenterView'
 import { SettingsView } from '@/features/settings/SettingsView'
 import { AboutView } from '@/features/about/AboutView'
@@ -35,6 +37,7 @@ interface Props {
 const SECTION_LABELS: Record<HomeSection, string> = {
   projects: '项目工作空间',
   quick: '快速创作工作坊',
+  history: '生成历史',
   models: '模型中心',
   settings: '系统设置',
   about: '关于我们'
@@ -44,6 +47,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
   const homeSection = useStudioStore((s) => s.homeSection)
   const setHomeSection = useStudioStore((s) => s.setHomeSection)
   const projects = useStudioStore((s) => s.projects)
+  const historyCount = useStudioStore((s) => s.historyCount)
   const doctor = useStudioStore((s) => s.doctor)
   const engine = useStudioStore((s) => s.engine)
   const paths = useStudioStore((s) => s.paths)
@@ -91,6 +95,12 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
       key: 'quick',
       label: '快速创作',
       icon: <IconBolt className="size-5" />
+    },
+    {
+      key: 'history',
+      label: '生成历史',
+      icon: <IconHistory className="size-5" />,
+      badge: historyCount > 0 ? historyCount : undefined
     },
     {
       key: 'models',
@@ -254,6 +264,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
         <main className="flex min-w-0 flex-1 overflow-hidden">
           {homeSection === 'projects' && <ProjectsHomeView onOpenCreateDialog={openCreateDialog} />}
           {homeSection === 'quick' && <QuickCreateView />}
+          {homeSection === 'history' && <GenerationHistoryView />}
           {homeSection === 'models' && <ModelCenterView />}
           {homeSection === 'settings' && <SettingsView theme={theme} onSetTheme={onSetTheme} />}
           {homeSection === 'about' && <AboutView />}

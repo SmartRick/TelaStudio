@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex};
 
 use crate::error::{AppError, AppResult};
+use crate::history;
 use crate::paths::{McpConfig, MCP_DEFAULT_PORT};
 use crate::project::store;
 
@@ -601,6 +602,47 @@ async fn read_mcp_resource(
             }]
         }));
     }
+    if uri == "tela://models/packs" {
+        let out = dispatch_tool(ctx, mode, "tela_list_model_packs", &json!({})).await?;
+        let txt = serde_json::to_string_pretty(&out.data).unwrap_or_default();
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": txt
+            }]
+        }));
+    }
+    if uri == "tela://history/recent" {
+        let page = history::list_history(
+            &ctx.paths,
+            Some(history::GenerationHistoryQuery {
+                limit: Some(30),
+                ..Default::default()
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+        let txt = serde_json::to_string_pretty(&page).unwrap_or_default();
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": txt
+            }]
+        }));
+    }
+    if let Some(rid) = uri.strip_prefix("tela://history/") {
+        let clean = rid.trim_matches('/');
+        let rec = history::get_record(&ctx.paths, clean).map_err(|e| e.to_string())?;
+        let txt = serde_json::to_string_pretty(&rec).unwrap_or_default();
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": txt
+            }]
+        }));
+    }
     if uri == "tela://director/projects" {
         let items = store::list_projects(&ctx.paths).map_err(|e| e.to_string())?;
         let txt = serde_json::to_string_pretty(&json!({ "count": items.len(), "projects": items }))
@@ -790,8 +832,33 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let full_count = list_full["result"]["tools"].as_array().unwrap().len();
-        assert!(full_count >= 18);
+        let full_tools = list_full["result"]["tools"].as_array().unwrap();
+        let full_count = full_tools.len();
+        assert!(full_count >= 35, "expected >= 35 MCP tools, got {full_count}");
+        let tool_names: Vec<&str> = full_tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+            .collect();
+        for required in [
+            "tela_quick_run_image",
+            "tela_quick_upscale_video",
+            "tela_quick_promote_to_project",
+            "tela_history_list",
+            "tela_history_get",
+            "tela_list_assets",
+            "tela_list_model_packs",
+            "tela_get_config",
+            "tela_update_config",
+            "tela_director_manage_audio_tracks",
+            "tela_director_manage_takes",
+            "tela_detect_video_scenes",
+            "tela_create_refmod",
+        ] {
+            assert!(
+                tool_names.contains(&required),
+                "missing expected MCP tool: {required}"
+            );
+        }
 
         let created: Value = client
             .post(&url)
@@ -903,6 +970,50 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("MiniMax H3"));
+
+        // 7. 验证新增只读工具与生成历史 / 模型套餐资源
+        for (req_id, tool_name) in [
+            (8, "tela_history_list"),
+            (9, "tela_list_assets"),
+            (10, "tela_list_model_packs"),
+            (11, "tela_get_config"),
+        ] {
+            let res: Value = client
+                .post(&url)
+                .header("Authorization", "Bearer mcp_test_secret_token_123")
+                .header("MCP-Protocol-Version", "2025-06-18")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": {} }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(res["result"]["isError"], false, "tool {tool_name} failed");
+        }
+
+        let hist_res: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "resources/read",
+                "params": { "uri": "tela://history/recent" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(hist_res["result"]["contents"][0]["text"].is_string());
 
         let _ = tx.send(());
         let _ = server_task.await;

@@ -15,19 +15,21 @@ use std::sync::Arc;
 use base64::Engine as _;
 use regex::Regex;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use crate::events::AppEventSink;
 use tokio::process::Command;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::history::{self, GenerationHistoryQuery, GenerationRecord};
 use crate::media::ffmpeg::{self, AudioMixClip};
 use crate::media::server::LocalMediaServer;
+use crate::models::manager::{build_model_packs, compute_models_storage};
 use crate::paths::{AppConfig, AppPaths};
 use crate::project::store;
 use crate::project::types::{
-    DirectorAsset, DirectorMediaRef, DirectorProject, DirectorSharedAssets, DirectorShot,
-    DirectorShotLora,
+    DirectorAsset, DirectorAudioClip, DirectorAudioTrack, DirectorMediaRef, DirectorProject,
+    DirectorSharedAssets, DirectorShot, DirectorShotLora,
 };
 use crate::quick_lab::{self, QuickImageRequest, QuickVideoRequest};
 use crate::tela::client::{self, RenderController, WorkshopImageRequest};
@@ -43,7 +45,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// MCP 工具执行共享上下文（可脱离 Tauri State 直接用于单元测试）
 #[derive(Clone)]
 pub struct McpContext {
-    pub app: Option<AppHandle>,
+    pub app: Option<AppEventSink>,
     pub paths: AppPaths,
     pub config: Arc<RwLock<AppConfig>>,
     pub media_server: Option<LocalMediaServer>,
@@ -112,6 +114,39 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            name: "tela_list_model_packs",
+            title: "查看模型中心套餐与存储占用",
+            description: "列出模型中心全部预设模型组（MiniMax-H3 视频核心/FL2VA/FastH3/NVFP4、Ideogram 4.6/H3-Image 静帧、AnyFlow/pi-H3/CodecOPSD 加速、RelayVSR 2x/4x & SeedVR2 3B/7B & 潜空间 2K 超分、Viggle Remake/ControlNet 编辑控图）的安装状态、推荐方案及本地磁盘占用。",
+            risk: ToolRisk::Read,
+            input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
+        McpToolSpec {
+            name: "tela_get_config",
+            title: "读取引擎与客户端运行配置",
+            description: "读取当前显存预算（vramBudget）、内存预算、量化方案（quantProfile）、闲置卸载秒数、下载源与关联 ComfyUI 模型目录（不含敏感令牌）。",
+            risk: ToolRisk::Read,
+            input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
+        McpToolSpec {
+            name: "tela_update_config",
+            title: "修改引擎与客户端运行配置",
+            description: "修改显存预算（auto/4gb/6gb/8gb/10gb/12gb/14gb/16gb）、内存预算、量化档位（int8/w4a8/nvfp4）、闲置卸载秒数或下载镜像源，可选立即重启引擎生效。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "vramBudget": { "type": "string" },
+                    "ramBudget": { "type": "string" },
+                    "quantProfile": { "type": "string", "enum": ["int8", "w4a8", "nvfp4"] },
+                    "idleUnloadSeconds": { "type": "integer" },
+                    "downloadMirror": { "type": "string", "enum": ["modelscope", "hf-mirror", "huggingface"] },
+                    "comfyuiModelsDir": { "type": ["string", "null"] },
+                    "platoKey": { "type": ["string", "null"] },
+                    "restartEngine": { "type": "boolean", "description": "修改冷参数后是否立即重启引擎，默认 false" }
+                }
+            }),
+        },
+        McpToolSpec {
             name: "tela_engine_control",
             title: "控制 TELA 推理引擎",
             description: "控制本地 TELA 推理引擎：启动（start）、释放显存（free_vram）、热重启（restart）或停止（stop）。",
@@ -124,20 +159,41 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 }
             }),
         },
-        // --- B. 视觉审片与 FFmpeg 媒体工具 ---
+        McpToolSpec {
+            name: "tela_cancel_render",
+            title: "停止当前正在执行的生成任务",
+            description: "取消客户端或 MCP 当前正在推理的视频、静帧或 2x 超清任务。",
+            risk: ToolRisk::Execute,
+            input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
+        // --- B. 视觉审片、媒体库与 FFmpeg 工具 ---
         McpToolSpec {
             name: "tela_inspect_media",
             title: "视觉查看图片或抽帧审片",
-            description: "读取项目内图片（自动缩放为轻量 JPEG 通过 MCP 原生 image 块返回）或视频（用 FFmpeg 均匀抽取 1-4 帧拼图审片），同时返回分辨率与时长元数据。",
+            description: "读取项目或快速创作目录内的图片（自动缩放为轻量 JPEG 通过 MCP 原生 image 块返回）或视频（用 FFmpeg 均匀抽取 1-4 帧拼图审片），同时返回分辨率与时长元数据。",
             risk: ToolRisk::Read,
             input_schema: json!({
                 "type": "object",
                 "required": ["relPath"],
                 "properties": {
-                    "relPath": { "type": "string", "description": "项目内相对路径，例如 projects/<id>/assets/xxx.png 或 projects/<id>/takes/xxx.mp4" },
+                    "relPath": { "type": "string", "description": "受控相对路径，例如 projects/<id>/assets/xxx.png 或 outputs/quick/videos/xxx.mp4" },
                     "maxSide": { "type": "integer", "description": "预览图最长边像素（256-1280），默认 960" },
                     "gridFrames": { "type": "integer", "description": "视频审片均匀抽帧数量（1-4，默认 4 帧 2x2 拼图）" },
                     "timeSec": { "type": "number", "description": "可选：仅查看视频指定秒数的单帧" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_list_assets",
+            title: "检索全客户端可用媒体资源库",
+            description: "跨快速创作、所有导演项目（分镜成片/剧组图视音/工作坊图/截帧/提取音轨）与导出影片聚合检索可复用资产，返回相对路径与来源信息。",
+            risk: ToolRisk::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "mediaType": { "type": "string", "enum": ["all", "image", "video", "audio"], "description": "按媒介筛选，默认 all" },
+                    "search": { "type": "string", "description": "按文件名、提示词或项目名过滤" },
+                    "limit": { "type": "integer", "description": "返回数量上限（1-200），默认 40" }
                 }
             }),
         },
@@ -168,6 +224,82 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 "properties": {
                     "projectId": { "type": "string" },
                     "videoRelPath": { "type": "string" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_detect_video_scenes",
+            title: "智能检测视频场景切点",
+            description: "用 FFmpeg 分析本地视频的镜头切换时间点与分段列表，适合拆镜或参考重拍规划。",
+            risk: ToolRisk::Read,
+            input_schema: json!({
+                "type": "object",
+                "required": ["videoRelPath"],
+                "properties": {
+                    "videoRelPath": { "type": "string", "description": "视频相对路径" },
+                    "threshold": { "type": "number", "description": "切点灵敏度（0.1-0.8），默认 0.32" },
+                    "minSceneSec": { "type": "number", "description": "最短镜头秒数，默认 1.5" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_create_refmod",
+            title: "制作可复用 RefMod 角色固定卡",
+            description: "将 1-6 张角色参考图预编码为本地 RefMod 特征卡（models/refmods/<name>.safetensors），供多项目稳定复用同一角色外貌。",
+            risk: ToolRisk::Execute,
+            input_schema: json!({
+                "type": "object",
+                "required": ["name", "refRelPaths"],
+                "properties": {
+                    "name": { "type": "string", "description": "角色卡名称（建议使用字母数字下划线）" },
+                    "refRelPaths": { "type": "array", "items": { "type": "string" }, "description": "参考图相对路径数组" },
+                    "description": { "type": "string", "description": "可选角色外貌描述" }
+                }
+            }),
+        },
+        // --- B2. 全客户端统一生成历史 ---
+        McpToolSpec {
+            name: "tela_history_list",
+            title: "查询全客户端生成历史",
+            description: "分页查询涵盖快速创作、导演分镜、工作坊、超清放大、成片导出与 MCP 触发的全部图片/视频生成记录，含提交时间、耗时、提示词与核心参数。",
+            risk: ToolRisk::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "mediaKind": { "type": "string", "enum": ["all", "video", "image"] },
+                    "source": { "type": "string", "enum": ["all", "quick_lab", "director", "director_shot", "director_workshop", "director_upscale", "director_export", "mcp"] },
+                    "status": { "type": "string", "enum": ["all", "succeeded", "failed", "cancelled"] },
+                    "projectId": { "type": "string" },
+                    "search": { "type": "string" },
+                    "limit": { "type": "integer", "description": "默认 30，最大 200" },
+                    "offset": { "type": "integer", "description": "分页偏移量，默认 0" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_history_get",
+            title: "查看单条生成历史详情",
+            description: "按 recordId 读取单条生成记录的完整提交时间、完成时间、生成耗时、提示词、负向提示词、模型、参考图路径与所有生成参数。",
+            risk: ToolRisk::Read,
+            input_schema: json!({
+                "type": "object",
+                "required": ["recordId"],
+                "properties": {
+                    "recordId": { "type": "string" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_history_delete",
+            title: "删除生成历史记录",
+            description: "删除单条生成历史记录；传 deleteFile=true 时可同时清理独立快速创作产物文件（项目分镜受保护）。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "required": ["recordId"],
+                "properties": {
+                    "recordId": { "type": "string" },
+                    "deleteFile": { "type": "boolean", "description": "默认 false" }
                 }
             }),
         },
@@ -244,6 +376,19 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            name: "tela_director_duplicate_project",
+            title: "复制导演台工程副本",
+            description: "完整复制指定导演台工程（含共享资产、分镜与成片文件）作为独立副本。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "required": ["projectId"],
+                "properties": {
+                    "projectId": { "type": "string" }
+                }
+            }),
+        },
+        McpToolSpec {
             name: "tela_director_manage_assets",
             title: "增量管理项目共享资产池",
             description: "管理工程共享资产池（add / rename / remove）：支持传入 localPath（本机绝对路径自动复制落盘）或 relPath（已有项目相对路径），自动分配 slotIndex 与 <Picture N> / @别名。",
@@ -282,6 +427,51 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "orderShotIds": { "type": "array", "items": { "type": "string" } },
                     "shots": { "type": "array", "items": { "type": "object" } },
                     "compact": { "type": "boolean" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_director_manage_takes",
+            title: "管理分镜成片 Take 版本",
+            description: "切换指定分镜当前激活成片（set_active）、收藏/取消星标（toggle_star）或删除指定 Take 及关联视频文件（delete）。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "required": ["projectId", "shotId", "takeId", "action"],
+                "properties": {
+                    "projectId": { "type": "string" },
+                    "shotId": { "type": "string" },
+                    "takeId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["set_active", "toggle_star", "delete"] }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_director_manage_audio_tracks",
+            title: "编排导演台多轨独立音频",
+            description: "管理项目多轨独立音频（音效/旁白/背景音乐）：新增/修改/删除音轨（add_track/update_track/remove_track）及向音轨添加/调整/删除音频片段（add_clip/update_clip/remove_clip）。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "required": ["projectId", "action"],
+                "properties": {
+                    "projectId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["add_track", "update_track", "remove_track", "add_clip", "update_clip", "remove_clip"] },
+                    "trackId": { "type": "string" },
+                    "clipId": { "type": "string" },
+                    "name": { "type": "string" },
+                    "role": { "type": "string", "enum": ["sfx", "voice", "bgm"] },
+                    "volume": { "type": "number" },
+                    "muted": { "type": "boolean" },
+                    "solo": { "type": "boolean" },
+                    "locked": { "type": "boolean" },
+                    "relPath": { "type": "string", "description": "add_clip 时音频相对路径" },
+                    "localPath": { "type": "string", "description": "add_clip 时导入本机绝对音频路径" },
+                    "startSec": { "type": "number" },
+                    "trimStartSec": { "type": "number" },
+                    "durationSec": { "type": "number" },
+                    "fadeInSec": { "type": "number" },
+                    "fadeOutSec": { "type": "number" }
                 }
             }),
         },
@@ -371,21 +561,57 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
         McpToolSpec {
             name: "tela_quick_run_video",
             title: "快速创作单段视频",
-            description: "无需创建工程，直接通过 TELA 引擎快速生成一段带原生立体声的视频并保存到快速创作历史。",
+            description: "无需创建工程，直接通过 TELA 引擎快速生成一段带原生立体声的视频并写入生成历史。支持文生（none）、首尾帧（keyframes）与全能参考（omni）三种互斥模式。",
             risk: ToolRisk::Execute,
             input_schema: json!({
                 "type": "object",
                 "required": ["prompt"],
                 "properties": {
                     "prompt": { "type": "string" },
-                    "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "21:9"], "description": "默认 16:9" },
+                    "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"], "description": "默认 16:9" },
                     "durationSec": { "type": "number", "description": "默认 5" },
                     "preset": { "type": "string", "enum": ["turbo_draft", "spectral_fast", "standard", "master_vsr"], "description": "默认 turbo_draft" },
                     "audioMode": { "type": "string", "enum": ["generate", "mute"], "description": "默认 generate" },
-                    "firstFramePath": { "type": "string" },
-                    "lastFramePath": { "type": "string" },
-                    "refImagePaths": { "type": "array", "items": { "type": "string" } },
+                    "refMode": { "type": "string", "enum": ["none", "keyframes", "omni"], "description": "参考模式（首尾帧与全能参考互斥）" },
+                    "firstFramePath": { "type": "string", "description": "keyframes 模式首帧路径" },
+                    "lastFramePath": { "type": "string", "description": "keyframes 模式尾帧路径" },
+                    "refImagePaths": { "type": "array", "items": { "type": "string" }, "description": "omni 模式参考图片路径数组（最多 16 张，<Picture 1..16>）" },
+                    "refVideoPaths": { "type": "array", "items": { "type": "string" }, "description": "omni 模式参考视频路径数组（最多 16 个，<Video 1..16>）" },
+                    "refAudioPaths": { "type": "array", "items": { "type": "string" }, "description": "omni 模式参考音频路径数组（最多 16 个，<Audio 1..16>）" },
                     "seed": { "type": "integer" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_quick_run_image",
+            title: "快速创作静帧生图或修图",
+            description: "无需创建工程，直接生成 1K/2K/4K 高清静帧（mode=generate）或参考原图无蒙版精修（mode=edit），自动落盘并记入生成历史。",
+            risk: ToolRisk::Execute,
+            input_schema: json!({
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["generate", "edit"], "description": "默认 generate" },
+                    "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"], "description": "默认 16:9" },
+                    "megapixels": { "type": "number", "description": "输出像素等级（0.5-4.0，1.0=1K, 2.2=2K, 4.0=4K），默认 1.0" },
+                    "sourceImagePath": { "type": "string", "description": "mode=edit 时的原图绝对路径或相对路径" },
+                    "snapback": { "type": "boolean", "description": "Ideogram 4.6 修图锁定未改背景，默认 true" },
+                    "seed": { "type": "integer" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_quick_upscale_video",
+            title: "快速超清放大任意视频",
+            description: "使用 RelayVSR（2x/4x）或 SeedVR2（3B/7B）对本机或历史任意 MP4/MOV 视频执行高清放大，保留原帧率与音轨并记入生成历史。",
+            risk: ToolRisk::Execute,
+            input_schema: json!({
+                "type": "object",
+                "required": ["sourcePath"],
+                "properties": {
+                    "sourcePath": { "type": "string", "description": "待超清视频的绝对路径或受控相对路径" },
+                    "upscaler": { "type": "string", "enum": ["relayvsr", "relayvsr-x4", "seedvr2", "seedvr2-7b"], "description": "默认 relayvsr" }
                 }
             }),
         },
@@ -398,6 +624,32 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "description": "返回上限（1-100），默认 20" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_quick_delete_output",
+            title: "删除快速创作作品与文件",
+            description: "删除指定快速创作记录及其关联的本地视频/图片/缩略图文件。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "required": ["itemId"],
+                "properties": {
+                    "itemId": { "type": "string" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_quick_promote_to_project",
+            title: "将快速创作作品转为正式导演项目",
+            description: "把一条快速创作结果（图片或视频）一键转为正式导演台工程，方便继续多镜续拍、配音与精剪。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "required": ["itemId"],
+                "properties": {
+                    "itemId": { "type": "string" }
                 }
             }),
         },
@@ -447,24 +699,41 @@ pub async fn dispatch_tool(
     let res: AppResult<McpToolOutput> = match name {
         "tela_get_system_status" => tool_get_system_status(ctx).await,
         "tela_list_models" => tool_list_models(ctx, args).await,
+        "tela_list_model_packs" => tool_list_model_packs(ctx).await,
+        "tela_get_config" => tool_get_config(ctx).await,
+        "tela_update_config" => tool_update_config(ctx, args).await,
         "tela_engine_control" => tool_engine_control(ctx, args).await,
+        "tela_cancel_render" => tool_cancel_render(ctx).await,
         "tela_inspect_media" => tool_inspect_media(ctx, args).await,
+        "tela_list_assets" => tool_list_assets(ctx, args).await,
         "tela_capture_video_frame" => tool_capture_video_frame(ctx, args).await,
         "tela_extract_audio" => tool_extract_audio(ctx, args).await,
+        "tela_detect_video_scenes" => tool_detect_video_scenes(ctx, args).await,
+        "tela_create_refmod" => tool_create_refmod(ctx, args).await,
+        "tela_history_list" => tool_history_list(ctx, args).await,
+        "tela_history_get" => tool_history_get(ctx, args).await,
+        "tela_history_delete" => tool_history_delete(ctx, args).await,
         "tela_director_list_projects" => tool_director_list_projects(ctx).await,
         "tela_director_get_project" => tool_director_get_project(ctx, args).await,
         "tela_director_create_project" => tool_director_create_project(ctx, args).await,
+        "tela_director_duplicate_project" => tool_director_duplicate_project(ctx, args).await,
         "tela_director_update_project" => tool_director_update_project(ctx, args).await,
         "tela_director_delete_project" => tool_director_delete_project(ctx, args).await,
         "tela_director_manage_assets" => tool_director_manage_assets(ctx, args).await,
         "tela_director_arrange_shots" => tool_director_arrange_shots(ctx, args).await,
+        "tela_director_manage_takes" => tool_director_manage_takes(ctx, args).await,
+        "tela_director_manage_audio_tracks" => tool_director_manage_audio_tracks(ctx, args).await,
         "tela_director_validate_project" => tool_director_validate_project(ctx, args).await,
         "tela_director_render_shot" => tool_director_render_shot(ctx, args).await,
         "tela_director_upscale_take" => tool_director_upscale_take(ctx, args).await,
         "tela_director_export_movie" => tool_director_export_movie(ctx, args).await,
         "tela_generate_workshop_image" => tool_generate_workshop_image(ctx, args).await,
         "tela_quick_run_video" => tool_quick_run_video(ctx, args).await,
+        "tela_quick_run_image" => tool_quick_run_image(ctx, args).await,
+        "tela_quick_upscale_video" => tool_quick_upscale_video(ctx, args).await,
         "tela_list_quick_outputs" => tool_list_quick_outputs(ctx, args).await,
+        "tela_quick_delete_output" => tool_quick_delete_output(ctx, args).await,
+        "tela_quick_promote_to_project" => tool_quick_promote_to_project(ctx, args).await,
         _ => Err(AppError::msg(format!("未实现工具: {name}"))),
     };
 
@@ -1938,6 +2207,8 @@ async fn tool_director_export_movie(ctx: &McpContext, args: &Value) -> AppResult
     }
 
     let refs: Vec<&Path> = clip_paths.iter().map(|p| p.as_path()).collect();
+    let submitted_at = store::now_ms();
+    let started = std::time::Instant::now();
     ffmpeg::export_movie(
         &ctx.paths,
         &refs,
@@ -1952,10 +2223,68 @@ async fn tool_director_export_movie(ctx: &McpContext, args: &Value) -> AppResult
     )
     .await?;
 
+    let out_rel = ctx.paths.to_rel_path(&target);
+    let probed = ffmpeg::probe_video(&ctx.paths, &target).await.ok();
+    let _ = history::record_generation(
+        ctx.app.as_ref(),
+        &ctx.paths,
+        GenerationRecord {
+            id: history::new_record_id(),
+            source: "mcp".into(),
+            source_label: history::source_label_for("mcp").into(),
+            media_kind: "video".into(),
+            task_kind: "export".into(),
+            task_label: history::task_label_for("export").into(),
+            status: "succeeded".into(),
+            submitted_at,
+            finished_at: store::now_ms(),
+            duration_ms: started.elapsed().as_millis() as i64,
+            project_id: Some(project.id.clone()),
+            project_title: Some(project.title.clone()),
+            shot_id: None,
+            shot_title: None,
+            take_id: None,
+            quick_item_id: None,
+            prompt: format!("{}（{} 个分镜合并成片）", project.title, clip_paths.len()),
+            negative_prompt: None,
+            model: Some("FFmpeg 多轨混音封装".into()),
+            preset: Some(scale_mode),
+            aspect_ratio: Some(project.canvas.aspect_ratio.clone()),
+            width: probed.as_ref().map(|p| p.width).or(Some(w)),
+            height: probed.as_ref().map(|p| p.height).or(Some(h)),
+            media_duration_sec: probed.as_ref().map(|p| p.duration_sec),
+            fps: Some(project.canvas.fps),
+            frames: None,
+            steps: None,
+            cfg: None,
+            sampler: None,
+            seed: None,
+            audio_mode: Some(if mute_audio { "mute" } else { "mix" }.into()),
+            upscaler: None,
+            ref_mode: None,
+            first_frame_rel: None,
+            last_frame_rel: None,
+            ref_image_rels: Vec::new(),
+            ref_video_rels: Vec::new(),
+            ref_audio_rels: Vec::new(),
+            source_rel_path: None,
+            output_rel_path: out_rel.clone(),
+            output_abs_path: Some(target.to_string_lossy().to_string()),
+            thumb_rel_path: None,
+            file_size_bytes: history::file_size_of_path(&target),
+            execution_path: Some("ffmpeg".into()),
+            error: None,
+            extra_params: json!({
+                "clipCount": clip_paths.len(),
+                "mixedAudioClipCount": extra_audio.len(),
+            }),
+        },
+    );
+
     Ok(McpToolOutput::json(json!({
         "ok": true,
         "outputPath": target.to_string_lossy().to_string(),
-        "relPath": ctx.paths.to_rel_path(&target),
+        "relPath": out_rel,
         "width": w,
         "height": h,
         "clipCount": clip_paths.len(),
@@ -1976,6 +2305,7 @@ async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value) -> AppResu
 
     let cfg = ctx.config.read().await.clone();
     let res = client::generate_workshop_image(
+        ctx.app.as_ref(),
         &ctx.paths,
         media_server,
         &ctx.supervisor,
@@ -2051,10 +2381,29 @@ async fn tool_quick_run_video(ctx: &McpContext, args: &Value) -> AppResult<McpTo
             .unwrap_or(5.0),
         preset: opt_str(args, "preset").unwrap_or_else(|| "turbo_draft".to_string()),
         audio_mode: opt_str(args, "audioMode").unwrap_or_else(|| "generate".to_string()),
+        ref_mode: opt_str(args, "refMode"),
         first_frame_path: opt_str(args, "firstFramePath"),
         last_frame_path: opt_str(args, "lastFramePath"),
         ref_image_paths: args
             .get("refImagePaths")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ref_video_paths: args
+            .get("refVideoPaths")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ref_audio_paths: args
+            .get("refAudioPaths")
             .and_then(|v| v.as_array())
             .map(|a| {
                 a.iter()
@@ -2067,7 +2416,7 @@ async fn tool_quick_run_video(ctx: &McpContext, args: &Value) -> AppResult<McpTo
 
     let cfg = ctx.config.read().await.clone();
     ctx.render_ctrl.begin_run().await;
-    let item = quick_lab::run_quick_video(
+    let item = quick_lab::run_quick_video_with_source(
         app,
         &ctx.paths,
         media_server,
@@ -2075,13 +2424,87 @@ async fn tool_quick_run_video(ctx: &McpContext, args: &Value) -> AppResult<McpTo
         &ctx.render_ctrl,
         &cfg,
         req,
+        "mcp",
     )
     .await?;
     Ok(McpToolOutput::json(serde_json::to_value(item)?))
 }
 
-#[allow(dead_code)]
-async fn _unused_quick_image_check(_req: QuickImageRequest) {}
+async fn tool_quick_run_image(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let app = ctx
+        .app
+        .as_ref()
+        .ok_or_else(|| AppError::msg("当前上下文不支持执行图像生成"))?;
+    let req = QuickImageRequest {
+        mode: opt_str(args, "mode").unwrap_or_else(|| "generate".to_string()),
+        prompt: req_str(args, "prompt")?,
+        aspect_ratio: opt_str(args, "aspectRatio").unwrap_or_else(|| "16:9".to_string()),
+        megapixels: args
+            .get("megapixels")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .clamp(0.5, 4.0),
+        source_image_path: opt_str(args, "sourceImagePath"),
+        snapback: args.get("snapback").and_then(|v| v.as_bool()),
+        seed: args.get("seed").and_then(|v| v.as_i64()),
+    };
+    let cfg = ctx.config.read().await.clone();
+    ctx.render_ctrl.begin_run().await;
+    let item = quick_lab::run_quick_image_with_source(
+        app,
+        &ctx.paths,
+        &ctx.supervisor,
+        &ctx.render_ctrl,
+        &cfg,
+        req,
+        "mcp",
+    )
+    .await?;
+    Ok(McpToolOutput::json(serde_json::to_value(item)?))
+}
+
+async fn tool_quick_upscale_video(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let app = ctx
+        .app
+        .as_ref()
+        .ok_or_else(|| AppError::msg("当前上下文不支持执行超清放大"))?;
+    let media_server = ctx
+        .media_server
+        .as_ref()
+        .ok_or_else(|| AppError::msg("本地媒体服务未就绪"))?;
+    let source_path = req_str(args, "sourcePath")?;
+    let upscaler = opt_str(args, "upscaler").unwrap_or_else(|| "relayvsr".to_string());
+    let cfg = ctx.config.read().await.clone();
+    ctx.render_ctrl.begin_run().await;
+    let item = quick_lab::run_quick_upscale_with_source(
+        app,
+        &ctx.paths,
+        media_server,
+        &ctx.supervisor,
+        &ctx.render_ctrl,
+        &cfg,
+        &source_path,
+        &upscaler,
+        "mcp",
+    )
+    .await?;
+    Ok(McpToolOutput::json(serde_json::to_value(item)?))
+}
+
+async fn tool_quick_delete_output(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let item_id = req_str(args, "itemId")?;
+    quick_lab::delete_history_item(&ctx.paths, &item_id)?;
+    Ok(McpToolOutput::json(json!({ "ok": true, "deletedId": item_id })))
+}
+
+async fn tool_quick_promote_to_project(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let item_id = req_str(args, "itemId")?;
+    let proj = quick_lab::promote_to_project(&ctx.paths, &item_id)?;
+    ctx.emit_projects_changed(Some(&proj.id));
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &proj, false, false,
+    )))
+}
 
 async fn tool_list_quick_outputs(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
     let limit = args
@@ -2094,6 +2517,630 @@ async fn tool_list_quick_outputs(ctx: &McpContext, args: &Value) -> AppResult<Mc
     Ok(McpToolOutput::json(json!({
         "count": items.len(),
         "items": items,
+    })))
+}
+
+async fn tool_list_model_packs(ctx: &McpContext) -> AppResult<McpToolOutput> {
+    let cfg = ctx.config.read().await.clone();
+    let doc = doctor::run_doctor(&ctx.paths, &cfg).await.ok();
+    let rec_id = doc
+        .as_ref()
+        .map(|d| d.recommendation.recommended_pack_id.as_str())
+        .unwrap_or("video_core_int4");
+    let packs = build_model_packs(&ctx.paths, &cfg, rec_id);
+    let storage = compute_models_storage(&ctx.paths, &cfg);
+    Ok(McpToolOutput::json(json!({
+        "recommendedPackId": rec_id,
+        "storage": storage,
+        "packs": packs,
+    })))
+}
+
+async fn tool_get_config(ctx: &McpContext) -> AppResult<McpToolOutput> {
+    let cfg = ctx.config.read().await.clone();
+    Ok(McpToolOutput::json(json!({
+        "comfyuiModelsDir": cfg.comfyui_models_dir,
+        "vramBudget": cfg.vram_budget,
+        "ramBudget": cfg.ram_budget,
+        "quantProfile": cfg.quant_profile,
+        "idleUnloadSeconds": cfg.idle_unload_seconds,
+        "downloadMirror": cfg.download_mirror,
+        "platoKey": cfg.plato_key,
+    })))
+}
+
+async fn tool_update_config(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let mut cfg = ctx.config.write().await;
+    if let Some(v) = opt_str(args, "vramBudget") {
+        cfg.vram_budget = v;
+    }
+    if let Some(v) = opt_str(args, "ramBudget") {
+        cfg.ram_budget = v;
+    }
+    if let Some(v) = opt_str(args, "quantProfile") {
+        if matches!(v.as_str(), "int8" | "w4a8" | "nvfp4") {
+            cfg.quant_profile = v;
+        }
+    }
+    if let Some(sec) = args.get("idleUnloadSeconds").and_then(|v| v.as_u64()) {
+        cfg.idle_unload_seconds = sec.min(86400) as u32;
+    }
+    if let Some(v) = opt_str(args, "downloadMirror") {
+        cfg.download_mirror = v;
+    }
+    if let Some(v) = args.get("comfyuiModelsDir") {
+        cfg.comfyui_models_dir = v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(v) = args.get("platoKey") {
+        cfg.plato_key = v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    ctx.paths.save_config(&cfg)?;
+    let saved = cfg.clone();
+    drop(cfg);
+
+    let restart = args
+        .get("restartEngine")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if restart {
+        let _ = ctx.supervisor.restart(&saved).await;
+    }
+    Ok(McpToolOutput::json(json!({
+        "ok": true,
+        "restartedEngine": restart,
+        "config": {
+            "comfyuiModelsDir": saved.comfyui_models_dir,
+            "vramBudget": saved.vram_budget,
+            "ramBudget": saved.ram_budget,
+            "quantProfile": saved.quant_profile,
+            "idleUnloadSeconds": saved.idle_unload_seconds,
+            "downloadMirror": saved.download_mirror,
+            "platoKey": saved.plato_key,
+        }
+    })))
+}
+
+async fn tool_cancel_render(ctx: &McpContext) -> AppResult<McpToolOutput> {
+    let cancelled_job = ctx.render_ctrl.cancel().await;
+    if let Some(job_id) = &cancelled_job {
+        if let Some((port, api_key)) = ctx.supervisor.connection_info().await {
+            let url = format!("http://127.0.0.1:{port}/v1/videos/{job_id}");
+            let _ = ctx
+                .supervisor
+                .http()
+                .delete(&url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .send()
+                .await;
+        }
+    }
+    Ok(McpToolOutput::json(json!({
+        "ok": true,
+        "cancelledJobId": cancelled_job,
+    })))
+}
+
+async fn tool_list_assets(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    use std::collections::HashSet;
+
+    let media_filter = opt_str(args, "mediaType").unwrap_or_else(|| "all".to_string());
+    let search_low = opt_str(args, "search").map(|s| s.to_ascii_lowercase());
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(40)
+        .clamp(1, 200) as usize;
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_asset = |rel: String,
+                          thumb: Option<String>,
+                          mtype: &str,
+                          name: String,
+                          source_label: &str,
+                          subtitle: Option<String>,
+                          created_at: i64| {
+        if media_filter != "all" && media_filter != mtype {
+            return;
+        }
+        let norm = rel.trim().replace('\\', "/");
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            return;
+        }
+        let Ok(abs) = ctx.paths.resolve_safe_rel_path(&norm) else {
+            return;
+        };
+        if !abs.is_file() {
+            return;
+        }
+        if let Some(kw) = &search_low {
+            let hay = format!(
+                "{} {} {} {}",
+                name,
+                source_label,
+                subtitle.as_deref().unwrap_or(""),
+                norm
+            )
+            .to_ascii_lowercase();
+            if !hay.contains(kw) {
+                return;
+            }
+        }
+        items.push(json!({
+            "mediaType": mtype,
+            "relPath": norm,
+            "thumbRelPath": thumb,
+            "filename": name,
+            "sourceLabel": source_label,
+            "subtitle": subtitle,
+            "createdAt": created_at,
+        }));
+    };
+
+    if let Ok(qlist) = quick_lab::list_history(&ctx.paths) {
+        for q in qlist {
+            let mtype = if q.kind == "image" { "image" } else { "video" };
+            let label = match q.kind.as_str() {
+                "image" => "快速静帧",
+                "upscale" => "2x 超清",
+                _ => "快速视频",
+            };
+            push_asset(
+                q.rel_path,
+                q.thumb_rel_path,
+                mtype,
+                q.prompt.chars().take(36).collect(),
+                label,
+                q.model,
+                q.created_at,
+            );
+        }
+    }
+
+    if let Ok(projects) = store::list_projects(&ctx.paths) {
+        for sum in projects {
+            let Ok(proj) = store::get_project(&ctx.paths, &sum.id) else {
+                continue;
+            };
+            for shot in &proj.shots {
+                for take in &shot.takes {
+                    push_asset(
+                        take.rel_path.clone(),
+                        take.thumb_rel_path.clone(),
+                        "video",
+                        format!("{} · {}", proj.title, shot.title),
+                        "分镜成片",
+                        take.preset.clone(),
+                        take.created_at,
+                    );
+                }
+            }
+            for img in &proj.shared.images {
+                push_asset(
+                    img.rel_path.clone(),
+                    None,
+                    "image",
+                    if img.alias.is_empty() {
+                        img.original_name.clone().unwrap_or_else(|| "剧组图片".into())
+                    } else {
+                        img.alias.clone()
+                    },
+                    "剧组图片",
+                    Some(proj.title.clone()),
+                    proj.updated_at,
+                );
+            }
+            for vid in &proj.shared.videos {
+                push_asset(
+                    vid.rel_path.clone(),
+                    vid.thumb_rel_path.clone(),
+                    "video",
+                    if vid.alias.is_empty() {
+                        vid.original_name.clone().unwrap_or_else(|| "剧组视频".into())
+                    } else {
+                        vid.alias.clone()
+                    },
+                    "剧组视频",
+                    Some(proj.title.clone()),
+                    proj.updated_at,
+                );
+            }
+            for aud in &proj.shared.audios {
+                push_asset(
+                    aud.rel_path.clone(),
+                    None,
+                    "audio",
+                    if aud.alias.is_empty() {
+                        aud.original_name.clone().unwrap_or_else(|| "剧组音频".into())
+                    } else {
+                        aud.alias.clone()
+                    },
+                    "剧组音频",
+                    Some(proj.title.clone()),
+                    proj.updated_at,
+                );
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&ctx.paths.outputs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("mp4") && !ext.eq_ignore_ascii_case("mov") {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("export.mp4")
+                .to_string();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if let Some(rel) = ctx.paths.to_rel_path(&p) {
+                push_asset(rel, None, "video", name, "导出成片", None, mtime);
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        let ta = a.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(0);
+        let tb = b.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+    let total = items.len();
+    items.truncate(limit);
+    Ok(McpToolOutput::json(json!({
+        "total": total,
+        "count": items.len(),
+        "items": items,
+    })))
+}
+
+async fn tool_detect_video_scenes(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let rel = req_str(args, "videoRelPath")?;
+    let threshold = args
+        .get("threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.32)
+        .clamp(0.05, 0.9);
+    let min_scene_sec = args
+        .get("minSceneSec")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.5)
+        .clamp(0.3, 30.0);
+    let abs = ctx.paths.resolve_safe_rel_path(&rel)?;
+    if !abs.is_file() {
+        return Err(AppError::msg("目标视频文件不存在"));
+    }
+    let res = ffmpeg::detect_scenes(&ctx.paths, &abs, threshold, min_scene_sec).await?;
+    Ok(McpToolOutput::json(serde_json::to_value(res)?))
+}
+
+async fn tool_create_refmod(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let name = req_str(args, "name")?;
+    let refs: Vec<String> = args
+        .get("refRelPaths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let desc = opt_str(args, "description");
+    let cfg = ctx.config.read().await.clone();
+    let safe_name = client::create_refmod(&ctx.paths, &cfg, &name, &refs, desc.as_deref()).await?;
+    Ok(McpToolOutput::json(json!({
+        "ok": true,
+        "refmodId": safe_name,
+        "refCount": refs.len(),
+    })))
+}
+
+async fn tool_history_list(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let query = GenerationHistoryQuery {
+        media_kind: opt_str(args, "mediaKind"),
+        source: opt_str(args, "source"),
+        status: opt_str(args, "status"),
+        project_id: opt_str(args, "projectId"),
+        search: opt_str(args, "search"),
+        limit: args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, 200))
+            .or(Some(30)),
+        offset: args.get("offset").and_then(|v| v.as_u64()).map(|n| n as usize),
+    };
+    let page = history::list_history(&ctx.paths, Some(query))?;
+    Ok(McpToolOutput::json(serde_json::to_value(page)?))
+}
+
+async fn tool_history_get(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let record_id = req_str(args, "recordId")?;
+    let rec = history::get_record(&ctx.paths, &record_id)?;
+    Ok(McpToolOutput::json(serde_json::to_value(rec)?))
+}
+
+async fn tool_history_delete(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let record_id = req_str(args, "recordId")?;
+    let delete_file = args
+        .get("deleteFile")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let deleted = history::delete_record(ctx.app.as_ref(), &ctx.paths, &record_id, delete_file)?;
+    Ok(McpToolOutput::json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "recordId": record_id,
+    })))
+}
+
+async fn tool_director_duplicate_project(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let cloned = store::duplicate_project(&ctx.paths, &project_id)?;
+    ctx.emit_projects_changed(Some(&cloned.id));
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &cloned, false, false,
+    )))
+}
+
+async fn tool_director_manage_takes(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let shot_id = req_str(args, "shotId")?;
+    let take_id = req_str(args, "takeId")?;
+    let action = req_str(args, "action")?;
+
+    let updated = match action.as_str() {
+        "delete" => store::delete_take(&ctx.paths, &project_id, &shot_id, &take_id)?,
+        "set_active" | "toggle_star" => {
+            let mut proj = store::get_project(&ctx.paths, &project_id)?;
+            let shot = proj
+                .shots
+                .iter_mut()
+                .find(|s| s.id == shot_id)
+                .ok_or_else(|| AppError::msg("未找到目标分镜"))?;
+            let take = shot
+                .takes
+                .iter_mut()
+                .find(|t| t.id == take_id)
+                .ok_or_else(|| AppError::msg("未找到目标 Take 版本"))?;
+            if action == "set_active" {
+                shot.active_take_id = Some(take.id.clone());
+            } else {
+                take.starred = !take.starred;
+            }
+            store::save_project(&ctx.paths, proj)?
+        }
+        other => return Err(AppError::msg(format!("不支持的 take action: {other}"))),
+    };
+    ctx.emit_projects_changed(Some(&project_id));
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &updated, true, false,
+    )))
+}
+
+async fn tool_director_manage_audio_tracks(
+    ctx: &McpContext,
+    args: &Value,
+) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let action = req_str(args, "action")?;
+    let mut proj = store::get_project(&ctx.paths, &project_id)?;
+
+    match action.as_str() {
+        "add_track" => {
+            let role = opt_str(args, "role")
+                .filter(|r| matches!(r.as_str(), "sfx" | "voice" | "bgm"))
+                .unwrap_or_else(|| "sfx".to_string());
+            let default_name = match role.as_str() {
+                "voice" => "旁白轨",
+                "bgm" => "配乐轨",
+                _ => "音效轨",
+            };
+            let name = opt_str(args, "name")
+                .unwrap_or_else(|| format!("{} {}", default_name, proj.audio_tracks.len() + 1));
+            proj.audio_tracks.push(DirectorAudioTrack {
+                id: format!("atrk_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                name,
+                role,
+                volume: args
+                    .get("volume")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.0),
+                muted: args.get("muted").and_then(|v| v.as_bool()).unwrap_or(false),
+                solo: args.get("solo").and_then(|v| v.as_bool()).unwrap_or(false),
+                locked: args.get("locked").and_then(|v| v.as_bool()).unwrap_or(false),
+                clips: Vec::new(),
+            });
+        }
+        "update_track" => {
+            let track_id = req_str(args, "trackId")?;
+            let trk = proj
+                .audio_tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| AppError::msg("未找到目标音轨"))?;
+            if let Some(n) = opt_str(args, "name") {
+                trk.name = n;
+            }
+            if let Some(r) = opt_str(args, "role") {
+                if matches!(r.as_str(), "sfx" | "voice" | "bgm") {
+                    trk.role = r;
+                }
+            }
+            if let Some(v) = args.get("volume").and_then(|v| v.as_f64()) {
+                trk.volume = v.clamp(0.0, 2.0);
+            }
+            if let Some(m) = args.get("muted").and_then(|v| v.as_bool()) {
+                trk.muted = m;
+            }
+            if let Some(s) = args.get("solo").and_then(|v| v.as_bool()) {
+                trk.solo = s;
+            }
+            if let Some(l) = args.get("locked").and_then(|v| v.as_bool()) {
+                trk.locked = l;
+            }
+        }
+        "remove_track" => {
+            let track_id = req_str(args, "trackId")?;
+            proj.audio_tracks.retain(|t| t.id != track_id);
+        }
+        "add_clip" => {
+            let track_id = req_str(args, "trackId")?;
+            let (rel_path, default_name) = if let Some(lp) = opt_str(args, "localPath") {
+                let (rel, orig) =
+                    store::import_file_into_project(&ctx.paths, &project_id, Path::new(&lp), "assets")?;
+                (rel, orig)
+            } else if let Some(rp) = opt_str(args, "relPath") {
+                let abs = ctx.paths.resolve_safe_rel_path(&rp)?;
+                if !abs.is_file() {
+                    return Err(AppError::msg("音频文件不存在"));
+                }
+                let fname = abs
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("音频片段")
+                    .to_string();
+                (rp.replace('\\', "/"), fname)
+            } else {
+                return Err(AppError::msg("add_clip 需要传入 relPath 或 localPath"));
+            };
+
+            let abs = ctx.paths.resolve_safe_rel_path(&rel_path)?;
+            let probed_dur = ffmpeg::probe_video(&ctx.paths, &abs)
+                .await
+                .ok()
+                .map(|p| p.duration_sec)
+                .filter(|d| *d > 0.05)
+                .unwrap_or(5.0);
+            let peaks = ffmpeg::extract_audio_peaks(&ctx.paths, &abs, 96)
+                .await
+                .unwrap_or_default();
+
+            let trk = proj
+                .audio_tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| AppError::msg("未找到目标音轨"))?;
+            let trim_start = args
+                .get("trimStartSec")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .max(0.0);
+            let dur = args
+                .get("durationSec")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_else(|| (probed_dur - trim_start).max(0.2))
+                .max(0.1);
+            trk.clips.push(DirectorAudioClip {
+                id: format!("aclip_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                rel_path,
+                name: opt_str(args, "name").unwrap_or(default_name),
+                start_sec: args
+                    .get("startSec")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+                    .max(0.0),
+                trim_start_sec: trim_start,
+                duration_sec: dur,
+                source_duration_sec: probed_dur,
+                volume: args
+                    .get("volume")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 2.0),
+                fade_in_sec: args
+                    .get("fadeInSec")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+                    .max(0.0),
+                fade_out_sec: args
+                    .get("fadeOutSec")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+                    .max(0.0),
+                muted: args.get("muted").and_then(|v| v.as_bool()).unwrap_or(false),
+                peaks,
+            });
+        }
+        "update_clip" => {
+            let track_id = req_str(args, "trackId")?;
+            let clip_id = req_str(args, "clipId")?;
+            let trk = proj
+                .audio_tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| AppError::msg("未找到目标音轨"))?;
+            let clip = trk
+                .clips
+                .iter_mut()
+                .find(|c| c.id == clip_id)
+                .ok_or_else(|| AppError::msg("未找到目标音频片段"))?;
+            if let Some(n) = opt_str(args, "name") {
+                clip.name = n;
+            }
+            if let Some(v) = args.get("startSec").and_then(|v| v.as_f64()) {
+                clip.start_sec = v.max(0.0);
+            }
+            if let Some(v) = args.get("trimStartSec").and_then(|v| v.as_f64()) {
+                clip.trim_start_sec = v.max(0.0);
+            }
+            if let Some(v) = args.get("durationSec").and_then(|v| v.as_f64()) {
+                clip.duration_sec = v.max(0.1);
+            }
+            if let Some(v) = args.get("volume").and_then(|v| v.as_f64()) {
+                clip.volume = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = args.get("fadeInSec").and_then(|v| v.as_f64()) {
+                clip.fade_in_sec = v.max(0.0);
+            }
+            if let Some(v) = args.get("fadeOutSec").and_then(|v| v.as_f64()) {
+                clip.fade_out_sec = v.max(0.0);
+            }
+            if let Some(m) = args.get("muted").and_then(|v| v.as_bool()) {
+                clip.muted = m;
+            }
+        }
+        "remove_clip" => {
+            let track_id = req_str(args, "trackId")?;
+            let clip_id = req_str(args, "clipId")?;
+            let trk = proj
+                .audio_tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| AppError::msg("未找到目标音轨"))?;
+            trk.clips.retain(|c| c.id != clip_id);
+        }
+        other => return Err(AppError::msg(format!("不支持的 audio track action: {other}"))),
+    }
+
+    let saved = store::save_project(&ctx.paths, proj)?;
+    ctx.emit_projects_changed(Some(&saved.id));
+    Ok(McpToolOutput::json(json!({
+        "ok": true,
+        "projectId": saved.id,
+        "audioTracks": saved.audio_tracks,
     })))
 }
 

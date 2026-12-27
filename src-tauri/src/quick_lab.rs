@@ -3,25 +3,28 @@
 //! 全部资产落盘至 outputs/quick/（零 base64），支持历史记录清理与一键转入导演台精剪。
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use sha2::{Digest, Sha256};
+use crate::events::AppEventSink;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::history::{self, GenerationRecord};
 use crate::media::ffmpeg;
 use crate::media::server::LocalMediaServer;
 use crate::paths::{AppConfig, AppPaths};
 use crate::project::store::{self, now_ms};
 use crate::project::types::{DirectorAsset, DirectorMediaRef, DirectorProject, DirectorShotTake};
 use crate::tela::client::{
-    extract_tela_error, is_ledger_gate_bug, run_tela_cli_render, translate_common_error,
-    JobProgressEvent, RenderController,
+    extract_tela_error, is_ledger_gate_bug, is_vram_oom_error, run_tela_cli_render,
+    translate_common_error, JobProgressEvent, RenderController,
 };
 use crate::tela::compiler::{
     compute_canvas_dimensions, compute_image_dimensions, is_4bit_model, snap_minimax_frames,
@@ -58,6 +61,11 @@ pub struct QuickOutputItem {
     pub created_at: i64,
 }
 
+/// TELA MiniMax-H3 全能参考各媒介上限（对齐 C++ `stages.h` k_max_guides=16 / k_max_audio_refs=16）
+pub const MAX_QUICK_REF_IMAGES: usize = 16;
+pub const MAX_QUICK_REF_VIDEOS: usize = 16;
+pub const MAX_QUICK_REF_AUDIOS: usize = 16;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickVideoRequest {
@@ -67,11 +75,17 @@ pub struct QuickVideoRequest {
     pub preset: String, // "turbo_draft" | "spectral_fast" | "standard" | "master_vsr"
     pub audio_mode: String, // "generate" | "mute"
     #[serde(default)]
+    pub ref_mode: Option<String>, // "none" | "keyframes" | "omni"
+    #[serde(default)]
     pub first_frame_path: Option<String>,
     #[serde(default)]
     pub last_frame_path: Option<String>,
     #[serde(default)]
     pub ref_image_paths: Vec<String>,
+    #[serde(default)]
+    pub ref_video_paths: Vec<String>,
+    #[serde(default)]
+    pub ref_audio_paths: Vec<String>,
     #[serde(default)]
     pub seed: Option<i64>,
 }
@@ -177,9 +191,89 @@ fn resolve_input_path(paths: &AppPaths, path_or_rel: &str) -> AppResult<PathBuf>
     Err(AppError::msg(format!("找不到输入文件: {trimmed}")))
 }
 
+/// 将外部选择的参考图片/视频/音频落盘至 `outputs/quick/inputs/` 并按内容哈希流式去重，返回安全相对路径（零 base64）
+pub fn stage_quick_input(paths: &AppPaths, source_path: &str) -> AppResult<String> {
+    let trimmed = source_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::msg("未指定输入文件路径"));
+    }
+    // 若已是受控目录内有效相对路径，直接复用
+    if !trimmed.contains(':') && !trimmed.starts_with('/') {
+        if let Ok(existing) = paths.resolve_safe_rel_path(trimmed) {
+            if existing.is_file() {
+                return Ok(trimmed.replace('\\', "/"));
+            }
+        }
+    }
+    let src_abs = resolve_input_path(paths, trimmed)?;
+    let mut reader = fs::File::open(&src_abs)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    drop(reader);
+    let hash_hex = hex::encode(hasher.finalize());
+    let short_hash = &hash_hex[..16];
+
+    let ext = src_abs
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "bmp"
+                    | "mp4"
+                    | "mov"
+                    | "mkv"
+                    | "webm"
+                    | "avi"
+                    | "wav"
+                    | "mp3"
+                    | "flac"
+                    | "aac"
+                    | "m4a"
+                    | "ogg"
+            )
+        })
+        .unwrap_or_else(|| "png".to_string());
+
+    let inputs_dir = quick_dir(paths).join("inputs");
+    fs::create_dir_all(&inputs_dir)?;
+    let dst = inputs_dir.join(format!("in_{short_hash}.{ext}"));
+    if !dst.is_file() {
+        fs::copy(&src_abs, &dst)?;
+    }
+    paths
+        .to_rel_path(&dst)
+        .ok_or_else(|| AppError::msg("计算暂存参考素材相对路径失败"))
+}
+
+struct QuickHistoryCtx {
+    task_kind: String,
+    aspect_ratio: Option<String>,
+    ref_mode: Option<String>,
+    first_frame_rel: Option<String>,
+    last_frame_rel: Option<String>,
+    ref_image_rels: Vec<String>,
+    ref_video_rels: Vec<String>,
+    ref_audio_rels: Vec<String>,
+    upscaler: Option<String>,
+    history_source: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_quick_video(
-    app: &AppHandle,
+    app: &AppEventSink,
     paths: &AppPaths,
     media_server: &LocalMediaServer,
     supervisor: &TelaSupervisor,
@@ -187,11 +281,92 @@ pub async fn run_quick_video(
     cfg: &AppConfig,
     req: QuickVideoRequest,
 ) -> AppResult<QuickOutputItem> {
+    run_quick_video_with_source(
+        app,
+        paths,
+        media_server,
+        supervisor,
+        controller,
+        cfg,
+        req,
+        "quick_lab",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_quick_video_with_source(
+    app: &AppEventSink,
+    paths: &AppPaths,
+    media_server: &LocalMediaServer,
+    supervisor: &TelaSupervisor,
+    controller: &RenderController,
+    cfg: &AppConfig,
+    req: QuickVideoRequest,
+    history_source: &str,
+) -> AppResult<QuickOutputItem> {
     if req.prompt.trim().is_empty() {
         return Err(AppError::msg("请输入视频画面描述"));
     }
+
+    let raw_ff = req
+        .first_frame_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_lf = req
+        .last_frame_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_refs: Vec<&str> = req
+        .ref_image_paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(MAX_QUICK_REF_IMAGES)
+        .collect();
+    let raw_ref_videos: Vec<&str> = req
+        .ref_video_paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(MAX_QUICK_REF_VIDEOS)
+        .collect();
+    let raw_ref_audios: Vec<&str> = req
+        .ref_audio_paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(MAX_QUICK_REF_AUDIOS)
+        .collect();
+    let has_any_omni_ref =
+        !raw_refs.is_empty() || !raw_ref_videos.is_empty() || !raw_ref_audios.is_empty();
+
+    // 校验首尾帧与全能参考互斥逻辑：
+    // FL2VA 专精首尾帧过渡，Ref2VA 专精全能多模态参考（图片/视频/音频），二者底层权重与 LoRA 不同，不能同时生效。
+    let effective_ref_mode = match req.ref_mode.as_deref().map(str::trim) {
+        Some("none") => "none",
+        Some("keyframes") => "keyframes",
+        Some("omni") => "omni",
+        _ => {
+            if (raw_ff.is_some() || raw_lf.is_some()) && has_any_omni_ref {
+                return Err(AppError::msg(
+                    "首尾帧与全能参考为互斥模式，无法同时生效，请切换为其中一种模式后再试",
+                ));
+            }
+            if has_any_omni_ref {
+                "omni"
+            } else if raw_ff.is_some() || raw_lf.is_some() {
+                "keyframes"
+            } else {
+                "none"
+            }
+        }
+    };
+
     let inv = scan_model_inventory(paths, cfg);
-    let use_ref2va = !req.ref_image_paths.is_empty();
+    let use_ref2va = effective_ref_mode == "omni" && has_any_omni_ref;
     let model = if use_ref2va {
         inv.default_ref2va
             .clone()
@@ -228,25 +403,84 @@ pub async fn run_quick_video(
     });
     let obj = body.as_object_mut().unwrap();
 
-    if let Some(ff) = req.first_frame_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        let p = resolve_input_path(paths, ff)?;
-        obj.insert("first_frame".into(), json!(p.to_string_lossy().to_string()));
-    }
-    if let Some(lf) = req.last_frame_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        let p = resolve_input_path(paths, lf)?;
-        obj.insert("last_frame".into(), json!(p.to_string_lossy().to_string()));
-    }
-    if !req.ref_image_paths.is_empty() {
-        let mut refs = Vec::new();
-        for rp in req.ref_image_paths.iter().take(6) {
-            let p = resolve_input_path(paths, rp)?;
-            refs.push(p.to_string_lossy().to_string());
+    let mut first_frame_rel: Option<String> = None;
+    let mut last_frame_rel: Option<String> = None;
+    let mut ref_image_rels: Vec<String> = Vec::new();
+    let mut ref_video_rels: Vec<String> = Vec::new();
+    let mut ref_audio_rels: Vec<String> = Vec::new();
+
+    if effective_ref_mode == "keyframes" {
+        if let Some(ff) = raw_ff {
+            let p = resolve_input_path(paths, ff)?;
+            first_frame_rel = stage_quick_input(paths, ff).ok().or_else(|| paths.to_rel_path(&p));
+            obj.insert("first_frame".into(), json!(p.to_string_lossy().to_string()));
         }
-        obj.insert("images".into(), json!(refs));
+        if let Some(lf) = raw_lf {
+            let p = resolve_input_path(paths, lf)?;
+            last_frame_rel = stage_quick_input(paths, lf).ok().or_else(|| paths.to_rel_path(&p));
+            obj.insert("last_frame".into(), json!(p.to_string_lossy().to_string()));
+        }
+    } else if effective_ref_mode == "omni" && has_any_omni_ref {
+        if !raw_refs.is_empty() {
+            let mut refs = Vec::new();
+            for rp in raw_refs {
+                let p = resolve_input_path(paths, rp)?;
+                if let Ok(rel) = stage_quick_input(paths, rp) {
+                    ref_image_rels.push(rel);
+                } else if let Some(rel) = paths.to_rel_path(&p) {
+                    ref_image_rels.push(rel);
+                }
+                refs.push(p.to_string_lossy().to_string());
+            }
+            obj.insert("images".into(), json!(refs));
+        }
+        if !raw_ref_videos.is_empty() {
+            let mut vids = Vec::new();
+            for vp in raw_ref_videos {
+                let p = resolve_input_path(paths, vp)?;
+                if let Ok(rel) = stage_quick_input(paths, vp) {
+                    ref_video_rels.push(rel);
+                } else if let Some(rel) = paths.to_rel_path(&p) {
+                    ref_video_rels.push(rel);
+                }
+                vids.push(p.to_string_lossy().to_string());
+            }
+            obj.insert("videos".into(), json!(vids));
+        }
+        if !raw_ref_audios.is_empty() {
+            let mut auds = Vec::new();
+            for ap in raw_ref_audios {
+                let p = resolve_input_path(paths, ap)?;
+                if let Ok(rel) = stage_quick_input(paths, ap) {
+                    ref_audio_rels.push(rel);
+                } else if let Some(rel) = paths.to_rel_path(&p) {
+                    ref_audio_rels.push(rel);
+                }
+                auds.push(p.to_string_lossy().to_string());
+            }
+            obj.insert("audios".into(), json!(auds));
+        }
     }
+
+    let task_kind = if effective_ref_mode == "omni" && has_any_omni_ref {
+        if !ref_video_rels.is_empty() && !ref_image_rels.is_empty() {
+            "rv2v"
+        } else if !ref_video_rels.is_empty() {
+            "v2v"
+        } else {
+            "r2v"
+        }
+    } else if first_frame_rel.is_some() && last_frame_rel.is_some() {
+        "fl2v"
+    } else if first_frame_rel.is_some() || last_frame_rel.is_some() {
+        "i2v"
+    } else {
+        "t2v"
+    };
 
     let use_branch_lora = is_4bit_model(&model, &cfg.quant_profile);
     let mut options: Vec<String> = Vec::new();
+    let mut active_upscaler: Option<String> = None;
     match req.preset.as_str() {
         "spectral_fast" => {
             obj.insert("steps".into(), json!(14));
@@ -266,6 +500,7 @@ pub async fn run_quick_video(
         }
         "master_vsr" => {
             let valid_up = validate_upscaler_ready(&inv, "relayvsr")?;
+            active_upscaler = Some(valid_up.clone());
             obj.insert("steps".into(), json!(20));
             obj.insert("cfg".into(), json!(5.0));
             obj.insert("sampler".into(), json!("euler"));
@@ -314,13 +549,25 @@ pub async fn run_quick_video(
         Some(req.preset),
         Some(model),
         "快速创作视频",
+        QuickHistoryCtx {
+            task_kind: task_kind.into(),
+            aspect_ratio: Some(req.aspect_ratio),
+            ref_mode: Some(effective_ref_mode.into()),
+            first_frame_rel,
+            last_frame_rel,
+            ref_image_rels,
+            ref_video_rels,
+            ref_audio_rels,
+            upscaler: active_upscaler,
+            history_source: history_source.into(),
+        },
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_quick_upscale(
-    app: &AppHandle,
+    app: &AppEventSink,
     paths: &AppPaths,
     media_server: &LocalMediaServer,
     supervisor: &TelaSupervisor,
@@ -328,6 +575,32 @@ pub async fn run_quick_upscale(
     cfg: &AppConfig,
     source_path: &str,
     upscaler: &str,
+) -> AppResult<QuickOutputItem> {
+    run_quick_upscale_with_source(
+        app,
+        paths,
+        media_server,
+        supervisor,
+        controller,
+        cfg,
+        source_path,
+        upscaler,
+        "quick_lab",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_quick_upscale_with_source(
+    app: &AppEventSink,
+    paths: &AppPaths,
+    media_server: &LocalMediaServer,
+    supervisor: &TelaSupervisor,
+    controller: &RenderController,
+    cfg: &AppConfig,
+    source_path: &str,
+    upscaler: &str,
+    history_source: &str,
 ) -> AppResult<QuickOutputItem> {
     let src_abs = resolve_input_path(paths, source_path)?;
     // 先校验目标超分引擎及配套 VAE 是否完整安装，避免复制大文件或触发服务端误报 prompt 缺失
@@ -372,6 +645,18 @@ pub async fn run_quick_upscale(
         Some(format!("upscale:{up_name}")),
         Some(up_name.clone()),
         "2x 超清增强",
+        QuickHistoryCtx {
+            task_kind: "upscale".into(),
+            aspect_ratio: None,
+            ref_mode: None,
+            first_frame_rel: None,
+            last_frame_rel: None,
+            ref_image_rels: Vec::new(),
+            ref_video_rels: Vec::new(),
+            ref_audio_rels: Vec::new(),
+            upscaler: Some(up_name),
+            history_source: history_source.into(),
+        },
     )
     .await;
     if res.is_err() {
@@ -382,7 +667,7 @@ pub async fn run_quick_upscale(
 
 #[allow(clippy::too_many_arguments)]
 async fn submit_quick_video_job(
-    app: &AppHandle,
+    app: &AppEventSink,
     paths: &AppPaths,
     media_server: &LocalMediaServer,
     supervisor: &TelaSupervisor,
@@ -396,7 +681,79 @@ async fn submit_quick_video_job(
     preset: Option<String>,
     model_name: Option<String>,
     shot_title: &str,
+    hctx: QuickHistoryCtx,
 ) -> AppResult<QuickOutputItem> {
+    let submitted_at = now_ms();
+    let wall_timer = Instant::now();
+
+    let record_failure = |status_str: &str, err_msg: Option<String>, exec_path: &str| {
+        let _ = history::record_generation(
+            Some(app),
+            paths,
+            GenerationRecord {
+                id: history::new_record_id(),
+                source: hctx.history_source.clone(),
+                source_label: history::source_label_for(&hctx.history_source).into(),
+                media_kind: "video".into(),
+                task_kind: hctx.task_kind.clone(),
+                task_label: history::task_label_for(&hctx.task_kind).into(),
+                status: status_str.into(),
+                submitted_at,
+                finished_at: now_ms(),
+                duration_ms: wall_timer.elapsed().as_millis() as i64,
+                project_id: None,
+                project_title: None,
+                shot_id: None,
+                shot_title: None,
+                take_id: None,
+                quick_item_id: None,
+                prompt: prompt_label.to_string(),
+                negative_prompt: body
+                    .get("prompt_neg")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                model: model_name.clone(),
+                preset: preset.clone(),
+                aspect_ratio: hctx.aspect_ratio.clone(),
+                width: body.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
+                height: body.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
+                media_duration_sec: None,
+                fps: Some(24),
+                frames: body.get("frames").and_then(|v| v.as_u64()).map(|n| n as u32),
+                steps: body.get("steps").and_then(|v| v.as_u64()).map(|n| n as u32),
+                cfg: body.get("cfg").and_then(|v| v.as_f64()),
+                sampler: body
+                    .get("sampler")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                seed,
+                audio_mode: body
+                    .get("audio")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                upscaler: hctx.upscaler.clone(),
+                ref_mode: hctx.ref_mode.clone(),
+                first_frame_rel: hctx.first_frame_rel.clone(),
+                last_frame_rel: hctx.last_frame_rel.clone(),
+                ref_image_rels: hctx.ref_image_rels.clone(),
+                ref_video_rels: hctx.ref_video_rels.clone(),
+                ref_audio_rels: hctx.ref_audio_rels.clone(),
+                source_rel_path: source_rel_path.clone(),
+                output_rel_path: None,
+                output_abs_path: None,
+                thumb_rel_path: None,
+                file_size_bytes: None,
+                execution_path: Some(exec_path.into()),
+                error: err_msg,
+                extra_params: json!({
+                    "vramBudget": cfg.vram_budget,
+                    "quantProfile": cfg.quant_profile,
+                    "options": body.get("options").cloned().unwrap_or(Value::Null),
+                }),
+            },
+        );
+    };
+
     let (port, api_key) = supervisor.ensure_started(cfg).await?;
     let http = supervisor.http();
     let payload_bytes = serde_json::to_vec(body)?;
@@ -414,6 +771,7 @@ async fn submit_quick_video_job(
     let txt = resp.text().await.unwrap_or_default();
     if !st.is_success() {
         let friendly = extract_tela_error(&txt);
+        record_failure("failed", Some(friendly.clone()), "serve");
         let _ = app.emit(
             "tela://job-progress",
             JobProgressEvent {
@@ -478,6 +836,7 @@ async fn submit_quick_video_job(
                 .await;
             let _ = tokio::fs::remove_file(&preview_file).await;
             controller.set_active_job(None).await;
+            record_failure("cancelled", None, "serve");
             let _ = app.emit(
                 "tela://job-progress",
                 JobProgressEvent {
@@ -557,7 +916,7 @@ async fn submit_quick_video_job(
                 .send()
                 .await;
 
-            if is_ledger_gate_bug(&err_msg) {
+            if is_ledger_gate_bug(&err_msg) || is_vram_oom_error(&err_msg) {
                 use_cli_fallback = true;
                 final_wall_ms = None;
                 break;
@@ -565,6 +924,7 @@ async fn submit_quick_video_job(
 
             let friendly = translate_common_error(&err_msg);
             controller.set_active_job(None).await;
+            record_failure("failed", Some(friendly.clone()), "serve");
             let _ = app.emit(
                 "tela://job-progress",
                 JobProgressEvent {
@@ -645,6 +1005,11 @@ async fn submit_quick_video_job(
                 controller.set_active_job(None).await;
                 let msg = err.to_string();
                 let is_cancel = msg.contains("已取消");
+                record_failure(
+                    if is_cancel { "cancelled" } else { "failed" },
+                    if is_cancel { None } else { Some(msg.clone()) },
+                    "cli_fallback",
+                );
                 let _ = app.emit(
                     "tela://job-progress",
                     JobProgressEvent {
@@ -712,22 +1077,98 @@ async fn submit_quick_video_job(
     let item = push_history_item(
         paths,
         QuickOutputItem {
-            id: item_id,
+            id: item_id.clone(),
             kind: kind.to_string(),
             prompt: prompt_label.to_string(),
-            rel_path,
-            thumb_rel_path: thumb_rel,
-            source_rel_path,
+            rel_path: rel_path.clone(),
+            thumb_rel_path: thumb_rel.clone(),
+            source_rel_path: source_rel_path.clone(),
             width: probed.as_ref().map(|p| p.width),
             height: probed.as_ref().map(|p| p.height),
             duration_sec: probed.as_ref().map(|p| p.duration_sec),
-            preset,
-            model: model_name,
+            preset: preset.clone(),
+            model: model_name.clone(),
             seed,
             wall_ms: resolved_wall_ms,
             created_at: now_ms(),
         },
     )?;
+
+    let duration_ms = resolved_wall_ms
+        .map(|w| w.round().max(0.0) as i64)
+        .filter(|&d| d > 0)
+        .unwrap_or_else(|| wall_timer.elapsed().as_millis() as i64);
+    let _ = history::record_generation(
+        Some(app),
+        paths,
+        GenerationRecord {
+            id: history::new_record_id(),
+            source: hctx.history_source.clone(),
+            source_label: history::source_label_for(&hctx.history_source).into(),
+            media_kind: "video".into(),
+            task_kind: hctx.task_kind.clone(),
+            task_label: history::task_label_for(&hctx.task_kind).into(),
+            status: "succeeded".into(),
+            submitted_at,
+            finished_at: now_ms(),
+            duration_ms,
+            project_id: None,
+            project_title: None,
+            shot_id: None,
+            shot_title: None,
+            take_id: None,
+            quick_item_id: Some(item_id),
+            prompt: prompt_label.to_string(),
+            negative_prompt: body
+                .get("prompt_neg")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            model: model_name,
+            preset,
+            aspect_ratio: hctx.aspect_ratio,
+            width: probed
+                .as_ref()
+                .map(|p| p.width)
+                .or_else(|| body.get("width").and_then(|v| v.as_u64()).map(|n| n as u32)),
+            height: probed
+                .as_ref()
+                .map(|p| p.height)
+                .or_else(|| body.get("height").and_then(|v| v.as_u64()).map(|n| n as u32)),
+            media_duration_sec: probed.as_ref().map(|p| p.duration_sec),
+            fps: Some(24),
+            frames: body.get("frames").and_then(|v| v.as_u64()).map(|n| n as u32),
+            steps: body.get("steps").and_then(|v| v.as_u64()).map(|n| n as u32),
+            cfg: body.get("cfg").and_then(|v| v.as_f64()),
+            sampler: body
+                .get("sampler")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            seed,
+            audio_mode: body
+                .get("audio")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            upscaler: hctx.upscaler,
+            ref_mode: hctx.ref_mode,
+            first_frame_rel: hctx.first_frame_rel,
+            last_frame_rel: hctx.last_frame_rel,
+            ref_image_rels: hctx.ref_image_rels,
+            ref_video_rels: hctx.ref_video_rels,
+            ref_audio_rels: hctx.ref_audio_rels,
+            source_rel_path,
+            output_rel_path: Some(rel_path),
+            output_abs_path: None,
+            thumb_rel_path: thumb_rel,
+            file_size_bytes: history::file_size_of_path(&out_mp4),
+            execution_path: Some(if use_cli_fallback { "cli_fallback" } else { "serve" }.into()),
+            error: None,
+            extra_params: json!({
+                "vramBudget": cfg.vram_budget,
+                "quantProfile": cfg.quant_profile,
+                "options": body.get("options").cloned().unwrap_or(Value::Null),
+            }),
+        },
+    );
 
     let _ = app.emit(
         "tela://job-progress",
@@ -750,16 +1191,29 @@ async fn submit_quick_video_job(
 }
 
 pub async fn run_quick_image(
-    app: &AppHandle,
+    app: &AppEventSink,
     paths: &AppPaths,
     supervisor: &TelaSupervisor,
     controller: &RenderController,
     cfg: &AppConfig,
     req: QuickImageRequest,
 ) -> AppResult<QuickOutputItem> {
+    run_quick_image_with_source(app, paths, supervisor, controller, cfg, req, "quick_lab").await
+}
+
+pub async fn run_quick_image_with_source(
+    app: &AppEventSink,
+    paths: &AppPaths,
+    supervisor: &TelaSupervisor,
+    controller: &RenderController,
+    cfg: &AppConfig,
+    req: QuickImageRequest,
+    history_source: &str,
+) -> AppResult<QuickOutputItem> {
     if req.prompt.trim().is_empty() {
         return Err(AppError::msg("请输入图像描述提示词"));
     }
+    let submitted_at = now_ms();
     let inv = scan_model_inventory(paths, cfg);
     let is_edit = req.mode == "edit"
         && req
@@ -824,6 +1278,7 @@ pub async fn run_quick_image(
 
     let item_id = format!("qi_{}", &Uuid::new_v4().simple().to_string()[..10]);
     let shot_title = if is_edit { "快速创作修图" } else { "快速创作出图" };
+    let task_kind = if is_edit { "i2i" } else { "t2i" };
     let _ = app.emit(
         "tela://job-progress",
         JobProgressEvent {
@@ -845,7 +1300,7 @@ pub async fn run_quick_image(
         },
     );
 
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let payload_bytes = serde_json::to_vec(&body)?;
     let resp = match http
         .post(&endpoint)
@@ -862,6 +1317,58 @@ pub async fn run_quick_image(
                 let _ = fs::remove_file(p);
             }
             let msg = format!("连接本地推理引擎失败: {err}");
+            let _ = history::record_generation(
+                Some(app),
+                paths,
+                GenerationRecord {
+                    id: history::new_record_id(),
+                    source: history_source.into(),
+                    source_label: history::source_label_for(history_source).into(),
+                    media_kind: "image".into(),
+                    task_kind: task_kind.into(),
+                    task_label: history::task_label_for(task_kind).into(),
+                    status: "failed".into(),
+                    submitted_at,
+                    finished_at: now_ms(),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                    project_id: None,
+                    project_title: None,
+                    shot_id: None,
+                    shot_title: None,
+                    take_id: None,
+                    quick_item_id: None,
+                    prompt: req.prompt.trim().to_string(),
+                    negative_prompt: None,
+                    model: Some(selected_model),
+                    preset: Some(req.mode),
+                    aspect_ratio: Some(req.aspect_ratio),
+                    width: Some(w),
+                    height: Some(h),
+                    media_duration_sec: None,
+                    fps: None,
+                    frames: Some(1),
+                    steps: None,
+                    cfg: None,
+                    sampler: None,
+                    seed: req.seed,
+                    audio_mode: None,
+                    upscaler: None,
+                    ref_mode: if is_edit { Some("edit".into()) } else { None },
+                    first_frame_rel: None,
+                    last_frame_rel: None,
+                    ref_image_rels: Vec::new(),
+                    ref_video_rels: Vec::new(),
+                    ref_audio_rels: Vec::new(),
+                    source_rel_path: None,
+                    output_rel_path: None,
+                    output_abs_path: None,
+                    thumb_rel_path: None,
+                    file_size_bytes: None,
+                    execution_path: Some("serve".into()),
+                    error: Some(msg.clone()),
+                    extra_params: json!({ "megapixels": req.megapixels, "vramBudget": cfg.vram_budget }),
+                },
+            );
             let _ = app.emit(
                 "tela://job-progress",
                 JobProgressEvent {
@@ -888,7 +1395,8 @@ pub async fn run_quick_image(
     tokio::fs::create_dir_all(&img_dir).await?;
     let out_png = img_dir.join(format!("{item_id}.png"));
 
-    let used_model = if !st.is_success() && is_ledger_gate_bug(&txt) {
+    let used_fallback = !st.is_success() && (is_ledger_gate_bug(&txt) || is_vram_oom_error(&txt));
+    let used_model = if used_fallback {
         if let Err(err) = run_tela_cli_render(
             Some(app),
             paths,
@@ -911,6 +1419,58 @@ pub async fn run_quick_image(
             }
             let msg = err.to_string();
             let is_cancel = msg.contains("已取消");
+            let _ = history::record_generation(
+                Some(app),
+                paths,
+                GenerationRecord {
+                    id: history::new_record_id(),
+                    source: history_source.into(),
+                    source_label: history::source_label_for(history_source).into(),
+                    media_kind: "image".into(),
+                    task_kind: task_kind.into(),
+                    task_label: history::task_label_for(task_kind).into(),
+                    status: if is_cancel { "cancelled" } else { "failed" }.into(),
+                    submitted_at,
+                    finished_at: now_ms(),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                    project_id: None,
+                    project_title: None,
+                    shot_id: None,
+                    shot_title: None,
+                    take_id: None,
+                    quick_item_id: None,
+                    prompt: req.prompt.trim().to_string(),
+                    negative_prompt: None,
+                    model: Some(selected_model),
+                    preset: Some(req.mode),
+                    aspect_ratio: Some(req.aspect_ratio),
+                    width: Some(w),
+                    height: Some(h),
+                    media_duration_sec: None,
+                    fps: None,
+                    frames: Some(1),
+                    steps: None,
+                    cfg: None,
+                    sampler: None,
+                    seed: req.seed,
+                    audio_mode: None,
+                    upscaler: None,
+                    ref_mode: if is_edit { Some("edit".into()) } else { None },
+                    first_frame_rel: None,
+                    last_frame_rel: None,
+                    ref_image_rels: Vec::new(),
+                    ref_video_rels: Vec::new(),
+                    ref_audio_rels: Vec::new(),
+                    source_rel_path: None,
+                    output_rel_path: None,
+                    output_abs_path: None,
+                    thumb_rel_path: None,
+                    file_size_bytes: None,
+                    execution_path: Some("cli_fallback".into()),
+                    error: if is_cancel { None } else { Some(msg.clone()) },
+                    extra_params: json!({ "megapixels": req.megapixels, "vramBudget": cfg.vram_budget }),
+                },
+            );
             let _ = app.emit(
                 "tela://job-progress",
                 JobProgressEvent {
@@ -935,6 +1495,58 @@ pub async fn run_quick_image(
             let _ = fs::remove_file(p);
         }
         let friendly = extract_tela_error(&txt);
+        let _ = history::record_generation(
+            Some(app),
+            paths,
+            GenerationRecord {
+                id: history::new_record_id(),
+                source: history_source.into(),
+                source_label: history::source_label_for(history_source).into(),
+                media_kind: "image".into(),
+                task_kind: task_kind.into(),
+                task_label: history::task_label_for(task_kind).into(),
+                status: "failed".into(),
+                submitted_at,
+                finished_at: now_ms(),
+                duration_ms: started.elapsed().as_millis() as i64,
+                project_id: None,
+                project_title: None,
+                shot_id: None,
+                shot_title: None,
+                take_id: None,
+                quick_item_id: None,
+                prompt: req.prompt.trim().to_string(),
+                negative_prompt: None,
+                model: Some(selected_model),
+                preset: Some(req.mode),
+                aspect_ratio: Some(req.aspect_ratio),
+                width: Some(w),
+                height: Some(h),
+                media_duration_sec: None,
+                fps: None,
+                frames: Some(1),
+                steps: None,
+                cfg: None,
+                sampler: None,
+                seed: req.seed,
+                audio_mode: None,
+                upscaler: None,
+                ref_mode: if is_edit { Some("edit".into()) } else { None },
+                first_frame_rel: None,
+                last_frame_rel: None,
+                ref_image_rels: Vec::new(),
+                ref_video_rels: Vec::new(),
+                ref_audio_rels: Vec::new(),
+                source_rel_path: None,
+                output_rel_path: None,
+                output_abs_path: None,
+                thumb_rel_path: None,
+                file_size_bytes: None,
+                execution_path: Some("serve".into()),
+                error: Some(friendly.clone()),
+                extra_params: json!({ "megapixels": req.megapixels, "vramBudget": cfg.vram_budget }),
+            },
+        );
         let _ = app.emit(
             "tela://job-progress",
             JobProgressEvent {
@@ -961,6 +1573,7 @@ pub async fn run_quick_image(
         let used_model = val
             .get("model")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .or_else(|| Some(selected_model.clone()));
 
@@ -994,19 +1607,77 @@ pub async fn run_quick_image(
             id: item_id.clone(),
             kind: "image".into(),
             prompt: req.prompt.trim().to_string(),
-            rel_path,
+            rel_path: rel_path.clone(),
             thumb_rel_path: None,
-            source_rel_path,
+            source_rel_path: source_rel_path.clone(),
             width: Some(w),
             height: Some(h),
             duration_sec: None,
-            preset: Some(req.mode),
-            model: used_model,
+            preset: Some(req.mode.clone()),
+            model: used_model.clone(),
             seed: req.seed,
             wall_ms: Some(wall_ms),
             created_at: now_ms(),
         },
     )?;
+
+    let _ = history::record_generation(
+        Some(app),
+        paths,
+        GenerationRecord {
+            id: history::new_record_id(),
+            source: history_source.into(),
+            source_label: history::source_label_for(history_source).into(),
+            media_kind: "image".into(),
+            task_kind: task_kind.into(),
+            task_label: history::task_label_for(task_kind).into(),
+            status: "succeeded".into(),
+            submitted_at,
+            finished_at: now_ms(),
+            duration_ms: wall_ms.round().max(0.0) as i64,
+            project_id: None,
+            project_title: None,
+            shot_id: None,
+            shot_title: None,
+            take_id: None,
+            quick_item_id: Some(item_id.clone()),
+            prompt: req.prompt.trim().to_string(),
+            negative_prompt: None,
+            model: used_model,
+            preset: Some(req.mode),
+            aspect_ratio: Some(req.aspect_ratio),
+            width: Some(w),
+            height: Some(h),
+            media_duration_sec: None,
+            fps: None,
+            frames: Some(1),
+            steps: None,
+            cfg: None,
+            sampler: None,
+            seed: req.seed,
+            audio_mode: None,
+            upscaler: None,
+            ref_mode: if is_edit { Some("edit".into()) } else { None },
+            first_frame_rel: None,
+            last_frame_rel: None,
+            ref_image_rels: Vec::new(),
+            ref_video_rels: Vec::new(),
+            ref_audio_rels: Vec::new(),
+            source_rel_path,
+            output_rel_path: Some(rel_path),
+            output_abs_path: None,
+            thumb_rel_path: None,
+            file_size_bytes: history::file_size_of_path(&out_png),
+            execution_path: Some(if used_fallback { "cli_fallback" } else { "serve" }.into()),
+            error: None,
+            extra_params: json!({
+                "megapixels": req.megapixels,
+                "snapback": req.snapback,
+                "vramBudget": cfg.vram_budget,
+                "quantProfile": cfg.quant_profile,
+            }),
+        },
+    );
 
     let _ = app.emit(
         "tela://job-progress",

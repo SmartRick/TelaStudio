@@ -14,14 +14,17 @@ import {
   IconPhoto,
   IconPlayerStop,
   IconRefresh,
+  IconSearch,
   IconSparkles,
   IconTrash,
   IconVideo,
+  IconWand,
   IconX
 } from '@tabler/icons-react'
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/primitives'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/controls'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/popover'
@@ -40,7 +43,7 @@ import { useStudioStore } from '@/stores/useStudioStore'
 import type { ModelFileSpec, ModelsStorageSummary } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
-type PackFilter = 'all' | 'core' | 'turbo' | 'upscale' | 'image' | 'installed'
+type PackFilter = 'all' | 'core' | 'image' | 'turbo' | 'upscale' | 'editing' | 'installed'
 
 export const ModelCenterView: React.FC = () => {
   const doctor = useStudioStore((s) => s.doctor)
@@ -52,10 +55,13 @@ export const ModelCenterView: React.FC = () => {
   const refreshDoctor = useStudioStore((s) => s.refreshDoctor)
   const refreshModels = useStudioStore((s) => s.refreshModels)
   const downloadPack = useStudioStore((s) => s.downloadPack)
+  const downloadPackFile = useStudioStore((s) => s.downloadPackFile)
   const cancelDownload = useStudioStore((s) => s.cancelDownload)
   const pushToast = useStudioStore((s) => s.pushToast)
 
   const [filter, setFilter] = useState<PackFilter>('all')
+  const [search, setSearch] = useState('')
+  const [onlyMissing, setOnlyMissing] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [storage, setStorage] = useState<ModelsStorageSummary | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ModelFileSpec | null>(null)
@@ -116,20 +122,44 @@ export const ModelCenterView: React.FC = () => {
   const vramGb = doctor ? (doctor.vramTotalMb / 1024).toFixed(1) : '--'
   const ramGb = doctor ? (doctor.ramTotalMb / 1024).toFixed(0) : '--'
 
+  const categoryCounts = useMemo(() => {
+    const map: Record<string, number> = {}
+    for (const p of modelPacks) {
+      map[p.category] = (map[p.category] || 0) + 1
+    }
+    return map
+  }, [modelPacks])
+
   const filteredPacks = useMemo(() => {
-    if (filter === 'all') return modelPacks
     if (filter === 'installed') return []
-    return modelPacks.filter((p) => p.category === filter)
-  }, [modelPacks, filter])
+    const kw = search.trim().toLowerCase()
+    return modelPacks.filter((p) => {
+      if (filter !== 'all' && p.category !== filter) return false
+      if (onlyMissing && p.installed) return false
+      if (kw) {
+        const hitPack =
+          p.title.toLowerCase().includes(kw) ||
+          p.subtitle.toLowerCase().includes(kw) ||
+          p.badge.toLowerCase().includes(kw) ||
+          p.files.some(
+            (f) => f.label.toLowerCase().includes(kw) || f.destRel.toLowerCase().includes(kw)
+          )
+        if (!hitPack) return false
+      }
+      return true
+    })
+  }, [modelPacks, filter, onlyMissing, search])
 
   const readinessItems = useMemo(() => {
     const inv = doctor?.inventory
     return [
-      { label: '视频主模型', ok: Boolean(inv?.hasRef2va || inv?.hasFl2va) },
+      { label: '视频主模型', ok: Boolean(inv?.hasRef2va || inv?.hasFl2va || inv?.hasFasth3) },
       { label: '文本编码器', ok: Boolean(inv?.hasTextEncoder) },
       { label: '音视频解码', ok: Boolean(inv?.hasVideoVae && inv?.hasAudioVae) },
-      { label: '极速加速包', ok: Boolean(inv?.defaultRef2vaTurbo || inv?.defaultFl2vaTurbo) },
-      { label: '2x 超清增强', ok: Boolean(inv?.hasRelayvsr || inv?.hasSeedvr2) }
+      { label: '极速加速', ok: Boolean(inv?.defaultRef2vaTurbo || inv?.defaultFl2vaTurbo || inv?.hasPih3) },
+      { label: '静帧 / 修图', ok: Boolean(inv?.hasIdeogram || inv?.hasH3Image || inv?.hasImageVae) },
+      { label: '高清放大', ok: Boolean(inv?.hasRelayvsr || inv?.hasRelayvsrX4 || inv?.hasSeedvr2) },
+      { label: '编辑控图', ok: Boolean(inv?.hasViggleRemake || inv?.hasControlnet) }
     ]
   }, [doctor])
 
@@ -141,7 +171,8 @@ export const ModelCenterView: React.FC = () => {
       { key: 'te', title: '文本编码器', folder: 'text_encoders', items: inv.textEncoders },
       { key: 'vae', title: '音视频与图像解码器', folder: 'vae', items: inv.vaes },
       { key: 'lora', title: '加速与风格 LoRA', folder: 'loras', items: inv.loras },
-      { key: 'up', title: '超清放大模型', folder: 'upscale_models', items: inv.upscalers },
+      { key: 'up', title: '超清与潜空间放大模型', folder: 'upscale_models', items: inv.upscalers },
+      { key: 'patch', title: '控图补丁 (ControlNet)', folder: 'model_patches', items: inv.modelPatches || [] },
       { key: 'rm', title: '角色固定卡 (RefMod)', folder: 'refmods', items: inv.refmods }
     ]
   }, [doctor])
@@ -150,10 +181,11 @@ export const ModelCenterView: React.FC = () => {
 
   const filterTabs: Array<{ key: PackFilter; label: string; icon: React.ReactNode; count?: number }> = [
     { key: 'all', label: '全部方案', icon: <IconBox className="size-4" />, count: modelPacks.length },
-    { key: 'core', label: '核心视频', icon: <IconVideo className="size-4" /> },
-    { key: 'turbo', label: '极速加速', icon: <IconBolt className="size-4" /> },
-    { key: 'upscale', label: '2x 超清', icon: <IconSparkles className="size-4" /> },
-    { key: 'image', label: '静帧生图', icon: <IconPhoto className="size-4" /> },
+    { key: 'core', label: '核心视频', icon: <IconVideo className="size-4" />, count: categoryCounts.core || 0 },
+    { key: 'image', label: '静帧修图', icon: <IconPhoto className="size-4" />, count: categoryCounts.image || 0 },
+    { key: 'turbo', label: '加速蒸馏', icon: <IconBolt className="size-4" />, count: categoryCounts.turbo || 0 },
+    { key: 'upscale', label: '高清放大', icon: <IconSparkles className="size-4" />, count: categoryCounts.upscale || 0 },
+    { key: 'editing', label: '编辑控图', icon: <IconWand className="size-4" />, count: categoryCounts.editing || 0 },
     { key: 'installed', label: '已就绪权重', icon: <IconDatabase className="size-4" />, count: totalInventoryCount }
   ]
 
@@ -165,7 +197,7 @@ export const ModelCenterView: React.FC = () => {
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-foreground">模型中心</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              按显卡自动推荐权重方案，支持国内高速断点续传与 ComfyUI 零复制复用
+              覆盖 TELA 全部生态模型组，支持整组一键补齐、单文件按需下载与外部目录零复制复用
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -190,7 +222,7 @@ export const ModelCenterView: React.FC = () => {
                 size="pill"
                 onClick={() => void telaApi.openLocalPath(paths.modelsDir)}
               >
-                <IconFolderOpen />
+                <IconFolderOpen data-icon="inline-start" />
                 打开模型目录
               </Button>
             )}
@@ -200,7 +232,7 @@ export const ModelCenterView: React.FC = () => {
               disabled={refreshing}
               onClick={() => void handleRefreshAll()}
             >
-              <IconRefresh className={cn(refreshing && 'animate-spin')} />
+              <IconRefresh data-icon="inline-start" className={cn(refreshing && 'animate-spin')} />
               刷新扫描
             </Button>
           </div>
@@ -251,7 +283,7 @@ export const ModelCenterView: React.FC = () => {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-[14.5px] font-semibold text-foreground">
                   <IconDatabase className="size-4.5 text-[var(--studio-accent)]" />
-                  核心权重状态
+                  生态能力就绪
                 </div>
                 <span className="font-mono text-xs tabular-nums text-muted-foreground">
                   本地 {formatBytes(storage?.localBytes || 0)}
@@ -262,7 +294,7 @@ export const ModelCenterView: React.FC = () => {
                   <span
                     key={it.label}
                     className={cn(
-                      'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium',
+                      'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium',
                       it.ok
                         ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                         : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)] text-muted-foreground'
@@ -320,7 +352,11 @@ export const ModelCenterView: React.FC = () => {
                   <span>搭配像素图图统一管模型</span>
                   <IconArrowUpRight className="size-3.5 shrink-0" />
                 </button>
-                <Button size="sm" variant={config?.comfyuiModelsDir ? 'secondary' : 'default'} onClick={() => void handleLinkComfyModels()}>
+                <Button
+                  size="sm"
+                  variant={config?.comfyuiModelsDir ? 'secondary' : 'default'}
+                  onClick={() => void handleLinkComfyModels()}
+                >
                   {config?.comfyuiModelsDir ? '更换目录' : '关联目录'}
                 </Button>
               </div>
@@ -340,7 +376,7 @@ export const ModelCenterView: React.FC = () => {
           </div>
         )}
 
-        {/* 分类导航胶囊 */}
+        {/* 分类导航胶囊 + 检索工具条 */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--studio-border)] pb-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {filterTabs.map((t) => {
@@ -351,7 +387,7 @@ export const ModelCenterView: React.FC = () => {
                   type="button"
                   onClick={() => setFilter(t.key)}
                   className={cn(
-                    'inline-flex h-9 items-center gap-2 rounded-full px-3.5 text-[13.5px] font-medium transition cursor-pointer',
+                    'inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition cursor-pointer',
                     active
                       ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)] shadow-xs'
                       : 'bg-[var(--studio-surface)] border border-[var(--studio-border)] text-muted-foreground hover:text-foreground'
@@ -373,6 +409,41 @@ export const ModelCenterView: React.FC = () => {
               )
             })}
           </div>
+
+          {filter !== 'installed' && (
+            <div className="flex items-center gap-2">
+              <div className="relative w-52">
+                <IconSearch className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="搜索模型名或用途…"
+                  className="h-9 rounded-full pl-9 pr-8 text-xs"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                  >
+                    <IconX className="size-3.5" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setOnlyMissing((v) => !v)}
+                className={cn(
+                  'h-9 rounded-full border px-3 text-xs font-medium transition cursor-pointer',
+                  onlyMissing
+                    ? 'border-[var(--studio-accent)] bg-blue-500/10 text-[var(--studio-accent)]'
+                    : 'border-[var(--studio-border)] bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                )}
+              >
+                仅看未安装
+              </button>
+            </div>
+          )}
         </div>
 
         {/* 视图 A：已就绪权重总表 */}
@@ -412,6 +483,22 @@ export const ModelCenterView: React.FC = () => {
               </Card>
             ))}
           </div>
+        ) : filteredPacks.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-[var(--studio-border)] bg-[var(--studio-surface)]/60 py-14 text-center">
+            <IconBox className="size-8 text-muted-foreground/60" />
+            <div className="text-sm font-medium text-foreground">没有符合筛选条件的模型方案</div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setSearch('')
+                setOnlyMissing(false)
+                setFilter('all')
+              }}
+            >
+              重置筛选
+            </Button>
+          </div>
         ) : (
           /* 视图 B：模型方案卡片 */
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -423,6 +510,8 @@ export const ModelCenterView: React.FC = () => {
                   ? Math.min(100, Math.round((dl.downloadedBytes / dl.totalBytes) * 100))
                   : 0
               const installedCount = pack.files.filter((f) => f.installed).length
+              const missingBytes = Math.max(0, pack.totalBytes - pack.installedBytes)
+              const hasFastMirror = pack.files.some((f) => Boolean(f.modelscopeUrl))
 
               return (
                 <Card
@@ -436,6 +525,7 @@ export const ModelCenterView: React.FC = () => {
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex flex-wrap items-center gap-2">
                         <CardTitle className="text-[16px]">{pack.title}</CardTitle>
+                        <Badge variant="secondary">{pack.badge}</Badge>
                         {pack.recommended && <Badge variant="accent">本机推荐</Badge>}
                         {pack.installed && (
                           <Badge variant="success">
@@ -455,76 +545,107 @@ export const ModelCenterView: React.FC = () => {
 
                   <CardContent className="flex flex-col gap-2">
                     <div className="flex flex-col divide-y divide-[var(--studio-border)]/70 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 overflow-hidden">
-                      {pack.files.map((f) => (
-                        <div
-                          key={f.id}
-                          className="group flex items-center justify-between gap-2 px-3.5 py-2.5 text-[13px] hover:bg-[var(--studio-surface-2)]/70 transition-colors"
-                        >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <span
-                              className={cn(
-                                'size-2 shrink-0 rounded-full',
-                                f.installed ? 'bg-emerald-500' : 'bg-muted-foreground/35'
-                              )}
-                            />
-                            <span
-                              className={cn(
-                                'truncate font-medium',
-                                f.installed ? 'text-foreground' : 'text-muted-foreground'
-                              )}
-                            >
-                              {f.label}
-                            </span>
-                            {f.installed && f.isExternal && (
-                              <span className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                                复用外部
+                      {pack.files.map((f) => {
+                        const isThisFileDownloading = isDownloading && dl?.fileId === f.id
+                        return (
+                          <div
+                            key={f.id}
+                            className="group flex items-center justify-between gap-2 px-3.5 py-2.5 text-[13px] hover:bg-[var(--studio-surface-2)]/70 transition-colors"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span
+                                className={cn(
+                                  'size-2 shrink-0 rounded-full',
+                                  f.installed
+                                    ? 'bg-emerald-500'
+                                    : isThisFileDownloading
+                                      ? 'bg-[var(--studio-accent)] animate-pulse'
+                                      : 'bg-muted-foreground/35'
+                                )}
+                              />
+                              <span
+                                className={cn(
+                                  'truncate font-medium',
+                                  f.installed ? 'text-foreground' : 'text-muted-foreground'
+                                )}
+                                title={f.destRel}
+                              >
+                                {f.label}
                               </span>
-                            )}
-                          </div>
+                              {f.installed && f.isExternal && (
+                                <span className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                                  复用外部
+                                </span>
+                              )}
+                            </div>
 
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                              {formatBytes(f.bytes)}
-                            </span>
-                            {f.installed && f.installedLocation && (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <button
-                                    type="button"
-                                    onClick={() => void telaApi.revealLocalPath(f.installedLocation!).catch(() => {})}
-                                    className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-[var(--studio-surface)] hover:text-foreground group-hover:opacity-100 cursor-pointer"
-                                  >
-                                    <IconFolderOpen className="size-3.5" />
-                                  </button>
-                                </TooltipTrigger>
-                                <TooltipContent>在文件夹中定位</TooltipContent>
-                              </Tooltip>
-                            )}
-                            {f.installed && !f.isExternal && (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <button
-                                    type="button"
-                                    onClick={() => setDeleteTarget(f)}
-                                    className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-rose-500/15 hover:text-rose-500 group-hover:opacity-100 cursor-pointer"
-                                  >
-                                    <IconTrash className="size-3.5" />
-                                  </button>
-                                </TooltipTrigger>
-                                <TooltipContent>删除本地权重释放磁盘</TooltipContent>
-                              </Tooltip>
-                            )}
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                                {formatBytes(f.bytes)}
+                              </span>
+                              {!f.installed && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(isDownloading)}
+                                      onClick={() => void downloadPackFile(pack.id, f.id)}
+                                      className={cn(
+                                        'flex size-6.5 items-center justify-center rounded-md text-muted-foreground transition cursor-pointer',
+                                        isDownloading
+                                          ? 'opacity-35 cursor-not-allowed'
+                                          : 'hover:bg-[var(--studio-surface)] hover:text-[var(--studio-accent)]'
+                                      )}
+                                    >
+                                      <IconDownload className="size-3.5" />
+                                    </button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>单独下载此文件</TooltipContent>
+                                </Tooltip>
+                              )}
+                              {f.installed && f.installedLocation && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <button
+                                      type="button"
+                                      onClick={() => void telaApi.revealLocalPath(f.installedLocation!).catch(() => {})}
+                                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-[var(--studio-surface)] hover:text-foreground group-hover:opacity-100 cursor-pointer"
+                                    >
+                                      <IconFolderOpen className="size-3.5" />
+                                    </button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>在文件夹中定位</TooltipContent>
+                                </Tooltip>
+                              )}
+                              {f.installed && !f.isExternal && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDeleteTarget(f)}
+                                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-rose-500/15 hover:text-rose-500 group-hover:opacity-100 cursor-pointer"
+                                    >
+                                      <IconTrash className="size-3.5" />
+                                    </button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>删除本地权重释放磁盘</TooltipContent>
+                                </Tooltip>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        )
+                      })}
                     </div>
                   </CardContent>
 
                   <CardFooter className="flex-col items-stretch gap-2.5 pt-2">
                     {isDownloading ? (
                       <div className="flex flex-col gap-2">
-                        <div className="flex items-center justify-between text-[13px]">
-                          <span className="truncate font-medium text-foreground">{dl.message}</span>
+                        <div className="flex items-center justify-between gap-2 text-[13px]">
+                          <span className="truncate font-medium text-foreground">
+                            {dl.totalFiles > 1 ? `[${dl.fileIndex}/${dl.totalFiles}] ` : ''}
+                            {dl.message}
+                          </span>
                           <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
                             {dl.status === 'verifying'
                               ? 'SHA256 校验中…'
@@ -534,19 +655,25 @@ export const ModelCenterView: React.FC = () => {
                         <Progress value={Math.max(4, pct)} />
                         <div className="flex justify-end">
                           <Button variant="ghost" size="sm" onClick={() => void cancelDownload(pack.id)}>
-                            <IconPlayerStop className="text-rose-500" />
+                            <IconPlayerStop data-icon="inline-start" className="text-rose-500" />
                             暂停下载（保留断点）
                           </Button>
                         </div>
                       </div>
                     ) : (
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-3 text-xs text-muted-foreground tabular-nums">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
                           <span>最低显存 {pack.minVramGb} GB</span>
                           <span>·</span>
                           <span>
                             就绪 {installedCount}/{pack.files.length}
                           </span>
+                          {hasFastMirror && (
+                            <>
+                              <span>·</span>
+                              <span className="text-emerald-600 dark:text-emerald-400">支持国内直连</span>
+                            </>
+                          )}
                         </div>
                         {pack.installed ? (
                           <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
@@ -555,8 +682,10 @@ export const ModelCenterView: React.FC = () => {
                           </span>
                         ) : (
                           <Button size="pill" onClick={() => void downloadPack(pack.id)}>
-                            <IconDownload />
-                            {pack.installedBytes > 0 ? '补齐缺失文件' : '一键下载'}
+                            <IconDownload data-icon="inline-start" />
+                            {pack.installedBytes > 0
+                              ? `补齐缺失 (${formatBytes(missingBytes)})`
+                              : '一键下载'}
                           </Button>
                         )}
                       </div>

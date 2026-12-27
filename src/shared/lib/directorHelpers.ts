@@ -19,6 +19,9 @@ export const ASPECT_RATIO_OPTIONS: Array<{ value: string; label: string; ratio: 
   { value: '4:3', label: '4:3 标准画幅', ratio: [4, 3] },
   { value: '3:4', label: '3:4 竖版画幅', ratio: [3, 4] },
   { value: '3:2', label: '3:2 经典胶片', ratio: [3, 2] },
+  { value: '2:3', label: '2:3 竖版海报', ratio: [2, 3] },
+  { value: '4:5', label: '4:5 社媒竖图', ratio: [4, 5] },
+  { value: '5:4', label: '5:4 经典画幅', ratio: [5, 4] },
   { value: '21:9', label: '21:9 超宽银幕', ratio: [21, 9] },
   { value: 'custom', label: '自定义宽高', ratio: null }
 ]

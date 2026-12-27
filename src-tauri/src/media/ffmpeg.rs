@@ -57,7 +57,10 @@ pub struct DetectShotsResponse {
 
 pub async fn probe_video(paths: &AppPaths, file_path: &Path) -> AppResult<ProbedVideoInfo> {
     if !paths.ffprobe_bin.exists() {
-        return Err(AppError::msg("未找到 ffprobe.exe，请检查 runtime/ffmpeg 目录"));
+        return Err(AppError::msg(format!(
+            "未找到 ffprobe，请检查路径：{}",
+            paths.ffprobe_bin.display()
+        )));
     }
     let out = silent_cmd(&paths.ffprobe_bin)
         .args([

@@ -36,18 +36,34 @@ pub struct ModelInventory {
     pub vaes: Vec<String>,
     pub loras: Vec<String>,
     pub upscalers: Vec<String>,
+    #[serde(default)]
+    pub model_patches: Vec<String>,
     pub refmods: Vec<String>,
     pub has_ref2va: bool,
     pub has_fl2va: bool,
     pub has_h3_image: bool,
     pub has_ideogram: bool,
+    #[serde(default)]
+    pub has_viggle_remake: bool,
+    #[serde(default)]
+    pub has_fasth3: bool,
+    #[serde(default)]
+    pub has_controlnet: bool,
+    #[serde(default)]
+    pub has_pih3: bool,
     pub has_text_encoder: bool,
     pub has_video_vae: bool,
     pub has_audio_vae: bool,
     pub has_image_vae: bool,
     pub has_preview_tae: bool,
     pub has_relayvsr: bool,
+    #[serde(default)]
+    pub has_relayvsr_x4: bool,
     pub has_seedvr2: bool,
+    #[serde(default)]
+    pub has_seedvr2_3b: bool,
+    #[serde(default)]
+    pub has_seedvr2_7b: bool,
     pub default_ref2va: Option<String>,
     pub default_fl2va: Option<String>,
     pub default_ref2va_turbo: Option<String>,
@@ -108,7 +124,7 @@ pub async fn run_doctor(paths: &AppPaths, cfg: &AppConfig) -> AppResult<DoctorRe
                 vram_budget: "auto".to_string(),
                 quant_profile: "w4a8".to_string(),
                 recommended_pack_id: "video_core_int4".to_string(),
-                summary: "请检查 runtime/tela/bin/tela.exe 是否完整。".to_string(),
+                summary: format!("请检查引擎可执行文件是否完整：{}", tela_bin.display()),
                 warnings: vec!["缺少 TELA 推理引擎二进制文件".to_string()],
                 supported: false,
             },
@@ -355,6 +371,7 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
     let vaes = collect_safetensors(&roots, &["vae", "vae_approx"]);
     let loras = collect_safetensors(&roots, &["loras"]);
     let upscalers = collect_safetensors(&roots, &["upscale_models", "latent_upscale_models"]);
+    let model_patches = collect_safetensors(&roots, &["model_patches"]);
     let refmods = collect_safetensors(&roots, &["refmods"]);
 
     // TELA 搜索超分器时会同时查找 diffusion_models/ 与 upscale_models/
@@ -374,6 +391,19 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
     let has_ideogram = diffusion_models
         .iter()
         .any(|m| m.to_lowercase().contains("ideogram_4.6") || m.to_lowercase().contains("ideogram-4.6"));
+    let has_viggle_remake = diffusion_models
+        .iter()
+        .any(|m| m.to_lowercase().contains("viggle_remake") || m.to_lowercase().contains("viggle-remake"));
+    let has_fasth3 = diffusion_models
+        .iter()
+        .any(|m| m.to_lowercase().contains("fasth3"));
+    let has_controlnet = model_patches
+        .iter()
+        .any(|m| m.to_lowercase().contains("controlnet"));
+    let has_pih3 = loras
+        .iter()
+        .chain(diffusion_models.iter())
+        .any(|m| m.to_lowercase().contains("pi_h3"));
 
     let has_text_encoder = text_encoders
         .iter()
@@ -394,30 +424,43 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         .iter()
         .any(|m| m.to_lowercase().contains("taeh3"));
 
-    // RelayVSR 需要 DiT 主权重（非 vae/flash）+ 配套 Flash VAE，与 TELA C++ resolve_alias/resolve_vae_path 完全对齐
-    let has_relayvsr_dit = upscale_candidates.iter().any(|m| {
+    // RelayVSR x2 / x4 分别需要对应的主权重与配套 Flash VAE，与 TELA C++ resolve_alias/resolve_vae_path 完全对齐
+    let has_relayvsr_x2_dit = upscale_candidates.iter().any(|m| {
         let low = m.to_ascii_lowercase();
-        low.contains("relayvsr") && !low.contains("vae") && !low.contains("flash")
+        low.contains("relayvsr") && !low.contains("vae") && !low.contains("flash") && !low.contains("x4")
     });
-    let has_relayvsr_vae = vaes.iter().any(|m| {
+    let has_relayvsr_x2_vae = vaes.iter().any(|m| {
         let low = m.to_ascii_lowercase();
-        low.contains("relayvsr") && (low.contains("flash") || low.contains("vae"))
+        low.contains("relayvsr") && (low.contains("flash") || low.contains("vae")) && !low.contains("x4")
     });
-    let has_relayvsr = has_relayvsr_dit && has_relayvsr_vae;
+    let has_relayvsr = has_relayvsr_x2_dit && has_relayvsr_x2_vae;
+
+    let has_relayvsr_x4_dit = upscale_candidates.iter().any(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("relayvsr") && low.contains("x4") && !low.contains("vae") && !low.contains("flash")
+    });
+    let has_relayvsr_x4_vae = vaes.iter().any(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("relayvsr") && low.contains("x4") && (low.contains("flash") || low.contains("vae"))
+    });
+    let has_relayvsr_x4 = has_relayvsr_x4_dit && has_relayvsr_x4_vae;
 
     // SeedVR2 需要 TELA 兼容格式（INT8/FP16/BF16，排除 TELA 拒收的 FP8）+ 配套 EMA VAE
-    let has_seedvr2_dit = upscale_candidates.iter().any(|m| {
-        let low = m.to_ascii_lowercase();
-        low.contains("seedvr2")
-            && !low.contains("vae")
-            && !low.contains("fp8")
-            && (low.contains("3b") || low.contains("7b"))
-    });
     let has_seedvr2_vae = vaes.iter().any(|m| {
         let low = m.to_ascii_lowercase();
         low.contains("seedvr2_ema_vae") || (low.contains("seedvr2") && low.contains("vae")) || low.starts_with("ema_vae")
     });
-    let has_seedvr2 = has_seedvr2_dit && has_seedvr2_vae;
+    let has_seedvr2_3b_dit = upscale_candidates.iter().any(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("seedvr2") && !low.contains("vae") && !low.contains("fp8") && low.contains("3b")
+    });
+    let has_seedvr2_7b_dit = upscale_candidates.iter().any(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("seedvr2") && !low.contains("vae") && !low.contains("fp8") && low.contains("7b")
+    });
+    let has_seedvr2_3b = has_seedvr2_3b_dit && has_seedvr2_vae;
+    let has_seedvr2_7b = has_seedvr2_7b_dit && has_seedvr2_vae;
+    let has_seedvr2 = has_seedvr2_3b || has_seedvr2_7b;
 
     let default_ref2va_turbo = pick_best(
         &loras,
@@ -454,18 +497,26 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         vaes,
         loras,
         upscalers,
+        model_patches,
         refmods,
         has_ref2va: default_ref2va.is_some(),
         has_fl2va: default_fl2va.is_some(),
         has_h3_image,
         has_ideogram,
+        has_viggle_remake,
+        has_fasth3,
+        has_controlnet,
+        has_pih3,
         has_text_encoder,
         has_video_vae: has_video_vae_any,
         has_audio_vae,
         has_image_vae,
         has_preview_tae,
         has_relayvsr,
+        has_relayvsr_x4,
         has_seedvr2,
+        has_seedvr2_3b,
+        has_seedvr2_7b,
         default_ref2va,
         default_fl2va,
         default_ref2va_turbo,
@@ -548,9 +599,18 @@ pub fn validate_upscaler_ready(inv: &ModelInventory, upscaler: &str) -> AppResul
     }
 
     if base.starts_with("relayvsr") {
+        let is_x4 = base.contains("x4");
+        if is_x4 {
+            if !inv.has_relayvsr_x4 {
+                return Err(AppError::msg(
+                    "未检测到完整的 RelayVSR 4x 超清模型（需同时安装 x4 主权重与 x4 Flash VAE），请前往「模型中心」下载「RelayVSR 4x 极速超清增强包」后再试。",
+                ));
+            }
+            return Ok(spec.to_string());
+        }
         if !inv.has_relayvsr {
             return Err(AppError::msg(
-                "未检测到完整的 RelayVSR 2x 超清模型（需同时安装主权重与 Flash VAE），请前往「模型中心」一键下载「2x 极速超清增强包（RelayVSR）」后再试。",
+                "未检测到完整的 RelayVSR 2x 超清模型（需同时安装主权重与 Flash VAE），请前往「模型中心」一键下载「RelayVSR 2x 极速超清增强包」后再试。",
             ));
         }
         return Ok(spec.to_string());
@@ -570,18 +630,18 @@ pub fn validate_upscaler_ready(inv: &ModelInventory, upscaler: &str) -> AppResul
                     && if is_7b { low.contains("7b") } else { low.contains("3b") }
             });
         if !inv.has_seedvr2 || !has_matching_dit {
-            let fallback_hint = if inv.has_relayvsr {
-                "当前已就绪「RelayVSR 2x」，建议切换为 RelayVSR 2x 执行极速放大；"
+            let pack_name = if is_7b {
+                "SeedVR2 7B Sharp 旗舰细节超清包（INT8）"
             } else {
-                "建议前往「模型中心」安装「2x 极速超清增强包（RelayVSR）」；"
+                "SeedVR2 3B 质感超清增强包（INT8）"
             };
-            let target_file = if is_7b {
-                "seedvr2_7b_sharp_fp16.safetensors"
+            let fallback_hint = if inv.has_relayvsr {
+                "当前已就绪「RelayVSR 2x」，可直接切换为 RelayVSR 2x，或"
             } else {
-                "seedvr2_3b_int8_convrot.safetensors（或 seedvr2_ema_3b_fp16.safetensors）"
+                "请"
             };
             return Err(AppError::msg(format!(
-                "未检测到 TELA 兼容的 SeedVR2 超分权重或配套 EMA VAE。{fallback_hint}如需使用 SeedVR2，请将 INT8/FP16 格式的 {target_file} 放入 upscale_models/，并将 seedvr2_ema_vae_fp16.safetensors 放入 vae/（不支持 FP8/GGUF）。"
+                "未检测到 TELA 兼容的 SeedVR2 超分权重或配套 EMA VAE（不支持 FP8/GGUF）。{fallback_hint}前往「模型中心 → 高清放大」一键下载「{pack_name}」。"
             )));
         }
         return Ok(spec.to_string());
@@ -630,18 +690,26 @@ mod tests {
             vaes: vec![],
             loras: vec![],
             upscalers: vec![],
+            model_patches: vec![],
             refmods: vec![],
             has_ref2va: false,
             has_fl2va: false,
             has_h3_image: false,
             has_ideogram: false,
+            has_viggle_remake: false,
+            has_fasth3: false,
+            has_controlnet: false,
+            has_pih3: false,
             has_text_encoder: false,
             has_video_vae: false,
             has_audio_vae: false,
             has_image_vae: false,
             has_preview_tae: false,
             has_relayvsr: false,
+            has_relayvsr_x4: false,
             has_seedvr2: false,
+            has_seedvr2_3b: false,
+            has_seedvr2_7b: false,
             default_ref2va: None,
             default_fl2va: None,
             default_ref2va_turbo: None,

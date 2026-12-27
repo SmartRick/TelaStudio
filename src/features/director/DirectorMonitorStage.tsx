@@ -9,11 +9,9 @@ import {
 } from 'react'
 import {
   IconArrowRightCircle,
-  IconArrowsLeftRight,
   IconBrush,
   IconCamera,
   IconChevronDown,
-  IconColumns,
   IconCut,
   IconDots,
   IconGridDots,
@@ -38,7 +36,6 @@ import {
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/primitives'
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/controls'
 import { Popover, PopoverContent, PopoverTrigger, Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/popover'
 import {
   DropdownMenu,
@@ -47,7 +44,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@/components/ui/menus'
-import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
 import {
   fitMonitorAspectBox,
   MonitorDoubleBufferPlayer,
@@ -70,8 +66,8 @@ import { cn } from '@/lib/utils'
 
 /** 离散播放状态（高频时间码已剥离至 PlayheadBus，彻底消除 60fps 全树重渲染） */
 export interface DirectorPlaybackState {
-  mode: 'program' | 'compare' | 'source'
-  playScope: 'movie' | 'shot'
+  mode: 'program' | 'source'
+  playScope: 'movie'
   isPlaying: boolean
   loopEnabled: boolean
   muted: boolean
@@ -91,7 +87,6 @@ export interface DirectorMonitorHandle {
   toggleLoop: () => void
   toggleMute: () => void
   setVolume: (vol: number) => void
-  setPlayScope: (scope: 'movie' | 'shot') => void
   toggleFullscreen: () => void
   getCurrentShotTime: () => number
 }
@@ -104,13 +99,6 @@ interface Props {
   onToggleInspector: () => void
   onOpenMaskEditor: (imageUrl: string) => void
   onPlaybackChange: (state: DirectorPlaybackState) => void
-}
-
-interface CompareSource {
-  id: string
-  label: string
-  kind: 'video' | 'image'
-  url: string
 }
 
 const SPEED_STEPS = [0.5, 1.0, 1.5, 2.0]
@@ -163,8 +151,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const pendingSwapSeekSecRef = useRef<number>(0)
 
     const sourceVideoRef = useRef<HTMLVideoElement | null>(null)
-    const sideLeftVidRef = useRef<HTMLVideoElement | null>(null)
-    const sideRightVidRef = useRef<HTMLVideoElement | null>(null)
     const sourceTimecodeRef = useRef<HTMLSpanElement | null>(null)
     const fsTimecodeRef = useRef<HTMLSpanElement | null>(null)
 
@@ -180,8 +166,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const [naturalMediaSize, setNaturalMediaSize] = useState<{ width: number; height: number } | null>(null)
     const [naturalSourceSize, setNaturalSourceSize] = useState<{ width: number; height: number } | null>(null)
 
-    const [mode, setMode] = useState<'program' | 'compare' | 'source'>('program')
-    const [playScope, setPlayScope] = useState<'movie' | 'shot'>('movie')
+    const [mode, setMode] = useState<'program' | 'source'>('program')
     const [isPlaying, setIsPlaying] = useState(false)
     const [loopEnabled, setLoopEnabled] = useState(true)
     const [muted, setMuted] = useState(false)
@@ -194,11 +179,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const [isFullscreen, setIsFullscreen] = useState(false)
     const [fsSliderSec, setFsSliderSec] = useState(0)
     const [busyAction, setBusyAction] = useState(false)
-
-    // Compare mode controls
-    const [compareLayout, setCompareLayout] = useState<'split' | 'side'>('split')
-    const [compareLeftId, setCompareLeftId] = useState('')
-    const [compareRightId, setCompareRightId] = useState('')
 
     // Source split popover
     const [splitMenuOpen, setSplitMenuOpen] = useState(false)
@@ -298,14 +278,14 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
 
     // 预加载下一镜 URL 至后台备槽（全片连播零黑闪切换）
     const nextShotPreloadUrl = useMemo(() => {
-      if (!project || mode !== 'program' || playScope !== 'movie') return ''
+      if (!project || mode !== 'program') return ''
       const shots = project.shots
       if (shots.length <= 1) return ''
       const nextShot = shots[shotIndex + 1] || (loopEnabled ? shots[0] : null)
       if (!nextShot || nextShot.id === shot?.id) return ''
       const nextTake = getActiveShotTake(nextShot)
       return nextTake ? buildMediaUrl(nextTake.relPath) : ''
-    }, [project, mode, playScope, shotIndex, loopEnabled, shot?.id])
+    }, [project, mode, shotIndex, loopEnabled, shot?.id])
 
     const posterUrl = useMemo(() => {
       if (!shot) return ''
@@ -320,58 +300,9 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       setNaturalMediaSize(null)
     }, [shot?.id, programVideoUrl, posterUrl])
 
-    const compareSources = useMemo<CompareSource[]>(() => {
-      if (!shot) return []
-      const list: CompareSource[] = []
-      shot.takes.forEach((t, idx) => {
-        const ver = shot.takes.length - idx
-        const res = t.width && t.height ? ` (${t.width}×${t.height})` : ''
-        list.push({
-          id: `take:${t.id}`,
-          label: `版本 V${ver}${res}`,
-          kind: 'video',
-          url: buildMediaUrl(t.relPath)
-        })
-      })
-      if (sourceClip && (shot.mode === 'v2v' || shot.mode === 'rv2v')) {
-        list.push({
-          id: 'source:original',
-          label: '源视频原片',
-          kind: 'video',
-          url: buildMediaUrl(sourceClip.relPath)
-        })
-      }
-      if (shot.startFrame?.relPath) {
-        list.push({
-          id: 'keyframe:start',
-          label: '首帧参考图',
-          kind: 'image',
-          url: buildMediaUrl(shot.startFrame.relPath)
-        })
-      }
-      return list
-    }, [shot, sourceClip])
-
-    const canCompare = compareSources.length >= 2
-
-    useEffect(() => {
-      if (!canCompare && mode === 'compare') setMode('program')
-      if (canCompare) {
-        if (!compareSources.some((s) => s.id === compareRightId)) {
-          setCompareRightId(compareSources[0].id)
-        }
-        if (!compareSources.some((s) => s.id === compareLeftId)) {
-          setCompareLeftId(compareSources[1].id)
-        }
-      }
-    }, [canCompare, compareSources, compareLeftId, compareRightId, mode])
-
     useEffect(() => {
       if (!showSourceTab && mode === 'source') setMode('program')
     }, [showSourceTab, mode])
-
-    const compareLeft = compareSources.find((s) => s.id === compareLeftId) || compareSources[1] || null
-    const compareRight = compareSources.find((s) => s.id === compareRightId) || compareSources[0] || null
 
     const liveJob = shot ? liveJobs[shot.id] : undefined
     const isRendering =
@@ -393,9 +324,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const currentTotalSec =
       mode === 'source'
         ? Math.max(0.1, sourceClip?.durationSec || 5)
-        : playScope === 'shot'
-          ? activeShotDur
-          : shotOffsets.total
+        : shotOffsets.total
 
     // 发布高频播放头快照（零 React state 写入）
     const emitPlayhead = useCallback(
@@ -403,8 +332,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         const startBase = shotStartOverride ?? activeShotStart
         const globalMovieSec = Math.max(0, startBase + shotLocalSec)
         const tot = totalOverride ?? currentTotalSec
-        const currentSec =
-          mode === 'source' ? srcSec : playScope === 'shot' ? shotLocalSec : globalMovieSec
+        const currentSec = mode === 'source' ? srcSec : globalMovieSec
         playheadBus.emit({
           currentSec,
           globalMovieSec,
@@ -418,7 +346,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           fsTimecodeRef.current.textContent = `${formatTimecode(currentSec, fps)} / ${formatTimecode(tot, fps)}`
         }
       },
-      [activeShotStart, currentTotalSec, mode, playScope, playheadBus, fps, isFullscreen]
+      [activeShotStart, currentTotalSec, mode, playheadBus, fps, isFullscreen]
     )
 
     // 全屏悬浮进度条按需低频同步（仅全屏时触发）
@@ -438,7 +366,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     useEffect(() => {
       onPlaybackChange({
         mode,
-        playScope,
+        playScope: 'movie',
         isPlaying,
         loopEnabled,
         muted,
@@ -450,7 +378,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       emitPlayhead(currentShotTimeRef.current, sourceTimeSecRef.current)
     }, [
       mode,
-      playScope,
       isPlaying,
       loopEnabled,
       muted,
@@ -489,8 +416,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       applyMediaProps(getActiveVideoEl(), muted || videoTrackMuted, videoTrackVolume)
       applyMediaProps(getSlotVideoEl(getStandbySlot()), true, videoTrackVolume)
       applyMediaProps(sourceVideoRef.current)
-      applyMediaProps(sideRightVidRef.current)
-      applyMediaProps(sideLeftVidRef.current, true)
     }, [
       playbackRate,
       volume,
@@ -500,7 +425,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       activeSlot,
       programVideoUrl,
       mode,
-      compareLayout,
       applyMediaProps,
       getActiveVideoEl,
       getSlotVideoEl,
@@ -677,37 +601,26 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           } else if (!programVideoUrl) {
             const next = currentShotTimeRef.current + dt * playbackRate
             if (next >= activeShotDur) {
-              if (playScope === 'shot') {
-                if (loopEnabled) {
-                  currentShotTimeRef.current = 0
-                  emitPlayhead(0, sourceTimeSecRef.current)
-                } else {
-                  currentShotTimeRef.current = activeShotDur
-                  emitPlayhead(activeShotDur, sourceTimeSecRef.current)
-                  setIsPlaying(false)
-                }
-              } else {
-                const nextShot = project?.shots[shotIndex + 1]
-                if (nextShot) {
+              const nextShot = project?.shots[shotIndex + 1]
+              if (nextShot) {
+                pendingSeekLocalRef.current = 0
+                wantAutoPlayNextRef.current = true
+                currentShotTimeRef.current = 0
+                const nextStart = shotOffsets.map[nextShot.id]?.start ?? 0
+                emitPlayhead(0, sourceTimeSecRef.current, nextStart)
+                setActiveShotId(nextShot.id)
+              } else if (loopEnabled && project?.shots[0]) {
+                currentShotTimeRef.current = 0
+                emitPlayhead(0, sourceTimeSecRef.current, 0)
+                if (project.shots[0].id !== shot?.id) {
                   pendingSeekLocalRef.current = 0
                   wantAutoPlayNextRef.current = true
-                  currentShotTimeRef.current = 0
-                  const nextStart = shotOffsets.map[nextShot.id]?.start ?? 0
-                  emitPlayhead(0, sourceTimeSecRef.current, nextStart)
-                  setActiveShotId(nextShot.id)
-                } else if (loopEnabled && project?.shots[0]) {
-                  currentShotTimeRef.current = 0
-                  emitPlayhead(0, sourceTimeSecRef.current, 0)
-                  if (project.shots[0].id !== shot?.id) {
-                    pendingSeekLocalRef.current = 0
-                    wantAutoPlayNextRef.current = true
-                    setActiveShotId(project.shots[0].id)
-                  }
-                } else {
-                  currentShotTimeRef.current = activeShotDur
-                  emitPlayhead(activeShotDur, sourceTimeSecRef.current)
-                  setIsPlaying(false)
+                  setActiveShotId(project.shots[0].id)
                 }
+              } else {
+                currentShotTimeRef.current = activeShotDur
+                emitPlayhead(activeShotDur, sourceTimeSecRef.current)
+                setIsPlaying(false)
               }
             } else {
               currentShotTimeRef.current = next
@@ -728,7 +641,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       programBaseOffset,
       playbackRate,
       activeShotDur,
-      playScope,
       loopEnabled,
       project?.shots,
       shotIndex,
@@ -753,23 +665,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         else sv.pause()
         return
       }
-      if (mode === 'compare' && compareLayout === 'side') {
-        const l = sideLeftVidRef.current
-        const r = sideRightVidRef.current
-        const driver = r || l
-        if (!driver) return
-        if (driver.paused) {
-          if (l && r) l.currentTime = r.currentTime
-          void l?.play().catch(() => {})
-          void r?.play().catch(() => {})
-          setIsPlaying(true)
-        } else {
-          l?.pause()
-          r?.pause()
-          setIsPlaying(false)
-        }
-        return
-      }
       const v = getActiveVideoEl()
       if (!v || !programVideoUrl) {
         setIsPlaying((prev) => !prev)
@@ -777,7 +672,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       }
       if (v.paused) void v.play().catch(() => {})
       else v.pause()
-    }, [mode, compareLayout, programVideoUrl, getActiveVideoEl])
+    }, [mode, programVideoUrl, getActiveVideoEl])
 
     const seekGlobal = useCallback(
       (globalSec: number, isScrubbing = false) => {
@@ -909,7 +804,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           setVolume(v)
           if (v > 0 && muted) setMuted(false)
         },
-        setPlayScope,
         toggleFullscreen,
         getCurrentShotTime: () => currentShotTimeRef.current
       }),
@@ -939,24 +833,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       isFullscreen,
       0,
       1
-    )
-    const compareSplitFrame = fitMonitorAspectBox(
-      stageSize.width,
-      stageSize.height,
-      programDims.width,
-      programDims.height,
-      isFullscreen,
-      46,
-      1
-    )
-    const compareSideFrame = fitMonitorAspectBox(
-      stageSize.width,
-      stageSize.height,
-      programDims.width,
-      programDims.height,
-      isFullscreen,
-      46,
-      2
     )
     const sourceFrame = fitMonitorAspectBox(
       stageSize.width,
@@ -997,15 +873,6 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
 
     const handleProgramEnded = () => {
       const activeEl = getActiveVideoEl()
-      if (playScope === 'shot') {
-        if (loopEnabled && activeEl) {
-          activeEl.currentTime = programBaseOffset
-          void activeEl.play().catch(() => {})
-        } else {
-          setIsPlaying(false)
-        }
-        return
-      }
       const nextPlayable = project.shots
         .slice(shotIndex + 1)
         .find((s) => Boolean(getActiveShotTake(s)) || (sourceClip && (s.mode === 'v2v' || s.mode === 'rv2v')))
@@ -1289,40 +1156,23 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                 <TooltipContent>{showAssetBin ? '收起左侧资产库' : '展开左侧资产库'}</TooltipContent>
               </Tooltip>
 
-              <div className="inline-flex shrink-0 items-center rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-0.5 text-[12px] font-medium">
-                <button
-                  type="button"
-                  onClick={() => setMode('program')}
-                  title="画面预览"
-                  className={cn(
-                    'inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 transition cursor-pointer',
-                    mode === 'program'
-                      ? 'bg-[var(--studio-surface)] font-semibold text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  <IconMovie className="size-3.5 shrink-0" />
-                  <span className="hidden @[400px]:inline">画面预览</span>
-                </button>
-
-                {canCompare && (
+              {showSourceTab ? (
+                <div className="inline-flex shrink-0 items-center rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-0.5 text-[12px] font-medium">
                   <button
                     type="button"
-                    onClick={() => setMode('compare')}
-                    title="卷帘与并排对比"
+                    onClick={() => setMode('program')}
+                    title="画面预览"
                     className={cn(
                       'inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 transition cursor-pointer',
-                      mode === 'compare'
+                      mode === 'program'
                         ? 'bg-[var(--studio-surface)] font-semibold text-foreground shadow-xs'
                         : 'text-muted-foreground hover:text-foreground'
                     )}
                   >
-                    <IconArrowsLeftRight className="size-3.5 shrink-0" />
-                    <span className="hidden @[400px]:inline">对比</span>
+                    <IconMovie className="size-3.5 shrink-0" />
+                    <span className="hidden @[400px]:inline">画面预览</span>
                   </button>
-                )}
 
-                {showSourceTab && (
                   <button
                     type="button"
                     onClick={() => setMode('source')}
@@ -1337,8 +1187,13 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                     <IconVideo className="size-3.5 shrink-0" />
                     <span className="hidden @[400px]:inline">源视频</span>
                   </button>
-                )}
-              </div>
+                </div>
+              ) : (
+                <span className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-[12.5px] font-semibold text-foreground">
+                  <IconMovie className="size-3.5 shrink-0 text-[var(--studio-accent)]" />
+                  <span className="hidden @[360px]:inline">画面预览</span>
+                </span>
+              )}
             </div>
 
             {/* 中：清晰分镜上下文标识（无画布遮挡） */}
@@ -1606,157 +1461,8 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
             </div>
           )}
 
-          {/* MODE 1: A/B 对比舞台（直角广播画框，严格等比内接） */}
-          {mode === 'compare' && compareLeft && compareRight ? (
-            <div
-              className={cn(
-                'flex size-full flex-col items-center justify-center gap-2.5',
-                isFullscreen ? 'px-0' : 'px-3'
-              )}
-            >
-              <div className="flex h-9 shrink-0 flex-wrap items-center justify-center gap-2.5">
-                <Select value={compareLeft.id} onValueChange={setCompareLeftId}>
-                  <SelectTrigger
-                    className={cn(
-                      'h-8 w-44 text-xs',
-                      isFullscreen && 'border-white/20 bg-white/10 text-white'
-                    )}
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {compareSources.map((s) => (
-                        <SelectItem key={s.id} value={s.id}>
-                          左：{s.label}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-
-                <span
-                  className={cn(
-                    'text-xs font-semibold',
-                    isFullscreen ? 'text-white/45' : 'text-muted-foreground'
-                  )}
-                >
-                  VS
-                </span>
-
-                <Select value={compareRight.id} onValueChange={setCompareRightId}>
-                  <SelectTrigger
-                    className={cn(
-                      'h-8 w-44 text-xs',
-                      isFullscreen && 'border-white/20 bg-white/10 text-white'
-                    )}
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {compareSources.map((s) => (
-                        <SelectItem key={s.id} value={s.id}>
-                          右：{s.label}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-
-                <div
-                  className={cn(
-                    'inline-flex rounded-lg p-0.5 text-xs font-medium',
-                    isFullscreen
-                      ? 'bg-white/10'
-                      : 'border border-[var(--studio-border)] bg-[var(--studio-surface)]'
-                  )}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setCompareLayout('split')}
-                    className={cn(
-                      'inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition cursor-pointer',
-                      compareLayout === 'split'
-                        ? isFullscreen
-                          ? 'bg-white text-slate-900'
-                          : 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
-                        : isFullscreen
-                          ? 'text-white/75 hover:text-white'
-                          : 'text-muted-foreground hover:text-foreground'
-                    )}
-                  >
-                    <IconArrowsLeftRight className="size-3.5" />
-                    卷帘
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCompareLayout('side')}
-                    className={cn(
-                      'inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition cursor-pointer',
-                      compareLayout === 'side'
-                        ? isFullscreen
-                          ? 'bg-white text-slate-900'
-                          : 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
-                        : isFullscreen
-                          ? 'text-white/75 hover:text-white'
-                          : 'text-muted-foreground hover:text-foreground'
-                    )}
-                  >
-                    <IconColumns className="size-3.5" />
-                    并排
-                  </button>
-                </div>
-              </div>
-
-              {compareLayout === 'split' && compareLeft.kind === compareRight.kind ? (
-                <div
-                  style={{ width: compareSplitFrame.width, height: compareSplitFrame.height }}
-                  className="relative shrink-0 overflow-hidden bg-black shadow-2xl"
-                >
-                  <BeforeAfterSlider
-                    kind={compareRight.kind}
-                    leftUrl={compareLeft.url}
-                    rightUrl={compareRight.url}
-                    leftLabel={compareLeft.label}
-                    rightLabel={compareRight.label}
-                    muted={muted}
-                  />
-                </div>
-              ) : (
-                <div className="flex items-center justify-center gap-2">
-                  {[
-                    { src: compareLeft, vRef: sideLeftVidRef, tag: '左侧对比' },
-                    { src: compareRight, vRef: sideRightVidRef, tag: '右侧对比' }
-                  ].map(({ src, vRef, tag }) => (
-                    <div
-                      key={tag}
-                      style={{ width: compareSideFrame.width, height: compareSideFrame.height }}
-                      onClick={togglePlay}
-                      className="relative shrink-0 overflow-hidden bg-black shadow-xl cursor-pointer"
-                    >
-                      {src.kind === 'video' ? (
-                        <video
-                          ref={vRef}
-                          src={src.url}
-                          muted={tag === '左侧对比' ? true : muted}
-                          loop
-                          autoPlay
-                          playsInline
-                          className="size-full object-contain"
-                        />
-                      ) : (
-                        <img src={src.url} alt="" className="size-full object-contain" />
-                      )}
-                      <span className="pointer-events-none absolute left-2.5 top-2.5 rounded-full bg-black/70 px-2.5 py-0.5 text-xs font-semibold text-white">
-                        {src.label}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          ) : mode === 'source' && sourceClip ? (
+          {/* MODE 1: 源视频监看与拆镜（直角广播画框） */}
+          {mode === 'source' && sourceClip ? (
             /* MODE 2: 源视频监看与拆镜（直角广播画框） */
             <div className="flex size-full flex-col items-center justify-center gap-2">
               <div className="flex h-8 shrink-0 flex-wrap items-center justify-center gap-2 px-2">
@@ -2009,7 +1715,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
               onTogglePlay={togglePlay}
               onSeek={(v) => {
                 setFsSliderSec(v)
-                seekGlobal(playScope === 'shot' && mode === 'program' ? activeShotStart + v : v, true)
+                seekGlobal(v, true)
               }}
               onSeekCommit={() => endScrub()}
               onToggleMute={() => setMuted((v) => !v)}

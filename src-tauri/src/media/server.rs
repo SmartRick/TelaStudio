@@ -42,6 +42,24 @@ struct MediaQuery {
 }
 
 impl LocalMediaServer {
+    /// 供无头 WebUI 服务同端口挂载 `/media` 时使用（`base_url` 为空字符串，前端走同源相对路径）
+    pub fn from_parts(base_url: String, token: String) -> Self {
+        Self { base_url, token }
+    }
+
+    /// 构建可复用的 Axum `/media` 子路由（支持 HTTP 206 Range 流式播放）
+    pub fn build_router(root_dir: PathBuf, token: String) -> Router {
+        let state = Arc::new(MediaServerState { root_dir, token });
+        let cors = CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any);
+        Router::new()
+            .route("/media", get(serve_media_file))
+            .layer(cors)
+            .with_state(state)
+    }
+
     pub async fn start(paths: &AppPaths) -> AppResult<Self> {
         let token: String = rand::thread_rng()
             .sample_iter(&Alphanumeric)
@@ -55,20 +73,7 @@ impl LocalMediaServer {
         let addr = listener.local_addr()?;
         let base_url = format!("http://127.0.0.1:{}", addr.port());
 
-        let state = Arc::new(MediaServerState {
-            root_dir: paths.root_dir.clone(),
-            token: token.clone(),
-        });
-
-        let cors = CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any);
-
-        let app = Router::new()
-            .route("/media", get(serve_media_file))
-            .layer(cors)
-            .with_state(state);
+        let app = Self::build_router(paths.root_dir.clone(), token.clone());
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;

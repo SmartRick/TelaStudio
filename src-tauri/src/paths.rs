@@ -130,6 +130,21 @@ pub struct AppPaths {
     pub ffprobe_bin: PathBuf,
 }
 
+#[cfg(windows)]
+const TELA_BIN_NAME: &str = "tela.exe";
+#[cfg(not(windows))]
+const TELA_BIN_NAME: &str = "tela";
+
+#[cfg(windows)]
+const FFMPEG_BIN_NAME: &str = "ffmpeg.exe";
+#[cfg(not(windows))]
+const FFMPEG_BIN_NAME: &str = "ffmpeg";
+
+#[cfg(windows)]
+const FFPROBE_BIN_NAME: &str = "ffprobe.exe";
+#[cfg(not(windows))]
+const FFPROBE_BIN_NAME: &str = "ffprobe";
+
 impl AppPaths {
     pub fn discover() -> AppResult<Self> {
         let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
@@ -137,48 +152,68 @@ impl AppPaths {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        let exe_parent = exe_dir.parent().map(Path::to_path_buf);
 
-        // 1. 优先检查便携模式标记（exe 同级存在 portable.flag 或 runtime/tela/bin/tela.exe）
-        let is_portable = exe_dir.join("portable.flag").exists()
-            || exe_dir.join("runtime").join("tela").join("bin").join("tela.exe").exists();
+        // 1. 优先检查环境变量 TELA_STUDIO_ROOT，其次检查同级或父级目录（兼容 <root>/bin/tela-studio-web）的便携标记
+        let env_root = std::env::var("TELA_STUDIO_ROOT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
-        let root_dir = if let Ok(override_root) = std::env::var("TELA_STUDIO_ROOT") {
-            PathBuf::from(override_root)
-        } else if is_portable {
-            exe_dir.clone()
+        let has_portable_marker = |dir: &Path| {
+            dir.join("portable.flag").exists()
+                || dir
+                    .join("runtime")
+                    .join("tela")
+                    .join("bin")
+                    .join(TELA_BIN_NAME)
+                    .exists()
+        };
+
+        let (is_portable, root_dir) = if let Some(override_root) = env_root {
+            let portable = has_portable_marker(&override_root) || true;
+            (portable, override_root)
+        } else if has_portable_marker(&exe_dir) {
+            (true, exe_dir.clone())
+        } else if let Some(parent) = exe_parent.as_ref().filter(|p| has_portable_marker(p)) {
+            (true, parent.clone())
         } else {
             // 开发模式：落在仓库根目录下 .dev-runtime，绝不污染 C 盘
-            find_dev_repo_root(&exe_dir)
+            let dev_root = find_dev_repo_root(&exe_dir)
                 .map(|r| r.join(".dev-runtime"))
-                .unwrap_or_else(|| exe_dir.join(".dev-runtime"))
+                .unwrap_or_else(|| exe_dir.join(".dev-runtime"));
+            (false, dev_root)
         };
 
         let portable_tela_runtime = root_dir.join("runtime").join("tela");
-        let (tela_runtime_dir, tela_bin) = if portable_tela_runtime.join("bin").join("tela.exe").exists() {
+        let (tela_runtime_dir, tela_bin) = if portable_tela_runtime
+            .join("bin")
+            .join(TELA_BIN_NAME)
+            .exists()
+        {
             (
                 portable_tela_runtime.clone(),
-                portable_tela_runtime.join("bin").join("tela.exe"),
+                portable_tela_runtime.join("bin").join(TELA_BIN_NAME),
             )
         } else if let Some(dev_tela) = find_dev_tela_runtime() {
-            (dev_tela.clone(), dev_tela.join("bin").join("tela.exe"))
+            (dev_tela.clone(), dev_tela.join("bin").join(TELA_BIN_NAME))
         } else {
             (
                 portable_tela_runtime.clone(),
-                portable_tela_runtime.join("bin").join("tela.exe"),
+                portable_tela_runtime.join("bin").join(TELA_BIN_NAME),
             )
         };
 
-        // 模型主目录：便携模式用 <AppRoot>/models；开发模式优先复用 TELA_MODELS / L:\pack\tela\models
-        let models_dir = if is_portable {
-            root_dir.join("models")
-        } else if let Ok(env_models) = std::env::var("TELA_MODELS") {
+        // 模型主目录：优先 TELA_MODELS，便携模式用 <AppRoot>/models；开发模式优先复用 L:\pack\tela\models
+        let models_dir = if let Ok(env_models) = std::env::var("TELA_MODELS") {
             if !env_models.trim().is_empty() && Path::new(&env_models).exists() {
                 PathBuf::from(env_models)
-            } else if Path::new(r"L:\pack\tela\models").exists() {
-                PathBuf::from(r"L:\pack\tela\models")
             } else {
                 root_dir.join("models")
             }
+        } else if is_portable {
+            root_dir.join("models")
         } else if Path::new(r"L:\pack\tela\models").exists() {
             PathBuf::from(r"L:\pack\tela\models")
         } else {
@@ -238,6 +273,7 @@ impl AppPaths {
             "vae_approx",
             "upscale_models",
             "latent_upscale_models",
+            "model_patches",
             "loras",
             "refmods",
             "plato_keys",
@@ -316,21 +352,48 @@ impl AppPaths {
             }
         }
 
-        // 将 runtime/tela/bin 与 runtime/ffmpeg 注入子进程 PATH 首位，保证 DLL 与外部媒体命令优先命中便携版本
-        let mut path_parts: Vec<String> = Vec::new();
+        // 将 runtime/tela/bin 与 runtime/ffmpeg 注入子进程 PATH 首位，保证共享库与外部媒体命令优先命中便携版本
+        let mut path_entries: Vec<PathBuf> = Vec::new();
         if let Some(tela_bin_dir) = self.effective_tela_bin(cfg).parent() {
-            path_parts.push(tela_bin_dir.to_string_lossy().to_string());
+            path_entries.push(tela_bin_dir.to_path_buf());
         }
         if let Some(ff_dir) = self.ffmpeg_bin.parent() {
-            let s = ff_dir.to_string_lossy().to_string();
-            if !s.is_empty() && !path_parts.contains(&s) {
-                path_parts.push(s);
+            let p = ff_dir.to_path_buf();
+            if !p.as_os_str().is_empty() && !path_entries.contains(&p) {
+                path_entries.push(p);
             }
         }
-        if let Ok(sys_path) = std::env::var("PATH") {
-            path_parts.push(sys_path);
+        if let Some(sys_path) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&sys_path));
         }
-        envs.push(("PATH".to_string(), path_parts.join(";")));
+        if let Ok(joined) = std::env::join_paths(&path_entries) {
+            envs.push(("PATH".to_string(), joined.to_string_lossy().to_string()));
+        }
+
+        #[cfg(unix)]
+        {
+            let mut ld_entries: Vec<PathBuf> = Vec::new();
+            let tela_lib = self.tela_runtime_dir.join("lib");
+            if tela_lib.exists() {
+                ld_entries.push(tela_lib);
+            }
+            if let Some(tela_bin_dir) = self.effective_tela_bin(cfg).parent() {
+                let p = tela_bin_dir.to_path_buf();
+                if !ld_entries.contains(&p) {
+                    ld_entries.push(p);
+                }
+            }
+            if let Some(sys_ld) = std::env::var_os("LD_LIBRARY_PATH") {
+                ld_entries.extend(std::env::split_paths(&sys_ld));
+            }
+            if let Ok(joined) = std::env::join_paths(&ld_entries) {
+                envs.push((
+                    "LD_LIBRARY_PATH".to_string(),
+                    joined.to_string_lossy().to_string(),
+                ));
+            }
+        }
+
         envs
     }
 
@@ -386,17 +449,18 @@ fn find_dev_tela_runtime() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from(r"L:\pack\tela\runtime"),
         PathBuf::from(r"D:\pack\tela\runtime"),
+        PathBuf::from("/root/tela-studio/runtime/tela"),
+        PathBuf::from("/opt/tela"),
     ];
     for c in candidates {
-        if c.join("bin").join("tela.exe").exists() {
+        if c.join("bin").join(TELA_BIN_NAME).exists() {
             return Some(c);
         }
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for entry in path_var.split(';') {
-            let bin_dir = PathBuf::from(entry.trim());
-            if bin_dir.join("tela.exe").exists() {
-                return bin_dir.parent().map(Path::to_path_buf).or(Some(bin_dir));
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(TELA_BIN_NAME).exists() {
+                return dir.parent().map(Path::to_path_buf).or(Some(dir));
             }
         }
     }
@@ -405,28 +469,39 @@ fn find_dev_tela_runtime() -> Option<PathBuf> {
 
 fn resolve_ffmpeg_binaries(root_dir: &Path) -> (PathBuf, PathBuf) {
     let portable_dir = root_dir.join("runtime").join("ffmpeg");
-    let p_ff = portable_dir.join("ffmpeg.exe");
-    let p_fp = portable_dir.join("ffprobe.exe");
+    let p_ff = portable_dir.join(FFMPEG_BIN_NAME);
+    let p_fp = portable_dir.join(FFPROBE_BIN_NAME);
     if p_ff.exists() && p_fp.exists() {
         return (p_ff, p_fp);
     }
 
     // 回退系统已安装的 ffmpeg / ffprobe
-    if let Ok(path_var) = std::env::var("PATH") {
-        for entry in path_var.split(';') {
-            let dir = PathBuf::from(entry.trim());
-            let ff = dir.join("ffmpeg.exe");
-            let fp = dir.join("ffprobe.exe");
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let ff = dir.join(FFMPEG_BIN_NAME);
+            let fp = dir.join(FFPROBE_BIN_NAME);
             if ff.exists() && fp.exists() {
                 return (ff, fp);
             }
         }
     }
 
-    let c_ff = PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe");
-    let c_fp = PathBuf::from(r"C:\ffmpeg\bin\ffprobe.exe");
-    if c_ff.exists() && c_fp.exists() {
-        return (c_ff, c_fp);
+    #[cfg(windows)]
+    {
+        let c_ff = PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe");
+        let c_fp = PathBuf::from(r"C:\ffmpeg\bin\ffprobe.exe");
+        if c_ff.exists() && c_fp.exists() {
+            return (c_ff, c_fp);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let u_ff = PathBuf::from("/usr/bin/ffmpeg");
+        let u_fp = PathBuf::from("/usr/bin/ffprobe");
+        if u_ff.exists() && u_fp.exists() {
+            return (u_ff, u_fp);
+        }
     }
 
     (p_ff, p_fp)

@@ -8,12 +8,12 @@ pub const MCP_SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024
 pub const MCP_DEFAULT_PROTOCOL: &str = "2025-06-18";
 
 pub const MCP_INSTRUCTIONS: &str = "\
-TELA Studio 本地 AI 视频导演工作台 MCP 服务端（基于 sfumato-ai/tela 裸机 CUDA 推理引擎）。
-核心能力：
-1. 观测本机 GPU / 显存 / TELA 引擎与已安装模型资产，并按需启动/释放显存。
-2. 全链路编排导演台项目：新建/修改工程、增量管理剧组共享资产池（自动分配 <Picture N> / @别名）、增删改排分镜轨道、零成本静态预检。
-3. 直接视觉审片：通过 tela_inspect_media 返回工程内图片或已渲染分镜视频的 FFmpeg 关键帧审片图。
-4. 驱动本地 TELA 推理引擎：执行单镜/多镜视频渲染、工作坊原生静帧生成与修图、快速创作生图/生视频、RelayVSR 2x 超分与 FFmpeg 多轨混音导出成片。
+TELA Studio 桌面端全功能 MCP 服务端（基于 sfumato-ai/tela 裸机 CUDA 推理引擎）。
+核心能力覆盖全客户端五大领域：
+1. 系统、模型与配置：观测 GPU / 显存 / 引擎状态，查看模型中心套餐与占用，读写显存预算与量化配置，按需启停、释放显存或取消正在运行的任务。
+2. 快速创作工作坊：无需新建工程即可直接执行快速生视频（支持文生 / 首尾帧 / 全能参考互斥模式）、快速静帧生图与无蒙版修图、独立 2x 超清放大，并可一键转为导演台项目。
+3. 全客户端生成历史与资源库：检索所有来源（快速创作、导演分镜、工作坊、超清、导出、MCP）的历史记录与完整生成参数（提交时间、耗时、提示词、模型与参考图），检索全量媒体资产库并支持视觉抽帧审片与 FFmpeg 智能切镜检测。
+4. 导演台全链路编排：新建/复制/修改/删除工程、管理剧组共享资产池（自动分配 <Picture N> / @别名）、制作 RefMod 角色固定卡、增删改排分镜轨道、管理 Take 版本、编排多轨音频（音效/旁白/BGM）、零成本静态预检、单镜/批量渲染、2x 超分与多轨混音导出。
 
 导演分镜核心准则（编写分镜前请优先读取资源 tela://director/prompt-guide 与 tela://director/guide）：
 - 用影视导演思维写分镜：明确机位视角、景别阶梯、段内时间切镜（5 秒推荐 2 子镜）与声画卡点；中文对白使用 MiniMax H3 原生 <d>[中文] 台词。</d> 配合说话人 (S1)/(S2)。
@@ -90,6 +90,18 @@ pub fn list_mcp_resources() -> Value {
                 "mimeType": "application/json"
             },
             {
+                "uri": "tela://models/packs",
+                "name": "模型中心套餐安装状态与存储占用",
+                "description": "所有核心视频/加速 LoRA/超清放大/静帧解码器套餐的安装进度、推荐方案与磁盘占用",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "tela://history/recent",
+                "name": "最近生成历史记录（全来源聚合）",
+                "description": "最近 30 条涵盖快速创作、导演分镜、工作坊、超清与导出成片的生成记录摘要",
+                "mimeType": "application/json"
+            },
+            {
                 "uri": "tela://director/projects",
                 "name": "导演台工程列表",
                 "description": "本机所有 TELA Studio 视频导演台工程摘要",
@@ -118,6 +130,12 @@ pub fn list_mcp_resource_templates() -> Value {
                 "uriTemplate": "tela://director/projects/{projectId}",
                 "name": "指定导演台工程完整轨道详情",
                 "description": "按工程 ID 读取完整画布、管线、公共资产池、分镜轨道、多轨音频与 Take 版本",
+                "mimeType": "application/json"
+            },
+            {
+                "uriTemplate": "tela://history/{recordId}",
+                "name": "单条生成历史完整详情",
+                "description": "按记录 ID 查看提交时间、生成耗时、完整提示词、模型与全部生成参数",
                 "mimeType": "application/json"
             }
         ]

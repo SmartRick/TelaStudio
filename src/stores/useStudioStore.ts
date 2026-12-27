@@ -14,11 +14,12 @@ import type {
   DownloadProgressEvent,
   EngineStatus,
   JobProgressEvent,
-  ModelPackInfo
+  ModelPackInfo,
+  QuickDraftPrefill
 } from '@/shared/types/director'
 
 export type AppViewMode = 'home' | 'project'
-export type HomeSection = 'projects' | 'quick' | 'models' | 'settings' | 'about'
+export type HomeSection = 'projects' | 'quick' | 'history' | 'models' | 'settings' | 'about'
 
 export interface ToastItem {
   id: string
@@ -64,6 +65,9 @@ interface StudioState {
   refmods: string[]
   liveJobs: Record<string, JobProgressEvent>
   downloads: Record<string, DownloadProgressEvent>
+  historyCount: number
+  historyRevision: number
+  quickPrefill: QuickDraftPrefill | null
 
   // 编辑器交互桥梁：由 AssetBin 点击插入 @ 芯片
   pendingMentionInsert: { tag: string; nonce: number } | null
@@ -73,6 +77,9 @@ interface StudioState {
   refreshDoctor: () => Promise<void>
   refreshEngineStatus: () => Promise<void>
   refreshModels: () => Promise<void>
+  refreshHistoryCount: () => Promise<void>
+  applyQuickPrefill: (prefill: Omit<QuickDraftPrefill, 'nonce'>) => void
+  clearQuickPrefill: () => void
   setHomeSection: (section: HomeSection) => void
   goHome: (section?: HomeSection) => Promise<void>
   saveConfig: (patch: Partial<AppConfig>) => Promise<void>
@@ -106,6 +113,7 @@ interface StudioState {
   upscaleTake: (shotId: string, takeId: string, upscaler?: string) => Promise<void>
   clearJobError: (shotId: string) => void
   downloadPack: (packId: string) => Promise<void>
+  downloadPackFile: (packId: string, fileId: string) => Promise<void>
   cancelDownload: (packId: string) => Promise<void>
 
   // Toast
@@ -139,6 +147,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   refmods: [],
   liveJobs: {},
   downloads: {},
+  historyCount: 0,
+  historyRevision: 0,
+  quickPrefill: null,
   pendingMentionInsert: null,
 
   pushToast: (kind, message) => {
@@ -146,6 +157,25 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     else if (kind === 'error') toast.error(message)
     else toast.info(message)
   },
+
+  refreshHistoryCount: async () => {
+    try {
+      const page = await telaApi.listGenerationHistory({ limit: 1 })
+      set({ historyCount: page.total })
+    } catch {
+      // ignore
+    }
+  },
+
+  applyQuickPrefill: (prefill) => {
+    set({
+      quickPrefill: { ...prefill, nonce: Date.now() },
+      viewMode: 'home',
+      homeSection: 'quick'
+    })
+  },
+
+  clearQuickPrefill: () => set({ quickPrefill: null }),
 
   setHomeSection: (section) => set({ homeSection: section }),
 
@@ -234,12 +264,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
               .catch(() => {})
           }
         })
+
+        // 任何入口（快速创作/导演台/工作坊/MCP）写入生成历史时自动递增版本号并更新侧栏计数
+        void telaApi.onHistoryChanged(() => {
+          set((s) => ({ historyRevision: s.historyRevision + 1 }))
+          void get().refreshHistoryCount()
+        })
       }
 
-      const [projects, packs, refmods] = await Promise.all([
+      const [projects, packs, refmods, historyPage] = await Promise.all([
         telaApi.listProjects().catch(() => []),
         telaApi.listModelPacks().catch(() => []),
-        telaApi.listRefmods().catch(() => [])
+        telaApi.listRefmods().catch(() => []),
+        telaApi.listGenerationHistory({ limit: 1 }).catch(() => null)
       ])
 
       set({
@@ -250,6 +287,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         homeSection: 'projects',
         modelPacks: packs,
         refmods,
+        historyCount: historyPage?.total ?? 0,
         initialized: true,
         initializing: false
       })
@@ -745,6 +783,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   downloadPack: async (packId) => {
     try {
       await telaApi.downloadModelPack(packId)
+    } catch (err) {
+      get().pushToast('error', String(err))
+    }
+  },
+
+  downloadPackFile: async (packId, fileId) => {
+    try {
+      await telaApi.downloadModelFile(packId, fileId)
     } catch (err) {
       get().pushToast('error', String(err))
     }

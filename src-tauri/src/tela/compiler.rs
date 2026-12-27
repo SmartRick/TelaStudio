@@ -105,8 +105,20 @@ fn compute_dimensions_with_cap(
         "4:3" => Some((4.0, 3.0)),
         "3:4" => Some((3.0, 4.0)),
         "3:2" => Some((3.0, 2.0)),
+        "2:3" => Some((2.0, 3.0)),
+        "4:5" => Some((4.0, 5.0)),
+        "5:4" => Some((5.0, 4.0)),
         "21:9" => Some((21.0, 9.0)),
-        _ => None,
+        "9:21" => Some((9.0, 21.0)),
+        other => other.split_once(':').and_then(|(a, b)| {
+            let rw = a.trim().parse::<f64>().ok()?;
+            let rh = b.trim().parse::<f64>().ok()?;
+            if rw > 0.0 && rh > 0.0 && (rw / rh) <= 6.0 && (rh / rw) <= 6.0 {
+                Some((rw, rh))
+            } else {
+                None
+            }
+        }),
     };
     if let Some((rw, rh)) = ratio {
         let mp = megapixels.clamp(min_mp, max_mp);
@@ -690,18 +702,26 @@ mod tests {
             ],
             loras: vec!["pika_h3_flex_ref2va_v1_bf16.safetensors".into()],
             upscalers: vec![],
+            model_patches: vec![],
             refmods: vec![],
             has_ref2va: true,
             has_fl2va: false,
             has_h3_image: false,
             has_ideogram: false,
+            has_viggle_remake: false,
+            has_fasth3: false,
+            has_controlnet: false,
+            has_pih3: false,
             has_text_encoder: true,
             has_video_vae: true,
             has_audio_vae: true,
             has_image_vae: false,
             has_preview_tae: false,
             has_relayvsr: false,
+            has_relayvsr_x4: false,
             has_seedvr2: false,
+            has_seedvr2_3b: false,
+            has_seedvr2_7b: false,
             default_ref2va: Some(ref2va.to_string()),
             default_fl2va: None,
             default_ref2va_turbo: Some("pika_h3_flex_ref2va_v1_bf16.safetensors".into()),
@@ -745,6 +765,36 @@ mod tests {
         assert_eq!(w % 32, 0);
         assert_eq!(h % 32, 0);
         assert!(w > h);
+    }
+
+    #[test]
+    fn test_compute_extended_aspect_ratios() {
+        for (ratio, expect_landscape) in [
+            ("16:9", true),
+            ("9:16", false),
+            ("4:3", true),
+            ("3:4", false),
+            ("3:2", true),
+            ("2:3", false),
+            ("5:4", true),
+            ("4:5", false),
+            ("21:9", true),
+            ("9:21", false),
+            ("16:10", true),
+        ] {
+            let (w, h) = compute_canvas_dimensions(ratio, 0.5, 864, 480);
+            assert_eq!(w % 32, 0, "width for {ratio} must be 32-aligned");
+            assert_eq!(h % 32, 0, "height for {ratio} must be 32-aligned");
+            assert!(w >= 256 && h >= 256, "dims for {ratio} too small: {w}x{h}");
+            if expect_landscape {
+                assert!(w > h, "expected landscape for {ratio}, got {w}x{h}");
+            } else {
+                assert!(h > w, "expected portrait for {ratio}, got {w}x{h}");
+            }
+        }
+        let (sq_w, sq_h) = compute_canvas_dimensions("1:1", 0.5, 864, 480);
+        assert_eq!(sq_w, sq_h);
+        assert_eq!(sq_w % 32, 0);
     }
 
     #[test]
