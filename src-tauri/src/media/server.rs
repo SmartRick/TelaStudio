@@ -27,9 +27,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::{AppError, AppResult};
 use crate::paths::AppPaths;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+use crate::process::hide_window_tokio;
 
 #[derive(Clone)]
 struct MediaServerState {
@@ -51,6 +49,10 @@ struct MediaQuery {
     path: String,
     #[serde(default)]
     compat: Option<u8>,
+    #[serde(default)]
+    thumb: Option<u8>,
+    #[serde(default)]
+    w: Option<u32>,
 }
 
 impl LocalMediaServer {
@@ -155,9 +157,17 @@ async fn serve_media_file(
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
 
-    // 当请求 `compat=1` 且为视频时，生成并缓存浏览器硬件解码兼容的 H.264 High@L5.1 + faststart 预览代理
-    // （解决 4K/8K 如 4096×7168 超出 Chromium H.264 4096px 限制导致的黑屏或不同步；原始高分文件丝毫不动）
-    let serve_path = if q.compat.unwrap_or(0) != 0 && is_video_path(&full_path) {
+    // 1) 当请求 `thumb=1` 时，按需生成并落盘缓存轻量 JPEG 缩略图（图片/视频均支持，零 base64，加速列表加载）
+    // 2) 当请求 `compat=1` 且为视频时，生成并缓存浏览器硬件解码兼容的 H.264 High@L5.1 + faststart 预览代理
+    //    （解决 4K/8K 如 4096×7168 超出 Chromium H.264 4096px 限制导致的黑屏或不同步；原始高分文件丝毫不动）
+    let serve_path = if q.thumb.unwrap_or(0) != 0
+        && (is_image_path(&full_path) || is_video_path(&full_path))
+    {
+        let max_w = q.w.unwrap_or(480).clamp(120, 960);
+        ensure_media_thumbnail(&state, &cleaned, &full_path, &orig_meta, max_w)
+            .await
+            .unwrap_or_else(|| full_path.clone())
+    } else if q.compat.unwrap_or(0) != 0 && is_video_path(&full_path) {
         ensure_compat_video_preview(&state, &cleaned, &full_path, &orig_meta)
             .await
             .unwrap_or_else(|| full_path.clone())
@@ -299,6 +309,110 @@ fn is_video_path(path: &Path) -> bool {
     )
 }
 
+fn is_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+    )
+}
+
+/// 按内容标识（相对路径 + 体积 + 修改时间 + 目标宽度）按需生成并落盘缓存轻量 JPEG 缩略图（零 base64）
+async fn ensure_media_thumbnail(
+    state: &MediaServerState,
+    rel_path: &str,
+    src_path: &Path,
+    meta: &std::fs::Metadata,
+    max_w: u32,
+) -> Option<PathBuf> {
+    let is_vid = is_video_path(src_path);
+    // 已足够轻量的原图（≤ 36 KB）无需再转码，直接返回以降低首次延迟
+    if !is_vid && meta.len() <= 36 * 1024 {
+        return Some(src_path.to_path_buf());
+    }
+
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(b"thumb:");
+    hasher.update(rel_path.as_bytes());
+    hasher.update(b":");
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(mtime.to_le_bytes());
+    hasher.update(max_w.to_le_bytes());
+    let hash_hex = hex::encode(hasher.finalize());
+    let key = &hash_hex[..16];
+
+    let cache_dir = state.root_dir.join("data").join("cache").join("thumbs");
+    let dst_path = cache_dir.join(format!("th_{key}_{max_w}.jpg"));
+    if dst_path.is_file() {
+        return Some(dst_path);
+    }
+
+    let lock_key = format!("th:{key}:{max_w}");
+    let file_lock = {
+        let mut map = state.transcode_locks.lock().await;
+        map.entry(lock_key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _guard = file_lock.lock().await;
+    if dst_path.is_file() {
+        return Some(dst_path);
+    }
+
+    if tokio::fs::create_dir_all(&cache_dir).await.is_err() {
+        return None;
+    }
+
+    let tmp_path = cache_dir.join(format!("th_{key}_{max_w}.tmp.jpg"));
+    let scale_vf = format!(
+        "scale='min({max_w},iw)':'min({max_w},ih)':force_original_aspect_ratio=decrease"
+    );
+
+    let run_once = |seek_sec: Option<&str>| {
+        let mut cmd = Command::new(&state.ffmpeg_bin);
+        hide_window_tokio(&mut cmd);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        if let Some(ss) = seek_sec {
+            cmd.args(["-ss", ss]);
+        }
+        cmd.arg("-i")
+            .arg(src_path)
+            .args(["-frames:v", "1", "-vf", &scale_vf, "-q:v", "4"])
+            .arg(&tmp_path);
+        cmd
+    };
+
+    let ok = if is_vid {
+        let first = run_once(Some("0.15")).status().await.map(|s| s.success()).unwrap_or(false);
+        if first && tmp_path.is_file() {
+            true
+        } else {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            run_once(None).status().await.map(|s| s.success()).unwrap_or(false) && tmp_path.is_file()
+        }
+    } else {
+        run_once(None).status().await.map(|s| s.success()).unwrap_or(false) && tmp_path.is_file()
+    };
+
+    if !ok {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return None;
+    }
+    if tokio::fs::rename(&tmp_path, &dst_path).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return None;
+    }
+    Some(dst_path)
+}
+
 /// 按内容标识（相对路径 + 体积 + 修改时间）将超分 4K/8K 视频流式转码为浏览器 100% 兼容预览件（落盘缓存，零 base64）
 async fn ensure_compat_video_preview(
     state: &MediaServerState,
@@ -343,8 +457,7 @@ async fn ensure_compat_video_preview(
 
     let tmp_path = cache_dir.join(format!("pv_{key}.tmp.mp4"));
     let mut cmd = Command::new(&state.ffmpeg_bin);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    hide_window_tokio(&mut cmd);
     cmd.args([
         "-y",
         "-hide_banner",

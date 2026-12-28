@@ -18,7 +18,7 @@ import {
   IconVideo,
   IconWand
 } from '@tabler/icons-react'
-import { MediaHistoryGallery, type SharedHistoryMediaItem } from '@pixlab-studio/studio'
+import { MediaHistoryGallery, StudioImage, type SharedHistoryMediaItem } from '@pixlab-studio/studio'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
@@ -39,7 +39,7 @@ import {
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog'
-import { buildMediaUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, buildThumbUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
   createAssetId,
   createAudioClipId,
@@ -112,7 +112,10 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
         id: h.id,
         mediaType: h.mediaType,
         url: buildMediaUrl(h.relPath),
-        thumbUrl: h.thumbRelPath ? buildMediaUrl(h.thumbRelPath) : undefined,
+        thumbUrl:
+          h.mediaType === 'audio'
+            ? undefined
+            : buildThumbUrl(h.relPath, h.thumbRelPath, 320),
         filename: h.filename,
         sourceLabel: h.sourceLabel,
         subtitle: h.subtitle || undefined,
@@ -622,11 +625,10 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                 {currentList.map((asset) => {
                   const tag = officialTagForAsset(asset.kind, asset.slotIndex + 1)
                   const preview =
-                    asset.kind === 'image'
-                      ? buildMediaUrl(asset.relPath)
-                      : asset.thumbRelPath
-                        ? buildMediaUrl(asset.thumbRelPath)
-                        : ''
+                    asset.kind === 'audio'
+                      ? ''
+                      : buildThumbUrl(asset.relPath, asset.thumbRelPath, 320)
+                  const fallbackOrig = asset.kind === 'image' ? buildMediaUrl(asset.relPath) : ''
                   return (
                     <ContextMenu key={asset.id}>
                       <ContextMenuTrigger asChild>
@@ -652,7 +654,16 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                             className="relative aspect-[4/3] w-full overflow-hidden bg-[#141518] cursor-pointer"
                           >
                             {preview ? (
-                              <img src={preview} alt={asset.alias} className="size-full object-cover" />
+                              <StudioImage
+                                src={preview}
+                                fallbackSrc={fallbackOrig || null}
+                                compact
+                                loading="lazy"
+                                decoding="async"
+                                draggable={false}
+                                alt={asset.alias}
+                                className="size-full object-cover"
+                              />
                             ) : (
                               <div className="flex size-full items-center justify-center">
                                 {asset.kind === 'video' ? (
@@ -794,7 +805,15 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                         checked ? 'border-[var(--studio-accent)]' : 'border-transparent opacity-70 hover:opacity-100'
                       )}
                     >
-                      <img src={buildMediaUrl(img.relPath)} alt="" className="size-full object-cover" />
+                      <StudioImage
+                        src={buildThumbUrl(img.relPath, img.thumbRelPath, 240)}
+                        fallbackSrc={buildMediaUrl(img.relPath)}
+                        compact
+                        loading="lazy"
+                        draggable={false}
+                        alt=""
+                        className="size-full object-cover"
+                      />
                     </button>
                   )
                 })}
@@ -905,9 +924,11 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           {previewAsset && (
             <div className="studio-stage-bg flex min-h-[300px] max-h-[65vh] items-center justify-center overflow-hidden rounded-xl border border-[var(--studio-border)] p-4">
               {previewAsset.kind === 'image' ? (
-                <img
+                <StudioImage
                   src={buildMediaUrl(previewAsset.relPath)}
+                  fallbackLabel="图片加载失败"
                   alt={previewAsset.alias}
+                  draggable={false}
                   className="max-h-[58vh] max-w-full rounded-lg object-contain shadow-lg"
                 />
               ) : previewAsset.kind === 'video' ? (

@@ -1,7 +1,6 @@
 //! 便携 FFmpeg / FFprobe 封装（零 Python，全程无黑窗执行）
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -9,16 +8,10 @@ use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
 use crate::paths::AppPaths;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+use crate::process::silent_tokio_cmd;
 
 fn silent_cmd(bin: &Path) -> Command {
-    let mut cmd = Command::new(bin);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.stdin(Stdio::null());
-    cmd
+    silent_tokio_cmd(bin)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +198,35 @@ pub async fn generate_thumbnail(paths: &AppPaths, video_path: &Path, out_path: &
         if !fallback.status.success() {
             return Err(AppError::msg("生成视频缩略图失败"));
         }
+    }
+    Ok(())
+}
+
+/// 为静态图片生成轻量 JPEG 缩略图（最大边 480px，落盘文件引用，严禁 base64）
+pub async fn generate_image_thumbnail(
+    paths: &AppPaths,
+    image_path: &Path,
+    out_path: &Path,
+) -> AppResult<()> {
+    if let Some(parent) = out_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let out = silent_cmd(&paths.ffmpeg_bin)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(image_path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(480,iw)':'min(480,ih)':force_original_aspect_ratio=decrease",
+            "-q:v",
+            "4",
+        ])
+        .arg(out_path)
+        .output()
+        .await?;
+    if !out.status.success() || !out_path.exists() {
+        return Err(AppError::msg("生成图片缩略图失败"));
     }
     Ok(())
 }

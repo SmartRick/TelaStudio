@@ -27,7 +27,7 @@ import {
   IconUsers,
   IconX
 } from '@tabler/icons-react'
-import { ShotReferenceSection, type SharedRefAssetItem } from '@pixlab-studio/studio'
+import { ShotReferenceSection, StudioImage, type SharedRefAssetItem } from '@pixlab-studio/studio'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input, Textarea } from '@/components/ui/input'
@@ -42,7 +42,7 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger
 } from '@/components/ui/menus'
-import { buildMediaUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, buildThumbUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
   AUTO_WINDOW_THRESHOLD_SEC,
   buildMentionCatalog,
@@ -152,6 +152,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
         displayNumber: activeSlotNumbers.image.get(img.slotIndex) ?? img.slotIndex + 1,
         alias: img.alias || img.originalName || `图${img.slotIndex + 1}`,
         mediaUrl: buildMediaUrl(img.relPath),
+        thumbUrl: buildThumbUrl(img.relPath, img.thumbRelPath, 320),
         downloadName: img.originalName || undefined,
         mentionTag: officialTagForAsset('image', img.slotIndex + 1)
       })),
@@ -182,6 +183,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
         displayNumber: activeSlotNumbers.video.get(vid.slotIndex) ?? vid.slotIndex + 1,
         alias: vid.alias || vid.originalName || `视${vid.slotIndex + 1}`,
         mediaUrl: buildMediaUrl(vid.relPath),
+        thumbUrl: buildThumbUrl(vid.relPath, vid.thumbRelPath, 320),
         downloadName: vid.originalName || undefined,
         mentionTag: officialTagForAsset('video', vid.slotIndex + 1)
       })),
@@ -673,8 +675,12 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                         className="relative flex aspect-video w-full flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/55 text-xs text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground cursor-pointer"
                       >
                         {refMedia ? (
-                          <img
-                            src={buildMediaUrl(refMedia.relPath)}
+                          <StudioImage
+                            src={buildThumbUrl(refMedia.relPath, null, 400)}
+                            fallbackSrc={buildMediaUrl(refMedia.relPath)}
+                            compact
+                            loading="lazy"
+                            draggable={false}
                             alt={label}
                             className="absolute inset-0 size-full object-cover"
                           />
@@ -874,6 +880,11 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
             value={shot.prompt}
             onChange={handlePromptChange}
             mentions={mentionCatalog}
+            resizable
+            defaultHeight={136}
+            minHeight={96}
+            maxHeight={420}
+            emptyMentionsText="左侧素材库为空，请先导入图片、视频或音色"
             canInsertMention={(tag) => checkCanInsertMentionForShot(project, shot, tag)}
             onBlocked={(reason) => pushToast('error', reason)}
             externalInsert={pendingMentionInsert}
@@ -1134,11 +1145,17 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           key={pin.id}
                           className="flex items-center gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] p-1.5"
                         >
-                          <img
-                            src={buildMediaUrl(pin.relPath)}
-                            alt=""
-                            className="size-10 rounded-md object-cover shrink-0"
-                          />
+                          <div className="size-10 shrink-0 overflow-hidden rounded-md bg-[var(--studio-surface-2)]">
+                            <StudioImage
+                              src={buildThumbUrl(pin.relPath, null, 160)}
+                              fallbackSrc={buildMediaUrl(pin.relPath)}
+                              compact
+                              loading="lazy"
+                              draggable={false}
+                              alt=""
+                              className="size-full object-cover"
+                            />
+                          </div>
                           <div className="flex flex-1 items-center gap-1.5 text-xs">
                             <span className="text-muted-foreground shrink-0">第</span>
                             <Input
@@ -1533,7 +1550,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
           <div className="flex gap-2.5 overflow-x-auto pb-1">
             {shot.takes.map((take, idx) => {
               const isSelected = activeTake?.id === take.id
-              const thumb = take.thumbRelPath ? buildMediaUrl(take.thumbRelPath) : ''
+              const thumb = buildThumbUrl(take.relPath, take.thumbRelPath, 320)
               const verLabel = `V${shot.takes.length - idx}`
               return (
                 <ContextMenu key={take.id}>
@@ -1549,7 +1566,14 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                     >
                       <div className="relative aspect-video w-full overflow-hidden bg-[var(--studio-surface-2)]">
                         {thumb ? (
-                          <img src={thumb} alt="" className="absolute inset-0 size-full object-cover" />
+                          <StudioImage
+                            src={thumb}
+                            compact
+                            loading="lazy"
+                            draggable={false}
+                            alt=""
+                            className="absolute inset-0 size-full object-cover"
+                          />
                         ) : (
                           <div className="flex size-full items-center justify-center text-xs text-white/75">
                             {verLabel}

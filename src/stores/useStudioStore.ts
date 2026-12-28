@@ -130,6 +130,8 @@ interface StudioState {
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let listenersBound = false
 let lastUndoPushAt = 0
+/** 单调递增的工程编辑版本号，防止异步 flushSave 返回旧快照覆盖用户正在输入的文本导致光标跳回开头 */
+let projectEditVersion = 0
 
 const INITIAL_ROUTE = parseStudioRoute()
 
@@ -203,6 +205,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await get().flushSave()
     const projects = await telaApi.listProjects().catch(() => get().projects)
     const nextSection = section ?? get().homeSection
+    projectEditVersion += 1
     syncStudioUrl({ viewMode: 'home', homeSection: nextSection }, 'push')
     set({
       viewMode: 'home',
@@ -235,6 +238,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             ? route.shotId
             : proj.shots[0]?.id ?? null
         lastUndoPushAt = 0
+        projectEditVersion += 1
         updateDocumentTitle({ viewMode: 'project', projectId: proj.id, shotId: targetShotId }, proj.title)
         set({
           activeProject: proj,
@@ -560,6 +564,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const proj = await telaApi.getProject(projectId)
       const firstShot = proj.shots[0]?.id ?? null
       lastUndoPushAt = 0
+      projectEditVersion += 1
       syncStudioUrl(
         { viewMode: 'project', projectId: proj.id, shotId: firstShot },
         'push',
@@ -585,6 +590,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const projects = await telaApi.listProjects()
       const firstShot = proj.shots[0]?.id ?? null
       lastUndoPushAt = 0
+      projectEditVersion += 1
       syncStudioUrl(
         { viewMode: 'project', projectId: proj.id, shotId: firstShot },
         'push',
@@ -785,6 +791,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const ensuredShots = next.shots.length > 0 ? next.shots : [createEmptyShot(1, 'r2v', '')]
     const finalProj: DirectorProject = { ...next, shots: ensuredShots }
     const activeShotExists = ensuredShots.some((s) => s.id === get().activeShotId)
+    projectEditVersion += 1
 
     const now = Date.now()
     let nextUndo = get().undoStack
@@ -818,6 +825,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const prev = stack[stack.length - 1]
     const activeShotExists = prev.shots.some((s) => s.id === get().activeShotId)
     lastUndoPushAt = 0
+    projectEditVersion += 1
     set({
       activeProject: prev,
       activeShotId: activeShotExists ? get().activeShotId : prev.shots[0]?.id ?? null,
@@ -836,6 +844,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const next = stack[stack.length - 1]
     const activeShotExists = next.shots.some((s) => s.id === get().activeShotId)
     lastUndoPushAt = 0
+    projectEditVersion += 1
     set({
       activeProject: next,
       activeShotId: activeShotExists ? get().activeShotId : next.shots[0]?.id ?? null,
@@ -854,16 +863,31 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     const cur = get().activeProject
     if (!cur || !get().dirty) return
+    const saveVersion = projectEditVersion
     set({ saving: true })
     try {
       const saved = await telaApi.saveProject(cur)
       const projects = await telaApi.listProjects()
-      set({
-        activeProject: get().activeProject?.id === saved.id ? saved : get().activeProject,
-        projects,
-        dirty: false,
-        saving: false
-      })
+      if (projectEditVersion === saveVersion && get().activeProject?.id === saved.id) {
+        // 仅同步最新 updatedAt，保持 shots 引用稳定，绝不打断正在输入的光标状态
+        set((s) => ({
+          activeProject:
+            s.activeProject && s.activeProject.id === saved.id
+              ? { ...s.activeProject, updatedAt: saved.updatedAt }
+              : s.activeProject,
+          projects,
+          dirty: false,
+          saving: false
+        }))
+      } else {
+        // 用户在保存网络请求期间继续编辑或切换了项目，禁止用旧快照覆盖最新输入
+        set({ projects, saving: false })
+        if (get().dirty && get().activeProject && !saveTimer) {
+          saveTimer = setTimeout(() => {
+            void get().flushSave()
+          }, 450)
+        }
+      }
     } catch (err) {
       set({ saving: false })
       get().pushToast('error', `保存工程失败：${String(err)}`)

@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { IconMusic, IconRefresh, IconZoomIn } from '@tabler/icons-react'
 import { Button } from '../ui/button'
+import { StudioImage } from '../ui/StudioImage'
 import { openMediaLightbox } from './useMediaLightbox'
 import type { MediaLightboxItem, SharedAssetKind } from '../types/shared'
 import { cn } from '../lib/utils'
@@ -58,11 +59,19 @@ export function MediaHistoryGallery<T extends SharedHistoryMediaItem = SharedHis
   className
 }: MediaHistoryGalleryProps<T>) {
   const [filter, setFilter] = useState<'all' | SharedAssetKind>('all')
+  const [visibleCount, setVisibleCount] = useState(24)
+
+  useEffect(() => {
+    setVisibleCount(24)
+  }, [filter, items.length])
 
   const filtered = useMemo(() => {
     if (filter === 'all') return items
     return items.filter((item) => item.mediaType === filter)
   }, [filter, items])
+
+  const visibleItems = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount])
+  const remainingCount = Math.max(0, filtered.length - visibleItems.length)
 
   const previewItem = (item: T) => {
     if (item.mediaType !== 'image' && item.mediaType !== 'video') return
@@ -123,25 +132,33 @@ export function MediaHistoryGallery<T extends SharedHistoryMediaItem = SharedHis
             {loading ? '加载中…' : emptyText}
           </div>
         ) : (
+          <div className="flex flex-col gap-2.5">
           <div className="grid grid-cols-2 gap-2">
-            {filtered.map((item) => (
+            {visibleItems.map((item) => (
               <div
                 key={item.id}
                 className="group relative overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]"
               >
                 <div className="aspect-square w-full overflow-hidden bg-black/5 dark:bg-black/30">
                   {item.mediaType === 'image' ? (
-                    <img
+                    <StudioImage
                       src={item.thumbUrl || item.url}
+                      fallbackSrc={item.thumbUrl ? item.url : null}
+                      compact
                       loading="lazy"
+                      decoding="async"
+                      draggable={false}
                       alt={item.filename}
                       className="size-full object-cover"
                     />
                   ) : item.mediaType === 'video' ? (
                     item.thumbUrl ? (
-                      <img
+                      <StudioImage
                         src={item.thumbUrl}
+                        compact
                         loading="lazy"
+                        decoding="async"
+                        draggable={false}
                         alt={item.filename}
                         className="size-full object-cover"
                       />
@@ -252,6 +269,18 @@ export function MediaHistoryGallery<T extends SharedHistoryMediaItem = SharedHis
                 </div>
               </div>
             ))}
+          </div>
+          {remainingCount > 0 && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="w-full"
+              onClick={() => setVisibleCount((c) => c + 24)}
+            >
+              加载更多（还有 {remainingCount} 项）
+            </Button>
+          )}
           </div>
         )}
       </div>

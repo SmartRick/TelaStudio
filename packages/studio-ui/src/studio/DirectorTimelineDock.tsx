@@ -300,8 +300,10 @@ const TimelineClipThumb: React.FC<{
 }) => {
   const imgRef = useRef<HTMLImageElement | null>(null)
   const [imgLoading, setImgLoading] = useState(Boolean(src))
+  const [imgError, setImgError] = useState(false)
 
   useLayoutEffect(() => {
+    setImgError(false)
     if (!src) {
       setImgLoading(false)
       return
@@ -318,7 +320,7 @@ const TimelineClipThumb: React.FC<{
 
   return (
     <>
-      {src && (
+      {src && !imgError && (
         <img
           key={src}
           ref={imgRef}
@@ -326,8 +328,14 @@ const TimelineClipThumb: React.FC<{
           alt={alt}
           loading="lazy"
           decoding="async"
-          onLoad={() => setImgLoading(false)}
-          onError={() => setImgLoading(false)}
+          onLoad={() => {
+            setImgLoading(false)
+            setImgError(false)
+          }}
+          onError={() => {
+            setImgLoading(false)
+            setImgError(true)
+          }}
           className={cn(
             'absolute inset-0 size-full object-cover transition-opacity duration-200',
             imgLoading ? 'opacity-0' : loadedOpacityClass

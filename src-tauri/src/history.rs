@@ -23,7 +23,7 @@ use crate::quick_lab;
 
 const MAX_HISTORY_RECORDS: usize = 1000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationRecord {
     pub id: String,
@@ -150,6 +150,60 @@ pub fn new_record_id() -> String {
     format!("gen_{}", &Uuid::new_v4().simple().to_string()[..12])
 }
 
+impl GenerationRecord {
+    /// 构造带通用标识与状态标签的生成历史记录，其余可选字段通过结构体更新语法 `..GenerationRecord::new(...)` 按需填充。
+    pub fn new(
+        source: &str,
+        media_kind: &str,
+        task_kind: &str,
+        status: &str,
+        submitted_at: i64,
+        duration_ms: i64,
+        prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: new_record_id(),
+            source: source.to_string(),
+            source_label: source_label_for(source).into(),
+            media_kind: media_kind.to_string(),
+            task_kind: task_kind.to_string(),
+            task_label: task_label_for(task_kind).into(),
+            status: status.to_string(),
+            submitted_at,
+            finished_at: now_ms(),
+            duration_ms,
+            prompt: prompt.into(),
+            extra_params: Value::Null,
+            ..Default::default()
+        }
+    }
+
+    /// 从 TELA 请求体中提取通用的视频/图像渲染参数字段（宽、高、帧数、步数、CFG、采样器、负面词、音频模式）。
+    pub fn apply_request_body(&mut self, body: &Value) {
+        self.negative_prompt = body
+            .get("prompt_neg")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if self.width.is_none() {
+            self.width = body.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+        }
+        if self.height.is_none() {
+            self.height = body.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+        }
+        self.frames = body.get("frames").and_then(|v| v.as_u64()).map(|n| n as u32);
+        self.steps = body.get("steps").and_then(|v| v.as_u64()).map(|n| n as u32);
+        self.cfg = body.get("cfg").and_then(|v| v.as_f64());
+        self.sampler = body
+            .get("sampler")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        self.audio_mode = body
+            .get("audio")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+    }
+}
+
 pub fn history_file_path(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("generation_history.json")
 }
@@ -176,8 +230,9 @@ pub fn task_label_for(task_kind: &str) -> &'static str {
         "v2v" => "视频重绘",
         "rv2v" => "参考视频重绘",
         "dub" => "无损视频配音",
-        "t2i" => "文生静帧",
-        "i2i" => "参考修图",
+        "t2i" => "文生图",
+        "i2i" => "图片编辑",
+        "refine" => "二次采样细化",
         "upscale" => "超清放大",
         "export" => "影片混音导出",
         _ => "AI 创作",

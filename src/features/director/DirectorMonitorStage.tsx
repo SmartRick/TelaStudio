@@ -48,7 +48,8 @@ import {
   fitMonitorAspectBox,
   MonitorDoubleBufferPlayer,
   MonitorFullscreenBar,
-  MonitorGuideOverlay
+  MonitorGuideOverlay,
+  StudioImage
 } from '@pixlab-studio/studio'
 import { useTimelineAudioEngine } from '@/features/director/useTimelineAudioEngine'
 import type { PlayheadBus } from '@/features/director/playheadBus'
@@ -1743,14 +1744,17 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                   )}
                 >
                   {isRendering && liveJob.previewUrl ? (
-                    <img
+                    <StudioImage
                       src={liveJob.previewUrl}
+                      fallbackLabel="实时预览刷新中"
+                      allowRetry={false}
                       alt="实时预览"
                       className="block size-full bg-black object-contain"
                     />
                   ) : posterUrl ? (
-                    <img
+                    <StudioImage
                       src={posterUrl}
+                      fallbackLabel="参考帧加载失败"
                       alt=""
                       className="block size-full object-contain"
                       onLoad={(e) => {

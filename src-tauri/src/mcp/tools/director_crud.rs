@@ -1,0 +1,564 @@
+//! MCP 导演台项目 CRUD、共享资产池管理与分镜编排工具
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::mcp::tools::diagnostics::{apply_shot_patch, summarize_project_for_agent};
+use crate::mcp::tools::helpers::{
+    download_remote_media_to_uploads, format_mention_tag, is_http_url, next_slot_index, opt_str,
+    req_str,
+};
+use crate::mcp::tools::{McpContext, McpToolOutput};
+use crate::media::ffmpeg;
+use crate::project::store;
+use crate::project::types::{DirectorAsset, DirectorProject, DirectorShot, DirectorSourceClip};
+
+pub(super) async fn tool_director_list_projects(ctx: &McpContext) -> AppResult<McpToolOutput> {
+    let items = store::list_projects(&ctx.paths)?;
+    Ok(McpToolOutput::json(json!({
+        "count": items.len(),
+        "projects": items,
+    })))
+}
+
+pub(super) async fn tool_director_get_project(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let compact = args.get("compact").and_then(|v| v.as_bool()).unwrap_or(false);
+    let proj = store::get_project(&ctx.paths, &project_id)?;
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &proj, compact, false,
+    )))
+}
+
+pub(super) async fn tool_director_create_project(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let title = opt_str(args, "title");
+    let template = opt_str(args, "template");
+    let aspect = opt_str(args, "aspectRatio");
+    let mut proj = store::create_project(
+        &ctx.paths,
+        title,
+        template.as_deref(),
+        aspect.as_deref(),
+    )?;
+
+    if let Some(cp) = args.get("commonPrompt").and_then(|v| v.as_str()) {
+        proj.shared.common_prompt = cp.trim().to_string();
+    }
+    if let Some(arr) = args.get("shots").and_then(|v| v.as_array()) {
+        if !arr.is_empty() {
+            let mut next_shots = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let mut s = store::make_default_shot(i + 1, "r2v", "");
+                apply_shot_patch(&mut s, item, &proj.shared);
+                next_shots.push(s);
+            }
+            proj.shots = next_shots;
+        }
+    }
+
+    let saved = store::save_project(&ctx.paths, proj)?;
+    ctx.emit_projects_changed(Some(&saved.id));
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &saved, false, true,
+    )))
+}
+
+pub(super) async fn tool_director_update_project(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let mut proj = store::get_project(&ctx.paths, &project_id)?;
+
+    if let Some(t) = opt_str(args, "title") {
+        proj.title = t;
+    }
+    if let Some(d) = args.get("description").and_then(|v| v.as_str()) {
+        proj.description = d.trim().to_string();
+    }
+    if let Some(cp) = args.get("commonPrompt").and_then(|v| v.as_str()) {
+        proj.shared.common_prompt = cp.trim().to_string();
+    }
+    if let Some(ce) = args.get("commonEnabled").and_then(|v| v.as_bool()) {
+        proj.shared.common_enabled = ce;
+    }
+    if let Some(vtm) = args.get("videoTrackMuted").and_then(|v| v.as_bool()) {
+        proj.video_track_muted = vtm;
+    }
+    if let Some(vtv) = args.get("videoTrackVolume").and_then(|v| v.as_f64()) {
+        proj.video_track_volume = vtv.clamp(0.0, 2.0);
+    }
+
+    if let Some(canvas) = args.get("canvas").and_then(|v| v.as_object()) {
+        if let Some(ar) = canvas.get("aspectRatio").and_then(|v| v.as_str()) {
+            proj.canvas.aspect_ratio = ar.trim().to_string();
+        }
+        if let Some(mp) = canvas.get("megapixels").and_then(|v| v.as_f64()) {
+            proj.canvas.megapixels = mp.clamp(0.2, 2.5);
+        }
+        if let Some(cw) = canvas.get("customWidth").and_then(|v| v.as_u64()) {
+            proj.canvas.custom_width = (cw as u32).clamp(256, 4096);
+        }
+        if let Some(ch) = canvas.get("customHeight").and_then(|v| v.as_u64()) {
+            proj.canvas.custom_height = (ch as u32).clamp(256, 4096);
+        }
+        if let Some(fps) = canvas.get("fps").and_then(|v| v.as_u64()) {
+            proj.canvas.fps = (fps as u32).clamp(12, 60);
+        }
+        if let Some(am) = canvas.get("audioMode").and_then(|v| v.as_str()) {
+            if matches!(am, "generate" | "mute" | "source") {
+                proj.canvas.audio_mode = am.to_string();
+            }
+        }
+    }
+
+    if let Some(pipe) = args.get("pipeline").and_then(|v| v.as_object()) {
+        if let Some(preset) = pipe.get("preset").and_then(|v| v.as_str()) {
+            if matches!(preset, "turbo_draft" | "standard" | "spectral_fast" | "master_vsr") {
+                proj.pipeline.preset = preset.to_string();
+            }
+        }
+        if let Some(steps) = pipe.get("steps").and_then(|v| v.as_u64()) {
+            proj.pipeline.steps = (steps as u32).clamp(1, 60);
+        }
+        if let Some(cfg) = pipe.get("cfg").and_then(|v| v.as_f64()) {
+            proj.pipeline.cfg = cfg.clamp(1.0, 12.0);
+        }
+        if let Some(neg) = pipe.get("negativePrompt").and_then(|v| v.as_str()) {
+            proj.pipeline.negative_prompt = neg.to_string();
+        }
+        if let Some(sampler) = pipe.get("sampler").and_then(|v| v.as_str()) {
+            proj.pipeline.sampler = sampler.to_string();
+        }
+        if let Some(seed) = pipe.get("seed").and_then(|v| v.as_i64()) {
+            proj.pipeline.seed = seed;
+        }
+        if let Some(ars) = pipe.get("autoRandomSeed").and_then(|v| v.as_bool()) {
+            proj.pipeline.auto_random_seed = ars;
+        }
+        if let Some(utl) = pipe.get("useTurboLora").and_then(|v| v.as_bool()) {
+            proj.pipeline.use_turbo_lora = utl;
+        }
+        if let Some(ts) = pipe.get("turboStrength").and_then(|v| v.as_f64()) {
+            proj.pipeline.turbo_strength = ts.clamp(0.1, 2.0);
+        }
+        if let Some(te) = pipe.get("turboEngine").and_then(|v| v.as_str()) {
+            if matches!(te, "auto" | "anyflow2" | "pih3_4step" | "pih3_2step" | "fasth3") {
+                proj.pipeline.turbo_engine = te.to_string();
+            }
+        }
+        if let Some(sm) = pipe.get("spectralMode").and_then(|v| v.as_str()) {
+            if matches!(sm, "off" | "on" | "speed") {
+                proj.pipeline.spectral_mode = sm.to_string();
+            }
+        }
+        if let Some(sc) = pipe.get("stepCache").and_then(|v| v.as_str()) {
+            if matches!(sc, "off" | "liteca" | "tea") {
+                proj.pipeline.step_cache = sc.to_string();
+            }
+        }
+        if let Some(up) = pipe.get("upscaler").and_then(|v| v.as_str()) {
+            if matches!(up, "none" | "relayvsr" | "relayvsr-x4" | "seedvr2" | "seedvr2-7b") {
+                proj.pipeline.upscaler = up.to_string();
+            }
+        }
+        if let Some(lu) = pipe.get("latentUpscaler").and_then(|v| v.as_str()) {
+            if matches!(lu, "none" | "h3_3d") {
+                proj.pipeline.latent_upscaler = lu.to_string();
+            }
+        }
+        if let Some(co) = pipe.get("codecOpsd").and_then(|v| v.as_bool()) {
+            proj.pipeline.codec_opsd = co;
+        }
+        if let Some(wf) = pipe.get("windowFrames").and_then(|v| v.as_u64()) {
+            proj.pipeline.window_frames = (wf as u32).min(362);
+        }
+        if let Some(wo) = pipe.get("windowOverlap").and_then(|v| v.as_u64()) {
+            proj.pipeline.window_overlap = (wo as u32).min(120);
+        }
+        if let Some(v) = pipe.get("fl2vaModel") {
+            proj.pipeline.fl2va_model = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(v) = pipe.get("ref2vaModel") {
+            proj.pipeline.ref2va_model = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(v) = pipe.get("fl2vaTurboLora") {
+            proj.pipeline.fl2va_turbo_lora = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(v) = pipe.get("ref2vaTurboLora") {
+            proj.pipeline.ref2va_turbo_lora = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    let saved = store::save_project(&ctx.paths, proj)?;
+    ctx.emit_projects_changed(Some(&saved.id));
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &saved, false, true,
+    )))
+}
+
+pub(super) async fn tool_director_delete_project(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    store::delete_project(&ctx.paths, &project_id)?;
+    ctx.emit_projects_changed(None);
+    Ok(McpToolOutput::json(json!({ "ok": true, "deletedProjectId": project_id })))
+}
+
+pub(super) async fn tool_director_manage_assets(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let action = req_str(args, "action")?;
+    let kind = opt_str(args, "kind").unwrap_or_else(|| "image".to_string());
+    if !matches!(kind.as_str(), "image" | "video" | "audio") {
+        return Err(AppError::msg("kind 必须为 image / video / audio"));
+    }
+
+    let mut proj = store::get_project(&ctx.paths, &project_id)?;
+
+    match action.as_str() {
+        "add" => {
+            let default_ext = match kind.as_str() {
+                "video" => "mp4",
+                "audio" => "wav",
+                _ => "png",
+            };
+            let (rel_path, orig_name) = if let Some(url) = opt_str(args, "mediaUrl")
+                .or_else(|| opt_str(args, "localPath").filter(|s| is_http_url(s)))
+            {
+                let downloaded =
+                    download_remote_media_to_uploads(&ctx.paths, &url, default_ext).await?;
+                let res = store::import_file_into_project(
+                    &ctx.paths,
+                    &project_id,
+                    &downloaded,
+                    "assets",
+                );
+                ctx.paths.cleanup_uploaded_temp_file(&downloaded);
+                res?
+            } else if let Some(lp) = opt_str(args, "localPath") {
+                let p = PathBuf::from(&lp);
+                let res = store::import_file_into_project(&ctx.paths, &project_id, &p, "assets");
+                ctx.paths.cleanup_uploaded_temp_file(&p);
+                res?
+            } else if let Some(rp) = opt_str(args, "relPath") {
+                let abs = ctx.paths.resolve_safe_rel_path(&rp)?;
+                if !abs.is_file() {
+                    return Err(AppError::msg(format!("文件不存在: {rp}")));
+                }
+                let prefix = format!("projects/{project_id}/");
+                if rp.starts_with(&prefix) {
+                    let name = abs
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("asset")
+                        .to_string();
+                    (rp, name)
+                } else {
+                    store::import_file_into_project(&ctx.paths, &project_id, &abs, "assets")?
+                }
+            } else {
+                return Err(AppError::msg("add 需要传入 localPath、mediaUrl 或 relPath"));
+            };
+
+            let list = match kind.as_str() {
+                "video" => &mut proj.shared.videos,
+                "audio" => &mut proj.shared.audios,
+                _ => &mut proj.shared.images,
+            };
+            let slot_idx = next_slot_index(list);
+            let default_alias = match kind.as_str() {
+                "video" => format!("参考视频{}", slot_idx + 1),
+                "audio" => format!("参考音色{}", slot_idx + 1),
+                _ => format!("角色{}", slot_idx + 1),
+            };
+            let alias = opt_str(args, "alias").unwrap_or(default_alias);
+            let asset = DirectorAsset {
+                id: format!("asset_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                kind: kind.clone(),
+                slot_index: slot_idx,
+                alias: alias.clone(),
+                rel_path: rel_path.clone(),
+                original_name: Some(orig_name),
+                thumb_rel_path: None,
+            };
+            let mention_tag = format_mention_tag(&kind, slot_idx);
+            let asset_id = asset.id.clone();
+            list.push(asset);
+
+            let saved = store::save_project(&ctx.paths, proj)?;
+            ctx.emit_projects_changed(Some(&saved.id));
+            Ok(McpToolOutput::json(json!({
+                "ok": true,
+                "asset": {
+                    "id": asset_id,
+                    "kind": kind,
+                    "slotIndex": slot_idx,
+                    "alias": alias,
+                    "mentionTag": mention_tag,
+                    "aliasTag": format!("@{alias}"),
+                    "relPath": rel_path,
+                }
+            })))
+        }
+        "rename" => {
+            let new_alias = req_str(args, "newAlias")?;
+            let asset_id = opt_str(args, "assetId");
+            let old_alias = opt_str(args, "alias");
+            let list = match kind.as_str() {
+                "video" => &mut proj.shared.videos,
+                "audio" => &mut proj.shared.audios,
+                _ => &mut proj.shared.images,
+            };
+            let target = list
+                .iter_mut()
+                .find(|a| {
+                    asset_id.as_deref() == Some(a.id.as_str())
+                        || old_alias.as_deref() == Some(a.alias.as_str())
+                })
+                .ok_or_else(|| AppError::msg("未找到目标资产"))?;
+            target.alias = new_alias.clone();
+            let slot_idx = target.slot_index;
+            let saved = store::save_project(&ctx.paths, proj)?;
+            ctx.emit_projects_changed(Some(&saved.id));
+            Ok(McpToolOutput::json(json!({
+                "ok": true,
+                "alias": new_alias,
+                "mentionTag": format_mention_tag(&kind, slot_idx)
+            })))
+        }
+        "remove" => {
+            let asset_id = opt_str(args, "assetId");
+            let old_alias = opt_str(args, "alias");
+            let list = match kind.as_str() {
+                "video" => &mut proj.shared.videos,
+                "audio" => &mut proj.shared.audios,
+                _ => &mut proj.shared.images,
+            };
+            let pos = list
+                .iter()
+                .position(|a| {
+                    asset_id.as_deref() == Some(a.id.as_str())
+                        || old_alias.as_deref() == Some(a.alias.as_str())
+                })
+                .ok_or_else(|| AppError::msg("未找到目标资产"))?;
+            let removed = list.remove(pos);
+            let saved = store::save_project(&ctx.paths, proj)?;
+            ctx.emit_projects_changed(Some(&saved.id));
+            Ok(McpToolOutput::json(json!({
+                "ok": true,
+                "removedAssetId": removed.id,
+                "removedAlias": removed.alias
+            })))
+        }
+        "set_source_video" => {
+            let (rel_path, orig_name) = if let Some(url) = opt_str(args, "mediaUrl")
+                .or_else(|| opt_str(args, "localPath").filter(|s| is_http_url(s)))
+            {
+                let downloaded =
+                    download_remote_media_to_uploads(&ctx.paths, &url, "mp4").await?;
+                let res = store::import_file_into_project(
+                    &ctx.paths,
+                    &project_id,
+                    &downloaded,
+                    "assets",
+                );
+                ctx.paths.cleanup_uploaded_temp_file(&downloaded);
+                res?
+            } else if let Some(lp) = opt_str(args, "localPath") {
+                let p = PathBuf::from(&lp);
+                let res = store::import_file_into_project(&ctx.paths, &project_id, &p, "assets");
+                ctx.paths.cleanup_uploaded_temp_file(&p);
+                res?
+            } else if let Some(rp) = opt_str(args, "relPath") {
+                let abs = ctx.paths.resolve_safe_rel_path(&rp)?;
+                if !abs.is_file() {
+                    return Err(AppError::msg(format!("源视频文件不存在: {rp}")));
+                }
+                let prefix = format!("projects/{project_id}/");
+                if rp.starts_with(&prefix) {
+                    let name = abs
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("source.mp4")
+                        .to_string();
+                    (rp, name)
+                } else {
+                    store::import_file_into_project(&ctx.paths, &project_id, &abs, "assets")?
+                }
+            } else {
+                return Err(AppError::msg(
+                    "set_source_video 需要传入 localPath、mediaUrl 或 relPath",
+                ));
+            };
+
+            let abs = ctx.paths.resolve_safe_rel_path(&rel_path)?;
+            let probed = ffmpeg::probe_video(&ctx.paths, &abs).await.ok();
+            let clip = DirectorSourceClip {
+                id: format!("clip_{}", &Uuid::new_v4().simple().to_string()[..10]),
+                rel_path: rel_path.clone(),
+                original_name: Some(orig_name),
+                width: probed.as_ref().map(|p| p.width).unwrap_or(0),
+                height: probed.as_ref().map(|p| p.height).unwrap_or(0),
+                fps: probed.as_ref().map(|p| p.fps).unwrap_or(24.0),
+                duration_sec: probed.as_ref().map(|p| p.duration_sec).unwrap_or(5.0),
+                frame_count: probed.as_ref().map(|p| p.frame_count).unwrap_or(120),
+                has_audio: probed.as_ref().map(|p| p.has_audio).unwrap_or(false),
+            };
+            proj.source_timeline.clips = vec![clip.clone()];
+            let saved = store::save_project(&ctx.paths, proj)?;
+            ctx.emit_projects_changed(Some(&saved.id));
+            Ok(McpToolOutput::json(json!({
+                "ok": true,
+                "sourceClip": clip,
+            })))
+        }
+        "clear_source_video" => {
+            proj.source_timeline.clips.clear();
+            let saved = store::save_project(&ctx.paths, proj)?;
+            ctx.emit_projects_changed(Some(&saved.id));
+            Ok(McpToolOutput::json(json!({
+                "ok": true,
+                "sourceTimeline": saved.source_timeline,
+            })))
+        }
+        other => Err(AppError::msg(format!("不支持的 action: {other}"))),
+    }
+}
+
+pub(super) async fn tool_director_arrange_shots(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let action = req_str(args, "action")?;
+    let compact = args.get("compact").and_then(|v| v.as_bool()).unwrap_or(true);
+    let mut proj = store::get_project(&ctx.paths, &project_id)?;
+    let shared_snapshot = proj.shared.clone();
+
+    match action.as_str() {
+        "add" => {
+            let patch = args.get("shot").unwrap_or(&Value::Null);
+            let mut s = store::make_default_shot(proj.shots.len() + 1, "r2v", "");
+            apply_shot_patch(&mut s, patch, &shared_snapshot);
+            if let Some(ins) = args.get("insertIndex").and_then(|v| v.as_u64()) {
+                let pos = (ins as usize).min(proj.shots.len());
+                proj.shots.insert(pos, s);
+            } else {
+                proj.shots.push(s);
+            }
+        }
+        "update" => {
+            let patch = args
+                .get("shot")
+                .ok_or_else(|| AppError::msg("update 缺少 shot 对象"))?;
+            let idx = locate_shot_index(&proj, args)?;
+            apply_shot_patch(&mut proj.shots[idx], patch, &shared_snapshot);
+        }
+        "batch_update" => {
+            let arr = args
+                .get("updates")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| AppError::msg("batch_update 缺少 updates 数组"))?;
+            for item in arr {
+                let idx = locate_shot_index(&proj, item)?;
+                let patch = item.get("shot").unwrap_or(item);
+                apply_shot_patch(&mut proj.shots[idx], patch, &shared_snapshot);
+            }
+        }
+        "remove" => {
+            if proj.shots.len() <= 1 {
+                return Err(AppError::msg("至少需保留 1 个分镜"));
+            }
+            let idx = locate_shot_index(&proj, args)?;
+            proj.shots.remove(idx);
+        }
+        "reorder" => {
+            let ids = args
+                .get("orderShotIds")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| AppError::msg("reorder 缺少 orderShotIds 数组"))?;
+            let mut by_id: BTreeMap<String, DirectorShot> = proj
+                .shots
+                .drain(..)
+                .map(|s| (s.id.clone(), s))
+                .collect();
+            let mut reordered = Vec::new();
+            for v in ids {
+                if let Some(id) = v.as_str() {
+                    if let Some(s) = by_id.remove(id) {
+                        reordered.push(s);
+                    }
+                }
+            }
+            for (_, rest) in by_id {
+                reordered.push(rest);
+            }
+            proj.shots = reordered;
+        }
+        "replace_all" => {
+            let arr = args
+                .get("shots")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| AppError::msg("replace_all 缺少 shots 数组"))?;
+            if arr.is_empty() {
+                return Err(AppError::msg("shots 数组不能为空"));
+            }
+            let mut next_shots = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let mut s = store::make_default_shot(i + 1, "r2v", "");
+                apply_shot_patch(&mut s, item, &shared_snapshot);
+                next_shots.push(s);
+            }
+            proj.shots = next_shots;
+        }
+        other => return Err(AppError::msg(format!("不支持的 action: {other}"))),
+    }
+
+    let saved = store::save_project(&ctx.paths, proj)?;
+    ctx.emit_projects_changed(Some(&saved.id));
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &saved, compact, true,
+    )))
+}
+
+pub(super) fn locate_shot_index(proj: &DirectorProject, args: &Value) -> AppResult<usize> {
+    if let Some(sid) = opt_str(args, "shotId") {
+        return proj
+            .shots
+            .iter()
+            .position(|s| s.id == sid)
+            .ok_or_else(|| AppError::msg(format!("找不到分镜: {sid}")));
+    }
+    if let Some(idx) = args.get("shotIndex").and_then(|v| v.as_u64()) {
+        let i = idx as usize;
+        if i < proj.shots.len() {
+            return Ok(i);
+        }
+        return Err(AppError::msg(format!("shotIndex 越界: {i}")));
+    }
+    Err(AppError::msg("请传入 shotId 或 shotIndex"))
+}
+
+
+pub(super) async fn tool_director_duplicate_project(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let cloned = store::duplicate_project(&ctx.paths, &project_id)?;
+    ctx.emit_projects_changed(Some(&cloned.id));
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &cloned, false, false,
+    )))
+}
+

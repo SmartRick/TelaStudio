@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { AtSign, Image as ImageIcon, Music, Video } from 'lucide-react'
 import { Button } from '../ui/button'
 import { Badge } from '../ui/badge'
+import { StudioImage } from '../ui/StudioImage'
 import {
   DIRECTOR_CAMERA_CHIPS,
   tokenizePromptWithMentions
@@ -27,6 +28,13 @@ export interface MentionPromptEditorProps {
   dropdownPlacement?: 'bottom' | 'top'
   showCameraChips?: boolean
   showMentionButton?: boolean
+  /** 当可引用素材为空时弹出菜单的提示语 */
+  emptyMentionsText?: string
+  /** 启用底部可视化拖拽手柄，支持上下自由调整输入框高度 */
+  resizable?: boolean
+  defaultHeight?: number
+  minHeight?: number
+  maxHeight?: number
   canInsertMention?: (tag: string, pendingTags?: string[]) => { ok: boolean; reason?: string }
   onBlocked?: (reason: string) => void
   onSelectMention?: (item: SharedMentionItem) => void
@@ -96,22 +104,137 @@ function serializeNode(node: Node, isRoot = false): string {
 }
 
 function ensureTrailingSentinelBr(el: HTMLElement) {
+  const sentinels = Array.from(el.querySelectorAll('br[data-sentinel="1"]'))
   const last = el.lastChild
   if (
-    last &&
-    last.nodeName === 'BR' &&
-    (last as HTMLElement).getAttribute('data-sentinel') === '1' &&
-    last.previousSibling?.nodeName === 'BR'
+    sentinels.length === 1 &&
+    sentinels[0] === last &&
+    last?.previousSibling?.nodeName === 'BR'
   ) {
     return
   }
-  el.querySelectorAll('br[data-sentinel="1"]').forEach((n) => n.remove())
+  if (sentinels.length === 0 && !(last && last.nodeName === 'BR')) {
+    return
+  }
+  sentinels.forEach((n) => n.remove())
   const nextLast = el.lastChild
   if (nextLast && nextLast.nodeName === 'BR') {
     const sentinel = document.createElement('br')
     sentinel.setAttribute('data-sentinel', '1')
     el.appendChild(sentinel)
   }
+}
+
+function getChildIndex(node: Node): number {
+  const parent = node.parentNode
+  if (!parent) return -1
+  return Array.prototype.indexOf.call(parent.childNodes, node)
+}
+
+/** 精确判断某个 @ 块是否被当前非折叠选区真正覆盖（排除仅贴靠边缘未包含芯片的情况） */
+function isChipCoveredByRange(range: Range, chip: HTMLSpanElement): boolean {
+  if (range.collapsed || !chip.isConnected) return false
+  if (!range.intersectsNode(chip)) return false
+  const parent = chip.parentNode
+  if (!parent) return false
+  const idx = getChildIndex(chip)
+  if (idx < 0) return false
+  if (range.endContainer === parent && range.endOffset <= idx) return false
+  if (range.startContainer === parent && range.startOffset >= idx + 1) return false
+  return true
+}
+
+/** 计算当前光标在序列化字符串中的逻辑字符偏移，便于外部 value 同步时无损恢复光标 */
+function getLogicalCaretOffset(root: HTMLElement): number | null {
+  const sel = window.getSelection()
+  if (!sel || sel.rangeCount === 0) return null
+  const r = sel.getRangeAt(0)
+  if (!root.contains(r.startContainer)) return null
+  try {
+    const prefix = document.createRange()
+    prefix.setStart(root, 0)
+    prefix.setEnd(r.startContainer, r.startOffset)
+    return serializeNode(prefix.cloneContents(), false).length
+  } catch {
+    return null
+  }
+}
+
+/** 根据逻辑字符偏移恢复光标位置（始终落在文本精确字符处或 @ 芯片前后，绝不跳回开头） */
+function restoreLogicalCaretOffset(root: HTMLElement, targetOffset: number): Range | null {
+  const sel = window.getSelection()
+  if (!sel) return null
+  const clamped = Math.max(0, targetOffset)
+  const r = document.createRange()
+  let acc = 0
+  const children = Array.from(root.childNodes)
+
+  for (const child of children) {
+    if (child.nodeType === Node.ELEMENT_NODE) {
+      const cel = child as HTMLElement
+      if (cel.tagName === 'BR') {
+        if (cel.getAttribute('data-sentinel') === '1') continue
+        if (clamped <= acc) {
+          r.setStartBefore(cel)
+          r.collapse(true)
+          sel.removeAllRanges()
+          sel.addRange(r)
+          return r
+        }
+        acc += 1
+        if (clamped === acc) {
+          r.setStartAfter(cel)
+          r.collapse(true)
+          sel.removeAllRanges()
+          sel.addRange(r)
+          return r
+        }
+        continue
+      }
+      if (isMentionChip(cel)) {
+        const len = (cel.getAttribute('data-mention-tag') || '').length
+        if (clamped <= acc) {
+          r.setStartBefore(cel)
+          r.collapse(true)
+          sel.removeAllRanges()
+          sel.addRange(r)
+          return r
+        }
+        acc += len
+        if (clamped <= acc) {
+          r.setStartAfter(cel)
+          r.collapse(true)
+          sel.removeAllRanges()
+          sel.addRange(r)
+          return r
+        }
+        continue
+      }
+    }
+    if (child.nodeType === Node.TEXT_NODE) {
+      const text = child as Text
+      const len = text.data.length
+      if (clamped <= acc + len) {
+        r.setStart(text, Math.max(0, Math.min(len, clamped - acc)))
+        r.collapse(true)
+        sel.removeAllRanges()
+        sel.addRange(r)
+        return r
+      }
+      acc += len
+    }
+  }
+
+  const last = root.lastChild
+  if (last && last.nodeName === 'BR' && (last as HTMLElement).getAttribute('data-sentinel') === '1') {
+    r.setStartBefore(last)
+  } else {
+    r.selectNodeContents(root)
+    r.collapse(false)
+  }
+  sel.removeAllRanges()
+  sel.addRange(r)
+  return r
 }
 
 export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, MentionPromptEditorProps>(
@@ -126,6 +249,11 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       dropdownPlacement = 'bottom',
       showCameraChips = true,
       showMentionButton = true,
+      emptyMentionsText = '暂无可引用素材，请先添加图片、视频或音色',
+      resizable = false,
+      defaultHeight,
+      minHeight: minHeightProp,
+      maxHeight: maxHeightProp = 460,
       canInsertMention,
       onBlocked,
       onSelectMention,
@@ -142,6 +270,14 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
     const triggerRef = useRef<{ node: Text; atOffset: number; endOffset: number } | null>(null)
     const isComposingRef = useRef(false)
     const lastCompEndTsRef = useRef(0)
+    const pendingExternalValueRef = useRef<string | null>(null)
+    const chipPointerDownRef = useRef<{ chip: HTMLSpanElement; x: number; y: number } | null>(null)
+
+    const computedMinHeight =
+      minHeightProp ?? (compact ? Math.max(76, rows * 22 + 16) : Math.max(116, rows * 26 + 24))
+    const initialResizableHeight = defaultHeight ?? computedMinHeight
+    const [editorHeight, setEditorHeight] = useState(initialResizableHeight)
+    const [resizing, setResizing] = useState(false)
 
     const activeHoverChipRef = useRef<HTMLSpanElement | null>(null)
     const hoverTimerRef = useRef<number | null>(null)
@@ -206,7 +342,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         // Suppress native browser tooltip on image/video chips so our floating preview card never collides
         chip.title = missing ? '未找到对应素材' : kind === 'audio' ? item.displayLabel : ''
         chip.className = [
-          'inline-flex items-center gap-1.5 align-middle mx-0.5 my-[1px] rounded-md border font-medium leading-none select-none cursor-pointer transition-colors',
+          'inline-flex items-center gap-1.5 align-middle mx-0.5 my-[1px] rounded-md border font-medium leading-none cursor-pointer transition-[color,background-color,border-color,box-shadow]',
           compact ? 'px-1.5 py-[2px] text-[12.5px]' : 'px-2 py-[3px] text-[13.5px]',
           missing
             ? 'border-dashed border-rose-500/55 bg-rose-500/10 text-rose-600 line-through dark:text-rose-300'
@@ -214,23 +350,31 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
               ? 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300'
               : kind === 'audio'
                 ? 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300'
-                : 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                : 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+          // 选中态高亮：无论是单击选中、拖拽框选、Shift+方向键还是 Ctrl+A 均呈现清晰选中反馈
+          'data-[chip-selected=true]:border-[var(--studio-accent)] data-[chip-selected=true]:bg-blue-500/22 data-[chip-selected=true]:text-blue-700 dark:data-[chip-selected=true]:bg-blue-500/32 dark:data-[chip-selected=true]:text-blue-100 data-[chip-selected=true]:ring-2 data-[chip-selected=true]:ring-[var(--studio-accent)]/75 data-[chip-selected=true]:ring-offset-1 data-[chip-selected=true]:ring-offset-[var(--studio-surface)] data-[chip-selected=true]:shadow-xs'
         ].join(' ')
 
         chip.replaceChildren()
         const thumbSize = compact ? 'h-[16px] w-[16px]' : 'h-[20px] w-[20px]'
+        const makeFallbackIcon = () => {
+          const wrap = document.createElement('span')
+          wrap.className = `inline-flex ${thumbSize} shrink-0 items-center justify-center rounded-[4px] bg-black/8 dark:bg-white/10 pointer-events-none`
+          wrap.innerHTML = ICON_SVG[kind]
+          return wrap
+        }
         if (item?.thumbUrl) {
           const img = document.createElement('img')
           img.src = item.thumbUrl
           img.alt = ''
           img.draggable = false
           img.className = `${thumbSize} shrink-0 rounded-[4px] object-cover pointer-events-none`
+          img.onerror = () => {
+            if (img.isConnected) img.replaceWith(makeFallbackIcon())
+          }
           chip.appendChild(img)
         } else {
-          const wrap = document.createElement('span')
-          wrap.className = `inline-flex ${thumbSize} shrink-0 items-center justify-center rounded-[4px] bg-black/8 dark:bg-white/10 pointer-events-none`
-          wrap.innerHTML = ICON_SVG[kind]
-          chip.appendChild(wrap)
+          chip.appendChild(makeFallbackIcon())
         }
 
         const label = document.createElement('span')
@@ -276,13 +420,103 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       [buildFragmentFromText]
     )
 
+    const syncSelectedChips = useCallback(() => {
+      const el = editorRef.current
+      if (!el) return
+      const chips = el.querySelectorAll<HTMLSpanElement>('span[data-mention-tag]')
+      if (chips.length === 0) return
+
+      const sel = window.getSelection()
+      const hasActiveRange = Boolean(
+        sel &&
+          sel.rangeCount > 0 &&
+          !sel.isCollapsed &&
+          el.contains(sel.getRangeAt(0).commonAncestorContainer)
+      )
+      const range = hasActiveRange && sel ? sel.getRangeAt(0) : null
+      chips.forEach((chip) => {
+        const selected = Boolean(range && isChipCoveredByRange(range, chip))
+        if (selected) {
+          if (chip.getAttribute('data-chip-selected') !== 'true') {
+            chip.setAttribute('data-chip-selected', 'true')
+          }
+        } else if (chip.hasAttribute('data-chip-selected')) {
+          chip.removeAttribute('data-chip-selected')
+        }
+      })
+    }, [])
+
+    const clearSelectedChipStyles = useCallback(() => {
+      const el = editorRef.current
+      if (!el) return
+      el.querySelectorAll<HTMLSpanElement>('span[data-mention-tag][data-chip-selected]').forEach((chip) => {
+        chip.removeAttribute('data-chip-selected')
+      })
+    }, [])
+
+    const getSingleSelectedChip = useCallback((): HTMLSpanElement | null => {
+      const el = editorRef.current
+      const sel = window.getSelection()
+      if (!el || !sel || sel.isCollapsed || sel.rangeCount === 0) return null
+      const r = sel.getRangeAt(0)
+      if (!el.contains(r.commonAncestorContainer)) return null
+      if (
+        r.startContainer === r.endContainer &&
+        r.startContainer.nodeType === Node.ELEMENT_NODE &&
+        r.endOffset - r.startOffset === 1
+      ) {
+        const candidate = r.startContainer.childNodes[r.startOffset]
+        if (isMentionChip(candidate)) return candidate
+      }
+      return null
+    }, [])
+
+    const selectChipNode = useCallback(
+      (chip: HTMLSpanElement) => {
+        const el = editorRef.current
+        const sel = window.getSelection()
+        if (!el || !sel || !chip.isConnected || !el.contains(chip)) return
+        el.focus()
+        const r = document.createRange()
+        r.selectNode(chip)
+        sel.removeAllRanges()
+        sel.addRange(r)
+        savedRangeRef.current = r.cloneRange()
+        syncSelectedChips()
+      },
+      [syncSelectedChips]
+    )
+
+    useEffect(() => {
+      const onSelectionChange = () => {
+        syncSelectedChips()
+      }
+      document.addEventListener('selectionchange', onSelectionChange)
+      return () => document.removeEventListener('selectionchange', onSelectionChange)
+    }, [syncSelectedChips])
+
     useEffect(() => {
       const normalized = value || ''
-      if (normalized !== lastEmittedRef.current) {
-        lastEmittedRef.current = normalized
-        rebuildDomFromValue(normalized)
+      if (isComposingRef.current) {
+        pendingExternalValueRef.current = normalized
+        return
       }
-    }, [value, rebuildDomFromValue])
+      const el = editorRef.current
+      const domSerialized = el ? serializeNode(el, true) : ''
+      if (normalized === lastEmittedRef.current || (el && normalized === domSerialized)) {
+        lastEmittedRef.current = normalized
+        return
+      }
+      lastEmittedRef.current = normalized
+      const hadFocus = Boolean(el && document.activeElement === el)
+      const prevCaret = hadFocus && el ? getLogicalCaretOffset(el) : null
+      rebuildDomFromValue(normalized)
+      if (hadFocus && el && prevCaret !== null) {
+        const restored = restoreLogicalCaretOffset(el, Math.min(prevCaret, normalized.length))
+        if (restored) savedRangeRef.current = restored.cloneRange()
+      }
+      syncSelectedChips()
+    }, [value, rebuildDomFromValue, syncSelectedChips])
 
     useEffect(() => {
       rebuildDomFromValue(value || '')
@@ -759,6 +993,29 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       }
 
       if (e.key === 'Backspace') {
+        const el = editorRef.current
+        const sel = window.getSelection()
+        if (el && sel && !sel.isCollapsed && sel.rangeCount > 0) {
+          const r = sel.getRangeAt(0)
+          if (el.contains(r.commonAncestorContainer)) {
+            const hasSelectedChip = Array.from(
+              el.querySelectorAll<HTMLSpanElement>('span[data-mention-tag]')
+            ).some((chip) => isChipCoveredByRange(r, chip))
+            if (hasSelectedChip) {
+              e.preventDefault()
+              r.deleteContents()
+              r.collapse(true)
+              sel.removeAllRanges()
+              sel.addRange(r)
+              savedRangeRef.current = r.cloneRange()
+              ensureTrailingSentinelBr(el)
+              emitChange()
+              syncSelectedChips()
+              setMenuOpen(false)
+              return
+            }
+          }
+        }
         const adj = findAdjacentChip('backward')
         if (adj) {
           e.preventDefault()
@@ -768,22 +1025,46 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
           adj.chip.remove()
           if (prevSib) placeCaretAfterNode(prevSib)
           else if (parent) {
-            const sel = window.getSelection()
-            if (sel) {
+            const sel2 = window.getSelection()
+            if (sel2) {
               const r = document.createRange()
               r.setStart(parent, 0)
               r.collapse(true)
-              sel.removeAllRanges()
-              sel.addRange(r)
+              sel2.removeAllRanges()
+              sel2.addRange(r)
               savedRangeRef.current = r.cloneRange()
             }
           }
           if (editorRef.current) ensureTrailingSentinelBr(editorRef.current)
           emitChange()
+          syncSelectedChips()
           setMenuOpen(false)
           return
         }
       } else if (e.key === 'Delete') {
+        const el = editorRef.current
+        const sel = window.getSelection()
+        if (el && sel && !sel.isCollapsed && sel.rangeCount > 0) {
+          const r = sel.getRangeAt(0)
+          if (el.contains(r.commonAncestorContainer)) {
+            const hasSelectedChip = Array.from(
+              el.querySelectorAll<HTMLSpanElement>('span[data-mention-tag]')
+            ).some((chip) => isChipCoveredByRange(r, chip))
+            if (hasSelectedChip) {
+              e.preventDefault()
+              r.deleteContents()
+              r.collapse(true)
+              sel.removeAllRanges()
+              sel.addRange(r)
+              savedRangeRef.current = r.cloneRange()
+              ensureTrailingSentinelBr(el)
+              emitChange()
+              syncSelectedChips()
+              setMenuOpen(false)
+              return
+            }
+          }
+        }
         const adj = findAdjacentChip('forward')
         if (adj) {
           e.preventDefault()
@@ -791,22 +1072,99 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
           adj.chip.remove()
           if (editorRef.current) ensureTrailingSentinelBr(editorRef.current)
           emitChange()
+          syncSelectedChips()
           setMenuOpen(false)
           return
         }
+      } else if (e.key === 'ArrowLeft' && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        const el = editorRef.current
+        const sel = window.getSelection()
+        if (el && sel && sel.focusNode && el.contains(sel.focusNode)) {
+          let chip: HTMLSpanElement | null = null
+          const fNode = sel.focusNode
+          const fOff = sel.focusOffset
+          if (fNode.nodeType === Node.ELEMENT_NODE && fOff > 0) {
+            const prev = fNode.childNodes[fOff - 1]
+            if (isMentionChip(prev)) chip = prev
+          } else if (fNode.nodeType === Node.TEXT_NODE && fOff === 0) {
+            let prev: Node | null = fNode.previousSibling
+            while (prev && prev.nodeType === Node.TEXT_NODE && !(prev.nodeValue || '').replace(/\u200B/g, '')) {
+              prev = prev.previousSibling
+            }
+            if (isMentionChip(prev)) chip = prev
+          }
+          if (chip && chip.parentNode) {
+            const idx = getChildIndex(chip)
+            if (idx >= 0) {
+              e.preventDefault()
+              sel.extend(chip.parentNode, idx)
+              saveSelection()
+              syncSelectedChips()
+              setMenuOpen(false)
+              return
+            }
+          }
+        }
+      } else if (e.key === 'ArrowRight' && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        const el = editorRef.current
+        const sel = window.getSelection()
+        if (el && sel && sel.focusNode && el.contains(sel.focusNode)) {
+          let chip: HTMLSpanElement | null = null
+          const fNode = sel.focusNode
+          const fOff = sel.focusOffset
+          if (fNode.nodeType === Node.ELEMENT_NODE && fOff < fNode.childNodes.length) {
+            const next = fNode.childNodes[fOff]
+            if (isMentionChip(next)) chip = next
+          } else if (fNode.nodeType === Node.TEXT_NODE && fOff === (fNode as Text).data.length) {
+            let next: Node | null = fNode.nextSibling
+            while (next && next.nodeType === Node.TEXT_NODE && !(next.nodeValue || '').replace(/\u200B/g, '')) {
+              next = next.nextSibling
+            }
+            if (isMentionChip(next)) chip = next
+          }
+          if (chip && chip.parentNode) {
+            const idx = getChildIndex(chip)
+            if (idx >= 0) {
+              e.preventDefault()
+              sel.extend(chip.parentNode, idx + 1)
+              saveSelection()
+              syncSelectedChips()
+              setMenuOpen(false)
+              return
+            }
+          }
+        }
       } else if (e.key === 'ArrowLeft' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        const single = getSingleSelectedChip()
+        if (single) {
+          e.preventDefault()
+          placeCaretBeforeNode(single)
+          syncSelectedChips()
+          setMenuOpen(false)
+          return
+        }
         const adj = findAdjacentChip('backward')
         if (adj) {
           e.preventDefault()
           placeCaretBeforeNode(adj.chip)
+          syncSelectedChips()
           setMenuOpen(false)
           return
         }
       } else if (e.key === 'ArrowRight' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        const single = getSingleSelectedChip()
+        if (single) {
+          e.preventDefault()
+          placeCaretAfterNode(single)
+          syncSelectedChips()
+          setMenuOpen(false)
+          return
+        }
         const adj = findAdjacentChip('forward')
         if (adj) {
           e.preventDefault()
           placeCaretAfterNode(adj.chip)
+          syncSelectedChips()
           setMenuOpen(false)
           return
         }
@@ -931,13 +1289,40 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       clearHoverPreview()
       const target = e.target as HTMLElement | null
       const chip = target?.closest?.('span[data-mention-tag]') as HTMLSpanElement | null
-      if (!chip || !editorRef.current?.contains(chip)) return
-      e.preventDefault()
-      editorRef.current.focus()
-      const rect = chip.getBoundingClientRect()
-      if (e.clientX < rect.left + rect.width / 2) placeCaretBeforeNode(chip)
-      else placeCaretAfterNode(chip)
-      setMenuOpen(false)
+      if (!chip || !editorRef.current?.contains(chip)) {
+        chipPointerDownRef.current = null
+        return
+      }
+      if (e.button === 0) {
+        // 记录落点但不阻止原生拖拽框选，若松手时无拖拽偏移则整块选中该 @ 芯片
+        chipPointerDownRef.current = { chip, x: e.clientX, y: e.clientY }
+        setMenuOpen(false)
+      }
+    }
+
+    const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+      const down = chipPointerDownRef.current
+      chipPointerDownRef.current = null
+      if (down && down.chip.isConnected && editorRef.current?.contains(down.chip)) {
+        const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y)
+        if (moved < 5) {
+          const sel = window.getSelection()
+          if (e.shiftKey && sel && sel.rangeCount > 0 && editorRef.current.contains(sel.anchorNode)) {
+            const parent = down.chip.parentNode
+            const idx = getChildIndex(down.chip)
+            if (parent && idx >= 0) {
+              sel.extend(parent, idx + 1)
+              saveSelection()
+              syncSelectedChips()
+              return
+            }
+          }
+          selectChipNode(down.chip)
+          return
+        }
+      }
+      saveSelection()
+      syncSelectedChips()
     }
 
     const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -948,7 +1333,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       if (!tag) return
       const { kind, item } = findMentionForTag(tag)
       if (!item || (kind !== 'image' && kind !== 'video')) return
-      const src = kind === 'image' ? item.thumbUrl || item.mediaUrl : item.mediaUrl || item.thumbUrl
+      const src = item.mediaUrl || item.thumbUrl
       if (!src) return
       e.preventDefault()
       clearHoverPreview()
@@ -962,7 +1347,32 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       })
     }
 
-    const minHeight = compact ? Math.max(76, rows * 22 + 16) : Math.max(116, rows * 26 + 24)
+    const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      const startY = e.clientY
+      const startH = editorHeight
+      setResizing(true)
+
+      const onMove = (ev: PointerEvent) => {
+        const next = Math.max(
+          computedMinHeight,
+          Math.min(maxHeightProp, Math.round(startH + (ev.clientY - startY)))
+        )
+        setEditorHeight(next)
+      }
+      const onUp = () => {
+        setResizing(false)
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onUp)
+      }
+
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onUp)
+    }
+
     const previewMediaSrc = hoverPreview
       ? hoverPreview.item.kind === 'image'
         ? hoverPreview.item.thumbUrl || hoverPreview.item.mediaUrl || ''
@@ -973,7 +1383,10 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       <div ref={rootRef} className="relative flex flex-col gap-2.5">
         <div
           ref={editorBoxRef}
-          className="relative rounded-xl border border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 transition-colors focus-within:border-[var(--studio-accent)] focus-within:bg-[var(--studio-surface)]"
+          className={cn(
+            'relative overflow-hidden rounded-xl border border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 transition-colors focus-within:border-[var(--studio-accent)] focus-within:bg-[var(--studio-surface)]',
+            resizing && 'border-[var(--studio-accent)] ring-1 ring-blue-500/20'
+          )}
         >
           <div
             ref={editorRef}
@@ -983,21 +1396,26 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             aria-multiline="true"
             spellCheck={false}
             data-placeholder={placeholder}
-            style={{ minHeight }}
-            onInput={() => {
+            style={resizable ? { height: `${editorHeight}px` } : { minHeight: computedMinHeight }}
+            onInput={(e) => {
               clearHoverPreview()
+              if (isComposingRef.current || (e.nativeEvent as InputEvent).isComposing) {
+                return
+              }
               saveSelection()
               if (editorRef.current) ensureTrailingSentinelBr(editorRef.current)
               emitChange()
               checkAtTrigger()
+              syncSelectedChips()
             }}
             onKeyUp={(e) => {
               saveSelection()
+              syncSelectedChips()
               if (isComposingRef.current) return
               if (['ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape'].includes(e.key)) return
               checkAtTrigger()
             }}
-            onMouseUp={saveSelection}
+            onMouseUp={handleMouseUp}
             onMouseDown={handleMouseDown}
             onMouseOver={handleMouseOver}
             onMouseOut={handleMouseOut}
@@ -1007,6 +1425,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             onBlur={() => {
               saveSelection()
               clearHoverPreview()
+              clearSelectedChipStyles()
             }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
@@ -1021,15 +1440,37 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
               if (editorRef.current) ensureTrailingSentinelBr(editorRef.current)
               emitChange()
               checkAtTrigger()
+              syncSelectedChips()
+              if (pendingExternalValueRef.current !== null) {
+                const pending = pendingExternalValueRef.current
+                pendingExternalValueRef.current = null
+                const el = editorRef.current
+                if (el && pending !== lastEmittedRef.current && pending !== serializeNode(el, true)) {
+                  lastEmittedRef.current = pending
+                  const prevCaret = getLogicalCaretOffset(el)
+                  rebuildDomFromValue(pending)
+                  if (prevCaret !== null) {
+                    const restored = restoreLogicalCaretOffset(el, Math.min(prevCaret, pending.length))
+                    if (restored) savedRangeRef.current = restored.cloneRange()
+                  }
+                  syncSelectedChips()
+                }
+              }
             }}
             className={cn(
-              'mention-editor w-full max-h-[260px] overflow-y-auto text-foreground outline-none whitespace-pre-wrap break-words',
+              'mention-editor w-full overflow-y-auto text-foreground outline-none whitespace-pre-wrap break-words',
+              !resizable && 'max-h-[260px]',
               compact ? 'px-3 py-2.5 text-[13.5px] leading-[1.65]' : 'px-4 py-3.5 text-[15.5px] leading-[1.72]'
             )}
           />
 
           {(showMentionButton || !compact) && (
-            <div className="flex items-center justify-between border-t border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-2.5 py-1.5 rounded-b-xl">
+            <div
+              className={cn(
+                'flex items-center justify-between border-t border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-2.5 py-1.5',
+                !resizable && 'rounded-b-xl'
+              )}
+            >
               <div className="flex items-center gap-1">
                 {showMentionButton && (
                   <Button
@@ -1050,6 +1491,24 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
                 )}
               </div>
               <span className="px-1.5 text-xs text-muted-foreground tabular-nums">{(value || '').length} 字</span>
+            </div>
+          )}
+
+          {resizable && (
+            <div
+              onPointerDown={startResize}
+              onDoubleClick={() => setEditorHeight(initialResizableHeight)}
+              title="上下拖动调整输入框高度（双击重置）"
+              className="group flex h-4 shrink-0 cursor-ns-resize select-none items-center justify-center border-t border-[var(--studio-border)]/55 bg-[var(--studio-surface-2)]/40 transition-colors hover:bg-[var(--studio-surface-3)]/70"
+            >
+              <span
+                className={cn(
+                  'h-1 w-9 rounded-full transition-colors',
+                  resizing
+                    ? 'bg-[var(--studio-accent)]'
+                    : 'bg-[var(--studio-border-strong)] group-hover:bg-[var(--studio-accent)]/80'
+                )}
+              />
             </div>
           )}
 
@@ -1087,7 +1546,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
                 </div>
                 {filteredMentions.length === 0 ? (
                   <div className="px-3.5 py-6 text-center text-[13px] text-muted-foreground">
-                    左侧素材库为空，请先导入图片、视频或音色
+                    {emptyMentionsText}
                   </div>
                 ) : (
                   <div style={{ maxHeight: menuPos.maxListHeight }} className="overflow-y-auto overscroll-contain p-1.5">
@@ -1112,11 +1571,16 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
                           )}
                         >
                           {item.thumbUrl ? (
-                            <img
-                              src={item.thumbUrl}
-                              alt=""
-                              className="size-9 rounded-lg object-cover border border-[var(--studio-border)] shrink-0"
-                            />
+                            <div className="size-9 shrink-0 overflow-hidden rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface-2)]">
+                              <StudioImage
+                                src={item.thumbUrl}
+                                fallbackSrc={item.kind === 'image' ? item.mediaUrl || null : null}
+                                compact
+                                alt=""
+                                draggable={false}
+                                className="size-full object-cover"
+                              />
+                            </div>
                           ) : (
                             <div className="size-9 rounded-lg bg-[var(--studio-surface-2)] flex items-center justify-center shrink-0">
                               {item.kind === 'video' ? (
@@ -1166,8 +1630,10 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             >
               <div className="flex max-h-[196px] min-h-[104px] w-full items-center justify-center overflow-hidden rounded-lg bg-black/8 dark:bg-black/45">
                 {hoverPreview.item.kind === 'image' ? (
-                  <img
+                  <StudioImage
                     src={previewMediaSrc}
+                    fallbackSrc={hoverPreview.item.mediaUrl || null}
+                    compact
                     alt={hoverPreview.item.displayLabel}
                     className="max-h-[196px] w-full object-contain"
                   />

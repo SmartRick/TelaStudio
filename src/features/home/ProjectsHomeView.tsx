@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   ArrowUpRight,
+  ChevronLeft,
+  ChevronRight,
   Clapperboard,
   Clock,
   Copy,
@@ -46,7 +48,8 @@ import {
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog'
-import { buildMediaUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, buildThumbUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+import { StudioImage } from '@pixlab-studio/studio'
 import { formatRelativeTime, PROJECT_TEMPLATES } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type { DirectorProjectSummary } from '@/shared/types/director'
@@ -97,6 +100,8 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
   const [query, setQuery] = useState('')
   const [sortBy, setSortBy] = useState<SortKey>('updated')
   const [layout, setLayout] = useState<LayoutMode>('grid')
+  const [pageIdx, setPageIdx] = useState(1)
+  const PROJECTS_PAGE_SIZE = 24
 
   const [renameTarget, setRenameTarget] = useState<DirectorProjectSummary | null>(null)
   const [renameValue, setRenameValue] = useState('')
@@ -120,6 +125,21 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
     })
     return list
   }, [projects, query, sortBy])
+
+  const totalProjectPages = Math.max(1, Math.ceil(filtered.length / PROJECTS_PAGE_SIZE))
+
+  useEffect(() => {
+    setPageIdx(1)
+  }, [query, sortBy])
+
+  useEffect(() => {
+    if (pageIdx > totalProjectPages) setPageIdx(totalProjectPages)
+  }, [pageIdx, totalProjectPages])
+
+  const pagedProjects = useMemo(
+    () => filtered.slice((pageIdx - 1) * PROJECTS_PAGE_SIZE, pageIdx * PROJECTS_PAGE_SIZE),
+    [filtered, pageIdx]
+  )
 
   const handleExportPack = async (p: DirectorProjectSummary) => {
     const targetPath = await telaApi.pickExportPackPath(p.title || 'project')
@@ -369,8 +389,9 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
             </div>
           ) : layout === 'grid' ? (
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {filtered.map((p) => {
-                const coverUrl = p.coverRelPath ? buildMediaUrl(p.coverRelPath) : ''
+              {pagedProjects.map((p) => {
+                const coverThumbUrl = p.coverRelPath ? buildThumbUrl(p.coverRelPath, null, 640) : ''
+                const coverOrigUrl = p.coverRelPath ? buildMediaUrl(p.coverRelPath) : ''
                 const allRendered = p.shotCount > 0 && p.renderedShotCount >= p.shotCount
                 return (
                   <ContextMenu key={p.id}>
@@ -381,10 +402,15 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
                       >
                         {/* 16:9 封面舞台 */}
                         <div className="relative aspect-video w-full overflow-hidden bg-[#141518]">
-                          {coverUrl ? (
-                            <img
-                              src={coverUrl}
+                          {coverThumbUrl ? (
+                            <StudioImage
+                              src={coverThumbUrl}
+                              fallbackSrc={coverOrigUrl}
+                              fallbackLabel="封面加载失败"
                               alt={p.title}
+                              loading="lazy"
+                              decoding="async"
+                              draggable={false}
                               className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
                             />
                           ) : (
@@ -474,8 +500,9 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
             </div>
           ) : (
             <div className="flex flex-col gap-2.5">
-              {filtered.map((p) => {
-                const coverUrl = p.coverRelPath ? buildMediaUrl(p.coverRelPath) : ''
+              {pagedProjects.map((p) => {
+                const coverThumbUrl = p.coverRelPath ? buildThumbUrl(p.coverRelPath, null, 320) : ''
+                const coverOrigUrl = p.coverRelPath ? buildMediaUrl(p.coverRelPath) : ''
                 return (
                   <ContextMenu key={p.id}>
                     <ContextMenuTrigger asChild>
@@ -485,8 +512,17 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-4">
                           <div className="relative aspect-video w-32 shrink-0 overflow-hidden rounded-xl bg-[#141518]">
-                            {coverUrl ? (
-                              <img src={coverUrl} alt={p.title} className="size-full object-cover" />
+                            {coverThumbUrl ? (
+                              <StudioImage
+                                src={coverThumbUrl}
+                                fallbackSrc={coverOrigUrl}
+                                compact
+                                loading="lazy"
+                                decoding="async"
+                                draggable={false}
+                                alt={p.title}
+                                className="size-full object-cover"
+                              />
                             ) : (
                               <div className="flex size-full items-center justify-center text-white/35">
                                 <Film className="size-6" />
@@ -536,6 +572,38 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
                   </ContextMenu>
                 )
               })}
+            </div>
+          )}
+
+          {totalProjectPages > 1 && (
+            <div className="flex items-center justify-between gap-3 pt-2 text-xs text-muted-foreground tabular-nums">
+              <span>
+                第 {(pageIdx - 1) * PROJECTS_PAGE_SIZE + 1}–
+                {Math.min(pageIdx * PROJECTS_PAGE_SIZE, filtered.length)} 个 / 共 {filtered.length} 个项目
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={pageIdx <= 1}
+                  onClick={() => setPageIdx((n) => Math.max(1, n - 1))}
+                >
+                  <ChevronLeft className="size-3.5" />
+                  上一页
+                </Button>
+                <span className="px-2 font-mono font-semibold text-foreground">
+                  {pageIdx} / {totalProjectPages}
+                </span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={pageIdx >= totalProjectPages}
+                  onClick={() => setPageIdx((n) => Math.min(totalProjectPages, n + 1))}
+                >
+                  下一页
+                  <ChevronRight className="size-3.5" />
+                </Button>
+              </div>
             </div>
           )}
         </section>

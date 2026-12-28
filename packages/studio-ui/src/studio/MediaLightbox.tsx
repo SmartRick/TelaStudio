@@ -4,7 +4,9 @@ import {
   IconChevronRight,
   IconDownload,
   IconMaximize,
+  IconPhotoOff,
   IconPlayerPlayFilled,
+  IconRefresh,
   IconX,
   IconZoomIn,
   IconZoomOut
@@ -12,6 +14,7 @@ import {
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/dialog'
 import { Button } from '../ui/button'
 import { Badge } from '../ui/badge'
+import { StudioImage } from '../ui/StudioImage'
 import { cn } from '../lib/utils'
 import { useMediaLightbox } from './useMediaLightbox'
 
@@ -22,6 +25,8 @@ export const MediaLightbox: React.FC = () => {
   const [dragging, setDragging] = useState(false)
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null)
   const [videoDuration, setVideoDuration] = useState<number | null>(null)
+  const [imgFailed, setImgFailed] = useState(false)
+  const [imgRetrySeq, setImgRetrySeq] = useState(0)
 
   const dragOriginRef = useRef({ startX: 0, startY: 0, originX: 0, originY: 0 })
 
@@ -55,6 +60,8 @@ export const MediaLightbox: React.FC = () => {
     resetTransform()
     setDims(null)
     setVideoDuration(null)
+    setImgFailed(false)
+    setImgRetrySeq(0)
   }, [lightbox.isOpen, lightbox.currentIndex, currentItem?.url, resetTransform])
 
   useEffect(() => {
@@ -255,21 +262,48 @@ export const MediaLightbox: React.FC = () => {
                 }
               }}
             >
-              <img
-                key={currentItem.url}
-                src={currentItem.url}
-                alt={currentItem.title || ''}
-                draggable={false}
-                onLoad={(e) => {
-                  const img = e.currentTarget
-                  if (img.naturalWidth > 0) setDims({ w: img.naturalWidth, h: img.naturalHeight })
-                }}
-                style={{ transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})` }}
-                className={cn(
-                  'max-h-[78vh] max-w-[88vw] select-none rounded-xl object-contain shadow-2xl ring-1 ring-white/12 transition-transform',
-                  dragging ? 'duration-0' : 'duration-150'
-                )}
-              />
+              {imgFailed ? (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-white/15 bg-black/55 px-8 py-8 text-center text-white/80 backdrop-blur-md"
+                >
+                  <IconPhotoOff className="size-10 text-white/55" />
+                  <div className="text-sm font-medium text-white">图片加载失败</div>
+                  <Button
+                    variant="glass"
+                    size="sm"
+                    onClick={() => {
+                      setImgFailed(false)
+                      setImgRetrySeq((n) => n + 1)
+                    }}
+                  >
+                    <IconRefresh className="size-4" />
+                    重新加载
+                  </Button>
+                </div>
+              ) : (
+                <img
+                  key={`${currentItem.url}_${imgRetrySeq}`}
+                  src={
+                    imgRetrySeq > 0
+                      ? `${currentItem.url}${currentItem.url.includes('?') ? '&' : '?'}_r=${imgRetrySeq}`
+                      : currentItem.url
+                  }
+                  alt={currentItem.title || ''}
+                  draggable={false}
+                  onLoad={(e) => {
+                    setImgFailed(false)
+                    const img = e.currentTarget
+                    if (img.naturalWidth > 0) setDims({ w: img.naturalWidth, h: img.naturalHeight })
+                  }}
+                  onError={() => setImgFailed(true)}
+                  style={{ transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})` }}
+                  className={cn(
+                    'max-h-[78vh] max-w-[88vw] select-none rounded-xl object-contain shadow-2xl ring-1 ring-white/12 transition-transform',
+                    dragging ? 'duration-0' : 'duration-150'
+                  )}
+                />
+              )}
             </div>
           )}
 
@@ -333,7 +367,13 @@ export const MediaLightbox: React.FC = () => {
                   )}
                 >
                   {item.kind === 'image' ? (
-                    <img src={item.url} alt="" className="size-full object-cover" />
+                    <StudioImage
+                      src={item.url}
+                      compact
+                      alt=""
+                      draggable={false}
+                      className="size-full object-cover"
+                    />
                   ) : (
                     <>
                       <video src={item.url} muted preload="metadata" className="size-full object-cover" />

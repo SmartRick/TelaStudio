@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { Loader2, Maximize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react'
+import { ImageOff, Loader2, Maximize2, RefreshCw, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react'
 import { VideoTransportBar } from './VideoTransportBar'
 
 export interface MediaZoomViewerProps {
@@ -74,6 +74,7 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
   const [compatFallback, setCompatFallback] = useState(false)
   const [buffering, setBuffering] = useState(kind === 'video')
   const [loadError, setLoadError] = useState(false)
+  const [retrySeq, setRetrySeq] = useState(0)
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
@@ -97,6 +98,7 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
     setCompatFallback(false)
     setBuffering(kind === 'video')
     setLoadError(false)
+    setRetrySeq(0)
     setZoom(1)
     setPan({ x: 0, y: 0 })
     setCurrentTime(0)
@@ -353,12 +355,42 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
             onError={triggerCompatFallback}
             className="pointer-events-none select-none size-full object-contain will-change-transform"
           />
+        ) : loadError ? (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="flex flex-col items-center justify-center gap-2.5 p-6 text-center text-muted-foreground"
+          >
+            <div className="flex size-12 items-center justify-center rounded-2xl bg-[var(--studio-surface)] border border-[var(--studio-border)]">
+              <ImageOff className="size-6 opacity-80" />
+            </div>
+            <div className="text-sm font-medium text-foreground">图片加载失败</div>
+            <div className="text-xs text-muted-foreground">文件可能已移动或网络中断</div>
+            {src && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLoadError(false)
+                  setRetrySeq((n) => n + 1)
+                }}
+                className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-border-strong)] bg-[var(--studio-surface)] px-3.5 py-1 text-xs font-medium text-foreground shadow-xs transition hover:border-[var(--studio-accent)] hover:text-[var(--studio-accent)] cursor-pointer"
+              >
+                <RefreshCw className="size-3.5" />
+                重新加载
+              </button>
+            )}
+          </div>
         ) : (
           <img
-            src={activeSrc}
+            src={
+              retrySeq > 0 && activeSrc
+                ? `${activeSrc}${activeSrc.includes('?') ? '&' : '?'}_r=${retrySeq}`
+                : activeSrc
+            }
             alt={alt}
             draggable={false}
             style={transformStyle}
+            onLoad={() => setLoadError(false)}
+            onError={() => setLoadError(true)}
             className="pointer-events-none select-none size-full object-contain will-change-transform"
           />
         )}

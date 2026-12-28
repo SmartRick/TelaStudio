@@ -62,6 +62,25 @@ export function buildMediaUrl(relPath: string | null | undefined): string {
   return `${mediaBaseUrl}/media?token=${encodeURIComponent(mediaToken)}&path=${encodeURIComponent(norm)}`
 }
 
+/**
+ * 构造轻量缩略图地址（列表/历史网格/素材缩略图优先使用，点击详情与审片舞台时再用 buildMediaUrl 加载原图）：
+ * - 若已有服务端落盘缩略图 `thumbRelPath`，直接返回该文件 URL
+ * - 否则走 `/media?thumb=1&w=<maxWidth>` 按需生成并缓存轻量 JPEG 缩略图
+ */
+export function buildThumbUrl(
+  relPath: string | null | undefined,
+  thumbRelPath?: string | null,
+  maxWidth = 480
+): string {
+  if (thumbRelPath && thumbRelPath.trim()) {
+    return buildMediaUrl(thumbRelPath)
+  }
+  const base = buildMediaUrl(relPath)
+  if (!base) return ''
+  const w = Math.max(120, Math.min(960, Math.round(maxWidth)))
+  return `${base}&thumb=1&w=${w}`
+}
+
 /** 判断视频分辨率是否超出浏览器 H.264 硬件解码安全范围（如 4096×7168 等超分竖屏/8K 视频） */
 export function needsBrowserCompatVideo(
   width?: number | null,

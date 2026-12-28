@@ -3,10 +3,11 @@ import { Check, Loader2, Plus, Sparkles, Upload, X } from 'lucide-react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/input'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
+import { Slider, Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
 import { Switch } from '@/components/ui/primitives'
 import { Badge } from '@/components/ui/badge'
-import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, buildThumbUrl, telaApi } from '@/shared/lib/telaBridge'
+import { StudioImage } from '@pixlab-studio/studio'
 import {
   computeImageDimensions,
   createAssetId,
@@ -29,6 +30,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
   const pushToast = useStudioStore((s) => s.pushToast)
   const hasIdeogram = Boolean(doctor?.inventory.hasIdeogram)
   const hasH3Image = Boolean(doctor?.inventory.hasH3Image)
+  const hasLatentUpscaler3d = Boolean(doctor?.inventory.hasLatentUpscaler3d)
 
   const [mode, setMode] = useState<'generate' | 'edit'>('generate')
   const [imageModel, setImageModel] = useState<'auto' | 'h3_image' | 'ideogram'>('auto')
@@ -37,6 +39,9 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
   const [sourceMedia, setSourceMedia] = useState<DirectorMediaRef | null>(null)
   const [refRelPaths, setRefRelPaths] = useState<string[]>([])
   const [snapback, setSnapback] = useState(true)
+  const [secondPass, setSecondPass] = useState(false)
+  const [secondPassScale, setSecondPassScale] = useState<number>(1.5)
+  const [secondPassDenoise, setSecondPassDenoise] = useState<number>(0.38)
   const [generating, setGenerating] = useState(false)
   const [result, setResult] = useState<{ media: DirectorMediaRef; url: string } | null>(null)
   const effectiveIsIdeogram =
@@ -103,7 +108,10 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
         model: imageModel === 'auto' ? null : imageModel,
         sourceRelPath: mode === 'edit' ? sourceMedia?.relPath || null : null,
         refRelPaths,
-        snapback: mode === 'edit' && effectiveIsIdeogram ? snapback : null
+        snapback: mode === 'edit' && effectiveIsIdeogram ? snapback : null,
+        secondPass,
+        secondPassScale: secondPass ? secondPassScale : undefined,
+        secondPassDenoise: secondPass ? secondPassDenoise : undefined
       })
       setResult({ media: res.media, url: res.url })
     } catch (err) {
@@ -236,8 +244,15 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
             {mode === 'edit' && (
               <div className="flex flex-col gap-2.5">
                 {sourceMedia ? (
-                  <div className="relative overflow-hidden rounded-xl border border-[var(--studio-border)]">
-                    <img src={buildMediaUrl(sourceMedia.relPath)} alt="" className="max-h-36 w-full object-cover" />
+                  <div className="relative h-36 overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]">
+                    <StudioImage
+                      src={buildThumbUrl(sourceMedia.relPath, null, 480)}
+                      fallbackSrc={buildMediaUrl(sourceMedia.relPath)}
+                      fallbackLabel="原图加载失败"
+                      alt=""
+                      draggable={false}
+                      className="size-full object-cover"
+                    />
                     <Button
                       size="sm"
                       variant="secondary"
@@ -290,7 +305,15 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                         key={rp}
                         className="group relative aspect-square overflow-hidden rounded-lg border border-[var(--studio-border)]"
                       >
-                        <img src={buildMediaUrl(rp)} alt="" className="size-full object-cover" />
+                        <StudioImage
+                          src={buildThumbUrl(rp, null, 240)}
+                          fallbackSrc={buildMediaUrl(rp)}
+                          compact
+                          loading="lazy"
+                          draggable={false}
+                          alt=""
+                          className="size-full object-cover"
+                        />
                         <button
                           type="button"
                           onClick={() => setRefRelPaths((prev) => prev.filter((x) => x !== rp))}
@@ -304,6 +327,64 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                 )}
               </div>
             )}
+
+            <div className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 p-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-medium text-foreground">二次采样细化</span>
+                  {secondPass && (
+                    <Badge variant="accent" className="px-1.5 py-0 text-[10px]">
+                      {mode === 'generate' &&
+                      !effectiveIsIdeogram &&
+                      hasLatentUpscaler3d &&
+                      secondPassScale > 1.05
+                        ? '潜空间放大'
+                        : '二轮精修'}
+                    </Badge>
+                  )}
+                </div>
+                <Switch checked={secondPass} onCheckedChange={setSecondPass} />
+              </div>
+              {secondPass && (
+                <div className="flex flex-col gap-2 border-t border-[var(--studio-border)]/70 pt-2">
+                  <div className="grid grid-cols-3 gap-1">
+                    {[
+                      { val: 1, label: '1x 原尺寸' },
+                      { val: 1.5, label: '1.5x' },
+                      { val: 2, label: '2x' }
+                    ].map((opt) => (
+                      <button
+                        key={opt.val}
+                        type="button"
+                        onClick={() => setSecondPassScale(opt.val)}
+                        className={
+                          secondPassScale === opt.val
+                            ? 'rounded-md bg-[var(--studio-primary)] py-1 font-semibold text-[var(--studio-primary-ink)] cursor-pointer'
+                            : 'rounded-md bg-[var(--studio-surface)] py-1 text-muted-foreground hover:text-foreground cursor-pointer'
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <div className="flex justify-between text-[11.5px] text-muted-foreground">
+                      <span>精修重绘幅度</span>
+                      <span className="font-mono tabular-nums text-foreground">
+                        {secondPassDenoise.toFixed(2)}
+                      </span>
+                    </div>
+                    <Slider
+                      min={0.15}
+                      max={0.75}
+                      step={0.05}
+                      value={[secondPassDenoise]}
+                      onValueChange={([v]) => setSecondPassDenoise(v)}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
 
             <Textarea
               rows={4}
@@ -325,9 +406,11 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
           <div className="studio-stage-bg col-span-7 flex min-h-[380px] flex-col items-center justify-center gap-3.5 rounded-xl border border-[var(--studio-border)] p-4">
             {result ? (
               <>
-                <img
+                <StudioImage
                   src={result.url}
+                  fallbackLabel="结果图片加载失败"
                   alt=""
+                  draggable={false}
                   className="max-h-[320px] max-w-full rounded-xl object-contain shadow-lg"
                 />
                 <Button variant="accent" size="pill" onClick={handleApply}>

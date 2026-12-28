@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   IconAlertTriangle,
   IconArrowUpRight,
   IconCheck,
+  IconChevronLeft,
+  IconChevronRight,
   IconClock,
   IconColumns,
   IconCopy,
@@ -41,15 +43,17 @@ import {
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
 import { MediaZoomViewer } from '@/components/studio/MediaZoomViewer'
-import { openMediaLightbox } from '@pixlab-studio/studio'
+import { openMediaLightbox, StudioImage } from '@pixlab-studio/studio'
 import {
   buildMediaUrl,
+  buildThumbUrl,
   buildVideoPreviewUrl,
   copyTextToClipboard,
   isTauriRuntime,
   needsBrowserCompatVideo,
   telaApi
 } from '@/shared/lib/telaBridge'
+import { parseStudioRoute, syncStudioUrl } from '@/shared/lib/studioRouter'
 import { readLocalJson, writeLocalJson } from '@/shared/lib/studioStorage'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type {
@@ -111,6 +115,7 @@ const REF_MODE_LABELS: Record<string, string> = {
   keyframes: '首尾帧',
   omni: '全能参考',
   edit: '原图精修',
+  refine: '二次采样细化',
   t2v: '文生视频',
   i2v: '图生视频',
   fl2v: '首尾帧过渡',
@@ -123,6 +128,9 @@ function formatPreset(preset?: string | null): string {
   if (!preset) return '—'
   if (preset.startsWith('upscale:')) {
     return `超清放大 (${preset.slice(8)})`
+  }
+  if (preset.startsWith('refine:')) {
+    return `二次采样细化 (${preset.slice(7)})`
   }
   return PRESET_LABELS[preset] || preset
 }
@@ -137,11 +145,27 @@ function statusMeta(status: GenerationRecord['status']): {
 }
 
 const HISTORY_PREFS_KEY = 'tela-studio:history-prefs:v1'
+const PAGE_SIZE_OPTIONS = [12, 24, 36, 48] as const
 
 interface HistoryFilterPrefs {
   mediaFilter: 'all' | 'video' | 'image'
   sourceFilter: string
   statusFilter: 'all' | 'succeeded' | 'failed' | 'cancelled'
+  pageSize?: number
+}
+
+function buildPaginationSlots(current: number, totalPages: number): Array<number | 'ellipsis'> {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1)
+  }
+  const slots: Array<number | 'ellipsis'> = [1]
+  const start = Math.max(2, current - 1)
+  const end = Math.min(totalPages - 1, current + 1)
+  if (start > 2) slots.push('ellipsis')
+  for (let p = start; p <= end; p++) slots.push(p)
+  if (end < totalPages - 1) slots.push('ellipsis')
+  slots.push(totalPages)
+  return slots
 }
 
 export const GenerationHistoryView: React.FC = () => {
@@ -155,21 +179,56 @@ export const GenerationHistoryView: React.FC = () => {
       readLocalJson<HistoryFilterPrefs>(HISTORY_PREFS_KEY, {
         mediaFilter: 'all',
         sourceFilter: 'all',
-        statusFilter: 'all'
+        statusFilter: 'all',
+        pageSize: 24
       }),
     []
   )
+  const initialRoute = useMemo(() => parseStudioRoute(), [])
+  const initialPage =
+    initialRoute.viewMode === 'home' &&
+    initialRoute.homeSection === 'history' &&
+    initialRoute.historyPage
+      ? initialRoute.historyPage
+      : 1
 
   const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'image'>(initialPrefs.mediaFilter)
   const [sourceFilter, setSourceFilter] = useState<string>(initialPrefs.sourceFilter)
   const [statusFilter, setStatusFilter] = useState<'all' | 'succeeded' | 'failed' | 'cancelled'>(
     initialPrefs.statusFilter
   )
+  const [pageSize, setPageSize] = useState<number>(
+    PAGE_SIZE_OPTIONS.includes(initialPrefs.pageSize as (typeof PAGE_SIZE_OPTIONS)[number])
+      ? (initialPrefs.pageSize as number)
+      : 24
+  )
+  const [currentPage, setCurrentPage] = useState<number>(initialPage)
   const [search, setSearch] = useState('')
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const filterKeyRef = useRef(`${initialPrefs.mediaFilter}|${initialPrefs.sourceFilter}|${initialPrefs.statusFilter}||${initialPrefs.pageSize ?? 24}`)
 
   useEffect(() => {
-    writeLocalJson(HISTORY_PREFS_KEY, { mediaFilter, sourceFilter, statusFilter })
-  }, [mediaFilter, sourceFilter, statusFilter])
+    writeLocalJson(HISTORY_PREFS_KEY, { mediaFilter, sourceFilter, statusFilter, pageSize })
+  }, [mediaFilter, sourceFilter, statusFilter, pageSize])
+
+  useEffect(() => {
+    const nextKey = `${mediaFilter}|${sourceFilter}|${statusFilter}|${search.trim()}|${pageSize}`
+    if (filterKeyRef.current !== nextKey) {
+      filterKeyRef.current = nextKey
+      setCurrentPage(1)
+    }
+  }, [mediaFilter, sourceFilter, statusFilter, search, pageSize])
+
+  useEffect(() => {
+    syncStudioUrl(
+      {
+        viewMode: 'home',
+        homeSection: 'history',
+        historyPage: currentPage > 1 ? currentPage : undefined
+      },
+      'replace'
+    )
+  }, [currentPage])
 
   const [page, setPage] = useState<GenerationHistoryPage | null>(null)
   const [loading, setLoading] = useState(true)
@@ -195,13 +254,20 @@ export const GenerationHistoryView: React.FC = () => {
   const fetchList = useCallback(async () => {
     setLoading(true)
     try {
+      const offset = Math.max(0, (currentPage - 1) * pageSize)
       const res = await telaApi.listGenerationHistory({
         mediaKind: mediaFilter,
         source: sourceFilter,
         status: statusFilter,
         search: search.trim() || undefined,
-        limit: 200
+        limit: pageSize,
+        offset
       })
+      const maxPage = Math.max(1, Math.ceil(res.total / pageSize))
+      if (currentPage > maxPage) {
+        setCurrentPage(maxPage)
+        return
+      }
       setPage(res)
       setSelected((cur) => {
         if (!cur) return null
@@ -212,7 +278,19 @@ export const GenerationHistoryView: React.FC = () => {
     } finally {
       setLoading(false)
     }
-  }, [mediaFilter, sourceFilter, statusFilter, search, pushToast])
+  }, [mediaFilter, sourceFilter, statusFilter, search, pageSize, currentPage, pushToast])
+
+  const totalPages = useMemo(
+    () => Math.max(1, Math.ceil((page?.total ?? 0) / pageSize)),
+    [page?.total, pageSize]
+  )
+
+  const goToPage = (next: number) => {
+    const clamped = Math.max(1, Math.min(totalPages, next))
+    if (clamped === currentPage) return
+    setCurrentPage(clamped)
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+  }
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -328,6 +406,11 @@ export const GenerationHistoryView: React.FC = () => {
         sourceImagePath: rec.taskKind === 'i2i' ? rec.sourceRelPath || null : null,
         refImagePaths: rec.refImageRels || [],
         snapback: typeof extra.snapback === 'boolean' ? extra.snapback : null,
+        secondPass: Boolean(extra.secondPass),
+        secondPassScale: typeof extra.secondPassScale === 'number' ? extra.secondPassScale : undefined,
+        secondPassDenoise:
+          typeof extra.secondPassDenoise === 'number' ? extra.secondPassDenoise : undefined,
+        secondPassSteps: typeof extra.secondPassSteps === 'number' ? extra.secondPassSteps : null,
         seed: rec.seed ?? null
       })
       setSelected(null)
@@ -433,6 +516,25 @@ export const GenerationHistoryView: React.FC = () => {
       rows.push({ label: '超清引擎', value: selected.upscaler, mono: true })
     }
     if (selected.extraParams && typeof selected.extraParams === 'object') {
+      if (selected.extraParams.secondPass) {
+        const sc =
+          typeof selected.extraParams.secondPassScale === 'number'
+            ? `${selected.extraParams.secondPassScale}x`
+            : ''
+        const dn =
+          typeof selected.extraParams.secondPassDenoise === 'number'
+            ? `denoise ${selected.extraParams.secondPassDenoise.toFixed(2)}`
+            : ''
+        const method =
+          selected.extraParams.secondPassMethod === 'latent_upscaler'
+            ? '潜空间放大'
+            : '两轮精修'
+        rows.push({
+          label: '二次采样',
+          value: [method, sc, dn].filter(Boolean).join(' · '),
+          mono: true
+        })
+      }
       const vb = selected.extraParams.vramBudget
       const qp = selected.extraParams.quantProfile
       if (typeof vb === 'string' && vb) {
@@ -602,7 +704,7 @@ export const GenerationHistoryView: React.FC = () => {
       </div>
 
       {/* 历史卡片网格 */}
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
+      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto p-6">
         {loading && !page ? (
           <div className="flex h-64 items-center justify-center gap-2.5 text-muted-foreground">
             <IconLoader2 className="size-5 animate-spin text-[var(--studio-accent)]" />
@@ -622,12 +724,14 @@ export const GenerationHistoryView: React.FC = () => {
           <div className="grid grid-cols-[repeat(auto-fill,minmax(265px,1fr))] gap-4">
             {page.items.map((rec) => {
               const sm = statusMeta(rec.status)
-              const previewUrl =
-                rec.mediaKind === 'image'
+              const thumbUrl =
+                rec.status === 'succeeded'
+                  ? buildThumbUrl(rec.outputRelPath, rec.thumbRelPath, 480)
+                  : ''
+              const origImageUrl =
+                rec.status === 'succeeded' && rec.mediaKind === 'image'
                   ? buildMediaUrl(rec.outputRelPath)
-                  : buildMediaUrl(rec.thumbRelPath || null)
-              const videoUrl =
-                rec.mediaKind === 'video' ? buildMediaUrl(rec.outputRelPath) : ''
+                  : ''
 
               return (
                 <button
@@ -636,22 +740,18 @@ export const GenerationHistoryView: React.FC = () => {
                   onClick={() => setSelected(rec)}
                   className="group flex flex-col overflow-hidden rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] text-left transition hover:border-[var(--studio-accent)]/60 hover:shadow-md cursor-pointer"
                 >
-                  {/* 顶部缩略图区（铺满无黑边） */}
+                  {/* 顶部缩略图区（优先加载轻量缩略图，失败显示清晰兜底态） */}
                   <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--studio-surface-2)]">
-                    {rec.status === 'succeeded' && previewUrl ? (
-                      <img
-                        src={previewUrl}
+                    {rec.status === 'succeeded' && thumbUrl ? (
+                      <StudioImage
+                        src={thumbUrl}
+                        fallbackSrc={origImageUrl || null}
+                        fallbackLabel={rec.mediaKind === 'video' ? '封面加载失败' : '缩略图加载失败'}
                         alt={rec.prompt || rec.taskLabel}
                         loading="lazy"
+                        decoding="async"
+                        draggable={false}
                         className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                      />
-                    ) : rec.status === 'succeeded' && videoUrl ? (
-                      <video
-                        src={videoUrl}
-                        muted
-                        playsInline
-                        preload="metadata"
-                        className="size-full object-cover"
                       />
                     ) : (
                       <div className="flex size-full flex-col items-center justify-center gap-2 p-4 text-center text-muted-foreground">
@@ -740,6 +840,93 @@ export const GenerationHistoryView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* 底部分页栏 */}
+      {page && page.total > 0 && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--studio-border)] bg-[var(--studio-surface)] px-6 py-2.5 text-xs">
+          <div className="flex items-center gap-3 text-muted-foreground tabular-nums">
+            <span>
+              第{' '}
+              <strong className="font-semibold text-foreground">
+                {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, page.total)}
+              </strong>{' '}
+              条 / 共 <strong className="font-semibold text-foreground">{page.total}</strong> 条
+            </span>
+            <Select
+              value={String(pageSize)}
+              onValueChange={(v) => {
+                const nextSize = Number(v)
+                if (Number.isInteger(nextSize) && nextSize > 0) setPageSize(nextSize)
+              }}
+            >
+              <SelectTrigger className="h-7.5 w-[92px] text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {PAGE_SIZE_OPTIONS.map((sz) => (
+                    <SelectItem key={sz} value={String(sz)}>
+                      {sz} 条/页
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </div>
+
+          {totalPages > 1 && (
+            <div className="flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={currentPage <= 1 || loading}
+                onClick={() => goToPage(currentPage - 1)}
+                className="h-7.5 px-2"
+              >
+                <IconChevronLeft className="size-3.5" />
+                上一页
+              </Button>
+
+              {buildPaginationSlots(currentPage, totalPages).map((slot, idx) =>
+                slot === 'ellipsis' ? (
+                  <span
+                    key={`el-${idx}`}
+                    className="px-1.5 text-muted-foreground select-none"
+                  >
+                    …
+                  </span>
+                ) : (
+                  <button
+                    key={slot}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => goToPage(slot)}
+                    className={cn(
+                      'flex h-7.5 min-w-7.5 items-center justify-center rounded-lg px-2 font-mono text-xs font-semibold tabular-nums transition cursor-pointer disabled:opacity-50',
+                      slot === currentPage
+                        ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)] shadow-xs'
+                        : 'text-muted-foreground hover:bg-[var(--studio-surface-2)] hover:text-foreground'
+                    )}
+                  >
+                    {slot}
+                  </button>
+                )
+              )}
+
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={currentPage >= totalPages || loading}
+                onClick={() => goToPage(currentPage + 1)}
+                className="h-7.5 px-2"
+              >
+                下一页
+                <IconChevronRight className="size-3.5" />
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 详情弹窗：左侧媒体预览 + 右侧时间/耗时/提示词/参考素材/完整参数 */}
       <Dialog open={Boolean(selected)} onOpenChange={(open) => !open && setSelected(null)}>
@@ -1019,23 +1206,28 @@ export const GenerationHistoryView: React.FC = () => {
                         {detailRefMedia
                           .filter((m) => m.kind === 'image')
                           .map((m, idx) => {
-                            const url = buildMediaUrl(m.relPath)
+                            const fullUrl = buildMediaUrl(m.relPath)
+                            const thumbUrl = buildThumbUrl(m.relPath, null, 320)
                             return (
                               <button
                                 key={`${m.relPath}-${idx}`}
                                 type="button"
                                 onClick={() =>
                                   openMediaLightbox({
-                                    url,
+                                    url: fullUrl,
                                     kind: 'image',
                                     title: m.label
                                   })
                                 }
                                 className="group relative aspect-square overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] cursor-zoom-in"
                               >
-                                <img
-                                  src={url}
+                                <StudioImage
+                                  src={thumbUrl}
+                                  fallbackSrc={fullUrl}
+                                  compact
                                   alt={m.label}
+                                  loading="lazy"
+                                  draggable={false}
                                   className="size-full object-cover transition-transform group-hover:scale-105"
                                 />
                                 <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">

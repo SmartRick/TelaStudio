@@ -11,6 +11,7 @@ import {
   IconZoomIn
 } from '@tabler/icons-react'
 import { openMediaLightbox } from './useMediaLightbox'
+import { StudioImage } from '../ui/StudioImage'
 import type { MediaLightboxItem, SharedAssetKind } from '../types/shared'
 import { cn } from '../lib/utils'
 
@@ -233,8 +234,10 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
               title={img.alias || `点击预览图${img.displayNumber}`}
               onClick={() => previewImages(idx)}
             >
-              <img
+              <StudioImage
                 src={img.thumbUrl || img.mediaUrl}
+                fallbackSrc={img.thumbUrl ? img.mediaUrl : null}
+                compact
                 alt={img.alias}
                 loading="lazy"
                 decoding="async"
@@ -281,10 +284,12 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
               onClick={() => previewVideos(vIdx)}
             >
               {vid.thumbUrl ? (
-                <img
+                <StudioImage
                   src={vid.thumbUrl}
+                  compact
                   alt={vid.alias}
                   loading="lazy"
+                  decoding="async"
                   draggable={false}
                   className="pointer-events-none absolute inset-0 size-full object-cover"
                 />

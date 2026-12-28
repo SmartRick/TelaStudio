@@ -271,6 +271,7 @@ export TELA_WEB_PASSWORD="你的高强度访问密码"
 | 滑窗长镜视频（20.04s / 481 帧 / `1120×640` / 原生立体声） | 快捷创作台选 `standard`（0.72MP）+ 20s，自动切换 `window-frames=124` + `window-overlap=22` + `cfg=1.0` + `fl2v_turbo_8step`，端到端耗时 **231.9s**（含冷启模型加载），输出 `10.45 MB` H.264 + AAC 32kHz 立体声 MP4，**零 OOM、零 spill** |
 | 全模型能力实测（Ideogram 4.6 / H3-Image / AnyFlow 2.0） | `run_doctor` 全部高配能力检出；Ideogram 4.6 文生图（`992×992`）耗时 **12.7s**、Ideogram 多图参考编辑（2 图）耗时 **14.0s**、MiniMax-H3 Image 16MP 文生图（`1344×736`）耗时 **33.4s**、AnyFlow 2.0 4 步视频（3.04s）耗时 **20.8s** |
 | v2.3 新增模型与 MCP 异步全链路实测 | MCP 41 项工具 + `async: true` 轮询 + `text/event-stream` SSE 保活全通过；**RelayVSR 2x 静图超清**（`992→1984` PNG）耗时 **6.0s**；**SeedVR2-7B 静图超清**（`4544×1920` PNG）耗时 **10.9s**；**π-H3 1.5 2-step**（2.33s `896×512`，自动直连 CLI 渲染）耗时 **24.1s**；**TaoMate-RefVSR 引导潜空间 2x 视频超分**（`896×512→1792×1024`）耗时 **66.5s** |
+| 图片二次采样与潜空间细化实测 | 快捷创作「图片创作」+ 导演台快捷工坊 + 预览右上角一键「二次采样」+ MCP 全链路打通：**H3-Image 1.5x 原生潜空间放大**（`--latent-upscaler`，`1.0MP→2016×1088` + 19 KB 缩略图）耗时 **23.3s**；**Ideogram 4.6 二次采样精修**（`mode="refine"`，`--canvas + --denoise 0.35`，自动限幅 `2720×1472` + 一轮对比原图与缩略图）耗时 **10.3s** |
 | 流式播放与下载 | `/media` 返回 `206 Partial Content`；`/api/download` 返回 `200 OK` + `Content-Disposition: attachment`；`/api/upload` 返回落盘路径（导入后立即自动回收）；`/api/events` SSE 长连接正常 |
 | 浏览器外网实测 | 访问 `https://gp5sv006mv2gn0ug-8188.container.x-gpu.com/`，首页、快捷创作（3–30s 滑块 + `长镜滑窗` 标识）、模型中心（33/33 高配权重、215.8 GiB、服务器目录浏览器）、系统设置（`/mcp` 远程端点 + 存储空间清理）全部渲染正常，**0 个控制台报错，44/44 网络请求均返回 200** |
 
@@ -366,4 +367,5 @@ bash /scripts/start.d/tela-studio.sh
 | 长时间任务生成时提示显存不足（OOM） | 超长时长或高分辨率超出 24 GB 显存 | 在 WebUI「系统设置」中将显存预算从 `auto` 调整为 `20gb` 或 `16gb` 并重启引擎；或点击顶部显存胶囊「释放显存」 |
 | 模型中心提示「当前显卡驱动版本偏低」 | 仙宫云不同物理宿主机可能为 Driver `610.x`（CUDA `13.3`），而 `tela` 二进制使用 CUDA `13.4` 构建；旧版自检仅简单比较 `driver_version < runtime_version` 触发误报 | 容器内无法升级宿主机驱动，且 CUDA 13.x 次版本兼容在 `kernel_image_ok=true` 时原生全速运行、性能无差异；新版 `doctor.rs` 已放行同 CUDA 大版本且内核自检通过的场景，仅在跨大版本或内核校验失败时提示 |
 | 4K/8K 超分视频在网页对比时右侧黑屏或单侧卡顿 | RelayVSR 4x 放大后分辨率可达 `4096×7168`（H.264 High@L6.0），超出 Chromium 硬件解码 4096px 限制 | `/media?compat=1` 已内置按需 FFmpeg 兼容预览代理（落盘缓存于 `data/cache/web_preview/`，H.264 High@L5.1 + `faststart`，零 base64），前端遇到超大分辨率或解码失败自动切换兼容预览流，下载仍为原始无损高分文件 |
+| 历史记录或最近创作加载缓慢、4K 原图拖垮带宽 | 直接在网格卡片中加载多 MB 原图或单页加载数百条记录 | 后端生成图片/视频均自动落盘 480px JPEG 缩略图，同时 `/media?thumb=1&w=480` 支持对历史素材按需生成并缓存缩略图至 `data/cache/thumbs/`（零 base64）；历史列表支持服务端分页（默认 24 条/页），列表优先加载缩略图、点击详情再加载原图 |
 | `tela` 命令行提示找不到 `libcublasLt.so.13` | 直接在终端运行 `tela` 未设置动态库路径 | 添加 `LD_LIBRARY_PATH=/root/tela-studio/runtime/tela/lib:/root/tela-studio/runtime/tela/bin` 前缀，或通过 WebUI 自动托管 |

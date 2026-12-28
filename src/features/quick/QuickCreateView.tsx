@@ -8,6 +8,7 @@ import {
   IconColumns,
   IconDownload,
   IconFolderOpen,
+  IconLayersIntersect,
   IconLoader2,
   IconMovie,
   IconPhoto,
@@ -37,12 +38,17 @@ import {
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
 import { MediaZoomViewer } from '@/components/studio/MediaZoomViewer'
 import {
+  MentionPromptEditor,
   openMediaLightbox,
   ShotReferenceSection,
+  StudioImage,
+  type MentionPromptEditorHandle,
+  type SharedMentionItem,
   type SharedRefAssetItem
 } from '@pixlab-studio/studio'
 import {
   buildMediaUrl,
+  buildThumbUrl,
   buildVideoPreviewUrl,
   isTauriRuntime,
   needsBrowserCompatVideo,
@@ -106,6 +112,10 @@ interface QuickDraftStorage {
   imgSrcPath?: string | null
   imgRefPaths?: string[]
   imgSnapback?: boolean
+  imgSecondPass?: boolean
+  imgSecondPassScale?: number
+  imgSecondPassDenoise?: number
+  imgSecondPassSteps?: number
   imgSeed?: string
   upMediaMode?: 'image' | 'video'
   upImageSourcePath?: string | null
@@ -168,6 +178,7 @@ const QUICK_OMNI_LIMITS: Record<DirectorAssetKind, number> = {
 const RECENT_DRAWER_COLLAPSED_H = 40
 const RECENT_DRAWER_EXPANDED_H = 160
 const RECENT_DRAWER_MID_H = (RECENT_DRAWER_COLLAPSED_H + RECENT_DRAWER_EXPANDED_H) / 2
+const RECENT_PAGE_SIZE = 24
 
 const AspectRatioFrameIcon: React.FC<{ iconW: number; iconH: number; active: boolean }> = ({
   iconW,
@@ -245,6 +256,7 @@ export const QuickCreateView: React.FC = () => {
   const [compareOn, setCompareOn] = useState(false)
   const [busy, setBusy] = useState(false)
   const [recentCollapsed, setRecentCollapsed] = useState(Boolean(savedDraft.recentCollapsed))
+  const [visibleRecentCount, setVisibleRecentCount] = useState(RECENT_PAGE_SIZE)
   const [recentDragHeight, setRecentDragHeight] = useState<number | null>(null)
   const [recentStripEl, setRecentStripEl] = useState<HTMLDivElement | null>(null)
   const [dragHovering, setDragHovering] = useState(false)
@@ -252,6 +264,7 @@ export const QuickCreateView: React.FC = () => {
   const [quickDropHover, setQuickDropHover] = useState(false)
   const draggingQuickItemRef = useRef<QuickOutputItem | null>(null)
   const recentDrawerRef = useRef<HTMLDivElement | null>(null)
+  const quickMentionRef = useRef<MentionPromptEditorHandle | null>(null)
   const isDesktop = isTauriRuntime()
 
   useEffect(() => {
@@ -263,9 +276,34 @@ export const QuickCreateView: React.FC = () => {
       e.preventDefault()
       recentStripEl.scrollLeft += delta
     }
+    const onScroll = () => {
+      const distToRight =
+        recentStripEl.scrollWidth - recentStripEl.clientWidth - recentStripEl.scrollLeft
+      if (distToRight < 180) {
+        setVisibleRecentCount((cur) => (cur < history.length ? cur + RECENT_PAGE_SIZE : cur))
+      }
+    }
     recentStripEl.addEventListener('wheel', onWheel, { passive: false })
-    return () => recentStripEl.removeEventListener('wheel', onWheel)
-  }, [recentStripEl])
+    recentStripEl.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      recentStripEl.removeEventListener('wheel', onWheel)
+      recentStripEl.removeEventListener('scroll', onScroll)
+    }
+  }, [recentStripEl, history.length])
+
+  useEffect(() => {
+    if (!selectedId) return
+    const idx = history.findIndex((x) => x.id === selectedId)
+    if (idx >= visibleRecentCount) {
+      setVisibleRecentCount(Math.ceil((idx + 1) / RECENT_PAGE_SIZE) * RECENT_PAGE_SIZE)
+    }
+  }, [selectedId, history, visibleRecentCount])
+
+  const visibleRecentHistory = useMemo(
+    () => history.slice(0, visibleRecentCount),
+    [history, visibleRecentCount]
+  )
+  const remainingRecentCount = Math.max(0, history.length - visibleRecentHistory.length)
 
   const startRecentDrawerDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
@@ -385,6 +423,25 @@ export const QuickCreateView: React.FC = () => {
   )
   const [imgSnapback, setImgSnapback] = useState(
     typeof savedDraft.imgSnapback === 'boolean' ? savedDraft.imgSnapback : true
+  )
+  const [imgSecondPass, setImgSecondPass] = useState(Boolean(savedDraft.imgSecondPass))
+  const [imgSecondPassScale, setImgSecondPassScale] = useState<number>(
+    typeof savedDraft.imgSecondPassScale === 'number' &&
+      [1, 1.5, 2].includes(savedDraft.imgSecondPassScale)
+      ? savedDraft.imgSecondPassScale
+      : 1.5
+  )
+  const [imgSecondPassDenoise, setImgSecondPassDenoise] = useState<number>(
+    typeof savedDraft.imgSecondPassDenoise === 'number' &&
+      Number.isFinite(savedDraft.imgSecondPassDenoise)
+      ? Math.max(0.15, Math.min(0.75, savedDraft.imgSecondPassDenoise))
+      : 0.38
+  )
+  const [imgSecondPassSteps, setImgSecondPassSteps] = useState<number>(
+    typeof savedDraft.imgSecondPassSteps === 'number' &&
+      [0, 4, 6, 8, 12].includes(savedDraft.imgSecondPassSteps)
+      ? savedDraft.imgSecondPassSteps
+      : 0
   )
   const [imgSeed, setImgSeed] = useState(
     typeof savedDraft.imgSeed === 'string' ? savedDraft.imgSeed : ''
@@ -530,6 +587,10 @@ export const QuickCreateView: React.FC = () => {
         imgSrcPath,
         imgRefPaths,
         imgSnapback,
+        imgSecondPass,
+        imgSecondPassScale,
+        imgSecondPassDenoise,
+        imgSecondPassSteps,
         imgSeed,
         upMediaMode,
         upImageSourcePath,
@@ -579,6 +640,10 @@ export const QuickCreateView: React.FC = () => {
     imgSrcPath,
     imgRefPaths,
     imgSnapback,
+    imgSecondPass,
+    imgSecondPassScale,
+    imgSecondPassDenoise,
+    imgSecondPassSteps,
     imgSeed,
     upMediaMode,
     upImageSourcePath,
@@ -678,6 +743,24 @@ export const QuickCreateView: React.FC = () => {
       if (quickPrefill.sourceImagePath !== undefined) setImgSrcPath(quickPrefill.sourceImagePath)
       if (quickPrefill.refImagePaths !== undefined) setImgRefPaths(quickPrefill.refImagePaths)
       if (typeof quickPrefill.snapback === 'boolean') setImgSnapback(quickPrefill.snapback)
+      if (typeof quickPrefill.secondPass === 'boolean') setImgSecondPass(quickPrefill.secondPass)
+      if (
+        typeof quickPrefill.secondPassScale === 'number' &&
+        [1, 1.5, 2].includes(quickPrefill.secondPassScale)
+      ) {
+        setImgSecondPassScale(quickPrefill.secondPassScale)
+      }
+      if (typeof quickPrefill.secondPassDenoise === 'number') {
+        setImgSecondPassDenoise(Math.max(0.15, Math.min(0.75, quickPrefill.secondPassDenoise)))
+      }
+      if (
+        typeof quickPrefill.secondPassSteps === 'number' &&
+        [4, 6, 8, 12].includes(quickPrefill.secondPassSteps)
+      ) {
+        setImgSecondPassSteps(quickPrefill.secondPassSteps)
+      } else if (quickPrefill.secondPassSteps === null) {
+        setImgSecondPassSteps(0)
+      }
       setImgSeed(quickPrefill.seed ? String(quickPrefill.seed) : '')
     } else if (quickPrefill.tab === 'upscale') {
       if (quickPrefill.upscaleSourcePath !== undefined) {
@@ -848,13 +931,78 @@ export const QuickCreateView: React.FC = () => {
         sourceImagePath: imgMode === 'edit' ? imgSrcPath : null,
         refImagePaths: imgRefPaths,
         snapback: imgMode === 'edit' && effectiveImgIsIdeogram ? imgSnapback : null,
+        secondPass: imgSecondPass,
+        secondPassScale: imgSecondPass ? imgSecondPassScale : undefined,
+        secondPassDenoise: imgSecondPass ? imgSecondPassDenoise : undefined,
+        secondPassSteps: imgSecondPass && imgSecondPassSteps > 0 ? imgSecondPassSteps : null,
         seed: parseOptionalSeed(imgSeed)
       })
       setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
       setSelectedId(item.id)
       setCompareOn(Boolean(item.sourceRelPath))
       await refreshEngineStatus()
-      pushToast('success', imgMode === 'edit' ? '图片编辑完成' : '图片生成完成')
+      pushToast(
+        'success',
+        imgMode === 'edit'
+          ? '图片编辑完成'
+          : imgSecondPass
+            ? '图片二次采样细化完成'
+            : '图片生成完成'
+      )
+    } catch (err) {
+      const msg = String(err)
+      if (!msg.includes('已取消')) pushToast('error', msg)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 对当前预览图片执行一键二次采样细化（ComfyUI Hires-Fix 式二轮采样精修，完成后自动开启 A/B 对比） */
+  const handleRunImageRefine = async (
+    targetItem: QuickOutputItem,
+    scale: number,
+    denoise: number
+  ) => {
+    const imageReady = Boolean(!doctor || doctor.inventory.videoReady || hasH3Image || hasIdeogram)
+    if (!imageReady) {
+      pushToast('error', '请先在「模型中心」安装生图或核心模型权重')
+      setHomeSection('models')
+      return
+    }
+    const lowModel = (targetItem.model || '').toLowerCase()
+    const inferredModel = lowModel.includes('ideogram')
+      ? hasIdeogram
+        ? 'ideogram'
+        : null
+      : lowModel.includes('h3_image') || lowModel.includes('h3-image')
+        ? hasH3Image
+          ? 'h3_image'
+          : null
+        : imgModel === 'auto'
+          ? null
+          : imgModel
+
+    clearJobError('quick_lab')
+    setBusy(true)
+    try {
+      const item = await telaApi.quickRunImage({
+        mode: 'refine',
+        prompt: targetItem.prompt || imgPrompt.trim(),
+        aspectRatio: imgRatio,
+        megapixels: 1.0,
+        model: inferredModel,
+        sourceImagePath: targetItem.relPath,
+        secondPass: true,
+        secondPassScale: scale,
+        secondPassDenoise: denoise,
+        secondPassSteps: imgSecondPassSteps > 0 ? imgSecondPassSteps : null,
+        seed: parseOptionalSeed(imgSeed)
+      })
+      setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
+      setSelectedId(item.id)
+      setCompareOn(Boolean(item.sourceRelPath))
+      await refreshEngineStatus()
+      pushToast('success', `${scale === 1 ? '原尺寸' : `${scale}x `}二次采样细化完成`)
     } catch (err) {
       const msg = String(err)
       if (!msg.includes('已取消')) pushToast('error', msg)
@@ -988,6 +1136,15 @@ export const QuickCreateView: React.FC = () => {
 
   const labelForRef = (p: string) => refLabels[p] || shortName(p)
 
+  const thumbUrlForPath = (p: string | null, maxW = 320): string => {
+    if (!p) return ''
+    const norm = p.trim().replace(/\\/g, '/')
+    if (norm.startsWith('outputs/') || norm.startsWith('projects/')) {
+      return buildThumbUrl(norm, null, maxW)
+    }
+    return ''
+  }
+
   const omniImageItems = useMemo<SharedRefAssetItem[]>(
     () =>
       refPaths.map((rp, idx) => ({
@@ -997,6 +1154,7 @@ export const QuickCreateView: React.FC = () => {
         displayNumber: idx + 1,
         alias: labelForRef(rp) || `图${idx + 1}`,
         mediaUrl: previewUrlForPath(rp),
+        thumbUrl: thumbUrlForPath(rp, 320),
         downloadName: labelForRef(rp) || undefined,
         mentionTag: officialTagForAsset('image', idx + 1)
       })),
@@ -1013,6 +1171,7 @@ export const QuickCreateView: React.FC = () => {
         displayNumber: idx + 1,
         alias: labelForRef(rp) || `视${idx + 1}`,
         mediaUrl: previewUrlForPath(rp),
+        thumbUrl: thumbUrlForPath(rp, 320),
         downloadName: labelForRef(rp) || undefined,
         mentionTag: officialTagForAsset('video', idx + 1)
       })),
@@ -1035,6 +1194,69 @@ export const QuickCreateView: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [refAudioPaths, refLabels]
   )
+
+  /** 快捷创作「全能参考」@ 引用目录（与导演台对齐：<Picture N> / <Video N> / <Audio N>） */
+  const quickMentionItems = useMemo<SharedMentionItem[]>(() => {
+    const out: SharedMentionItem[] = []
+    omniImageItems.forEach((it, idx) => {
+      const rp = refPaths[idx]
+      out.push({
+        id: it.id,
+        kind: 'image',
+        slotIndex: idx,
+        slotNumber: it.displayNumber,
+        activeNumber: it.displayNumber,
+        tag: it.mentionTag,
+        alias: it.alias,
+        displayLabel: `图${it.displayNumber}·${it.alias}`,
+        pickerLabel: `图${it.displayNumber} · ${it.alias}`,
+        scope: 'shot',
+        thumbUrl: it.thumbUrl || it.mediaUrl,
+        mediaUrl: it.mediaUrl,
+        relPath: rp,
+        fileName: it.downloadName
+      })
+    })
+    omniVideoItems.forEach((it, idx) => {
+      const rp = refVideoPaths[idx]
+      out.push({
+        id: it.id,
+        kind: 'video',
+        slotIndex: idx,
+        slotNumber: it.displayNumber,
+        activeNumber: it.displayNumber,
+        tag: it.mentionTag,
+        alias: it.alias,
+        displayLabel: `视${it.displayNumber}·${it.alias}`,
+        pickerLabel: `视${it.displayNumber} · ${it.alias}`,
+        scope: 'shot',
+        thumbUrl: it.thumbUrl || '',
+        mediaUrl: it.mediaUrl,
+        relPath: rp,
+        fileName: it.downloadName
+      })
+    })
+    omniAudioItems.forEach((it, idx) => {
+      const rp = refAudioPaths[idx]
+      out.push({
+        id: it.id,
+        kind: 'audio',
+        slotIndex: idx,
+        slotNumber: it.displayNumber,
+        activeNumber: it.displayNumber,
+        tag: it.mentionTag,
+        alias: it.alias,
+        displayLabel: `音${it.displayNumber}·${it.alias}`,
+        pickerLabel: `音${it.displayNumber} · ${it.alias}`,
+        scope: 'shot',
+        thumbUrl: '',
+        mediaUrl: it.mediaUrl,
+        relPath: rp,
+        fileName: it.downloadName
+      })
+    })
+    return out
+  }, [omniImageItems, omniVideoItems, omniAudioItems, refPaths, refVideoPaths, refAudioPaths])
 
   const handleAddOmniRef = async (kind: DirectorAssetKind) => {
     const limit = QUICK_OMNI_LIMITS[kind]
@@ -1084,6 +1306,10 @@ export const QuickCreateView: React.FC = () => {
   }
 
   const handleInsertOmniMention = (tag: string) => {
+    if (quickMentionRef.current) {
+      quickMentionRef.current.insertTag(tag)
+      return
+    }
     setVidPrompt((prev) => (prev.trim() ? `${prev.trim()} ${tag}` : `${tag} `))
   }
 
@@ -1430,16 +1656,34 @@ export const QuickCreateView: React.FC = () => {
             <>
               <div className="flex flex-col gap-2">
                 <label className="text-sm font-semibold text-foreground">画面与动作描述</label>
-                <Textarea
-                  resizable
-                  defaultHeight={132}
-                  minHeight={96}
-                  maxHeight={420}
-                  value={vidPrompt}
-                  onChange={(e) => setVidPrompt(e.target.value)}
-                  placeholder="一句话描述你想生成的视频画面、运镜、声音或对白，例如：雨夜东京街头，少女撑透明雨伞缓缓回头微笑，霓虹灯在雨滴中闪烁，电影级胶片质感…"
-                  className="text-[15.5px] leading-relaxed"
-                />
+                {vidRefMode === 'omni' ? (
+                  <MentionPromptEditor
+                    ref={quickMentionRef}
+                    value={vidPrompt}
+                    onChange={setVidPrompt}
+                    mentions={quickMentionItems}
+                    compact
+                    resizable
+                    defaultHeight={132}
+                    minHeight={96}
+                    maxHeight={420}
+                    showCameraChips={false}
+                    showMentionButton
+                    emptyMentionsText="请先在下方参考素材区添加图片、视频或音频"
+                    placeholder="描述画面构图、动作、运镜与对白；输入 @ 引用已添加的图片、视频或音频…"
+                  />
+                ) : (
+                  <Textarea
+                    resizable
+                    defaultHeight={132}
+                    minHeight={96}
+                    maxHeight={420}
+                    value={vidPrompt}
+                    onChange={(e) => setVidPrompt(e.target.value)}
+                    placeholder="一句话描述你想生成的视频画面、运镜、声音或对白，例如：雨夜东京街头，少女撑透明雨伞缓缓回头微笑，霓虹灯在雨滴中闪烁，电影级胶片质感…"
+                    className="text-[15.5px] leading-relaxed"
+                  />
+                )}
               </div>
 
               {/* 参考模式互斥切换（文生视频 / 首尾帧 / 全能参考） */}
@@ -1505,10 +1749,7 @@ export const QuickCreateView: React.FC = () => {
                           {slot.path ? (
                             <>
                               {url ? (
-                                <img
-                                  src={url}
-                                  alt={slot.label}
-                                  draggable={false}
+                                <div
                                   onClick={() =>
                                     openMediaLightbox({
                                       url,
@@ -1516,8 +1757,18 @@ export const QuickCreateView: React.FC = () => {
                                       title: slot.label
                                     })
                                   }
-                                  className="size-full object-cover cursor-zoom-in"
-                                />
+                                  className="size-full cursor-zoom-in"
+                                >
+                                  <StudioImage
+                                    src={thumbUrlForPath(slot.path, 400) || url}
+                                    fallbackSrc={url}
+                                    fallbackLabel="参考图加载失败"
+                                    alt={slot.label}
+                                    loading="lazy"
+                                    draggable={false}
+                                    className="size-full object-cover"
+                                  />
+                                </div>
                               ) : (
                                 <div className="flex size-full flex-col items-center justify-center gap-1 p-2 text-center text-xs text-muted-foreground">
                                   <IconPhoto className="size-5 text-[var(--studio-accent)]" />
@@ -1866,10 +2117,7 @@ export const QuickCreateView: React.FC = () => {
                           : 'border-[var(--studio-border)]'
                       )}
                     >
-                      <img
-                        src={previewUrlForPath(imgSrcPath)}
-                        alt="编辑原图"
-                        draggable={false}
+                      <div
                         onClick={() =>
                           openMediaLightbox({
                             url: previewUrlForPath(imgSrcPath),
@@ -1877,8 +2125,17 @@ export const QuickCreateView: React.FC = () => {
                             title: '编辑原图'
                           })
                         }
-                        className="size-full object-cover cursor-zoom-in"
-                      />
+                        className="size-full cursor-zoom-in"
+                      >
+                        <StudioImage
+                          src={thumbUrlForPath(imgSrcPath, 480) || previewUrlForPath(imgSrcPath)}
+                          fallbackSrc={previewUrlForPath(imgSrcPath)}
+                          fallbackLabel="原图加载失败"
+                          alt="编辑原图"
+                          draggable={false}
+                          className="size-full object-cover"
+                        />
+                      </div>
                       <div className="absolute right-2 top-2 flex items-center gap-1.5">
                         <Button
                           size="xs"
@@ -1973,9 +2230,12 @@ export const QuickCreateView: React.FC = () => {
                           key={rp}
                           className="group relative aspect-square overflow-hidden rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)]"
                         >
-                          <img
-                            src={previewUrlForPath(rp)}
+                          <StudioImage
+                            src={thumbUrlForPath(rp, 240) || previewUrlForPath(rp)}
+                            fallbackSrc={previewUrlForPath(rp)}
+                            compact
                             alt=""
+                            loading="lazy"
                             draggable={false}
                             className="size-full object-cover"
                           />
@@ -2079,6 +2339,99 @@ export const QuickCreateView: React.FC = () => {
                     </button>
                   ))}
                 </div>
+
+                {/* 二次采样细化（H3-Image 优先单次潜空间放大二次采样；Ideogram 4.6 / 原尺寸走两轮串联精修） */}
+                <div className="mt-1 flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-foreground">二次采样细化</span>
+                      {imgSecondPass && (
+                        <Badge variant="accent" className="px-1.5 py-0 text-[10.5px]">
+                          {imgMode === 'generate' &&
+                          !effectiveImgIsIdeogram &&
+                          hasLatentUpscaler3d &&
+                          imgSecondPassScale > 1.05
+                            ? '潜空间放大'
+                            : '两轮精修'}
+                        </Badge>
+                      )}
+                    </div>
+                    <Switch checked={imgSecondPass} onCheckedChange={setImgSecondPass} />
+                  </div>
+
+                  {imgSecondPass && (
+                    <div className="flex flex-col gap-2.5 border-t border-[var(--studio-border)]/70 pt-2.5">
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-[11.5px] font-medium text-muted-foreground">二轮倍率</span>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {[
+                            { val: 1, label: '1x 原尺寸' },
+                            { val: 1.5, label: '1.5x' },
+                            { val: 2, label: '2x' }
+                          ].map((opt) => (
+                            <button
+                              key={opt.val}
+                              type="button"
+                              onClick={() => setImgSecondPassScale(opt.val)}
+                              className={cn(
+                                'rounded-lg py-1.5 text-xs font-semibold tabular-nums transition cursor-pointer',
+                                imgSecondPassScale === opt.val
+                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                  : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-1">
+                        <div className="flex justify-between text-[11.5px]">
+                          <span className="font-medium text-muted-foreground">精修重绘幅度</span>
+                          <span className="font-mono tabular-nums text-foreground">
+                            {imgSecondPassDenoise.toFixed(2)}
+                          </span>
+                        </div>
+                        <Slider
+                          min={0.15}
+                          max={0.75}
+                          step={0.05}
+                          value={[imgSecondPassDenoise]}
+                          onValueChange={([v]) => setImgSecondPassDenoise(v)}
+                        />
+                      </div>
+
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-[11.5px] font-medium text-muted-foreground">二轮步数</span>
+                        <div className="grid grid-cols-5 gap-1">
+                          {[
+                            { val: 0, label: '自动' },
+                            { val: 4, label: '4步' },
+                            { val: 6, label: '6步' },
+                            { val: 8, label: '8步' },
+                            { val: 12, label: '12步' }
+                          ].map((opt) => (
+                            <button
+                              key={opt.val}
+                              type="button"
+                              onClick={() => setImgSecondPassSteps(opt.val)}
+                              className={cn(
+                                'rounded-lg py-1 text-[11.5px] font-medium tabular-nums transition cursor-pointer',
+                                imgSecondPassSteps === opt.val
+                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                  : 'bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="mt-1 flex items-center justify-between gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 px-3 py-2 text-xs">
                   <span className="shrink-0 font-medium text-foreground">随机种子</span>
                   <Input
@@ -2131,8 +2484,10 @@ export const QuickCreateView: React.FC = () => {
                     )}
                   >
                     {upSourceIsImage ? (
-                      <img
-                        src={previewUrlForPath(upSourcePath)}
+                      <StudioImage
+                        src={thumbUrlForPath(upSourcePath, 480) || previewUrlForPath(upSourcePath)}
+                        fallbackSrc={previewUrlForPath(upSourcePath)}
+                        fallbackLabel="待超清图片加载失败"
                         alt="待超清图片"
                         draggable={false}
                         className="size-full object-contain"
@@ -2728,6 +3083,53 @@ export const QuickCreateView: React.FC = () => {
                   对比预览
                 </Button>
               )}
+              {selectedIsImage && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button variant="secondary" size="sm" disabled={isLiveRunning} className="gap-1.5">
+                      <IconLayersIntersect className="size-4 text-emerald-500" />
+                      二次采样
+                      <IconChevronDown className="size-3.5 opacity-70" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-64">
+                    <DropdownMenuLabel>对当前图片做二次采样细化</DropdownMenuLabel>
+                    <DropdownMenuSeparator />
+                    {[
+                      {
+                        key: '1x',
+                        label: '原尺寸细节精修 (1x)',
+                        desc: '保留构图，增强皮肤纹理与光影细节',
+                        scale: 1.0,
+                        denoise: 0.35
+                      },
+                      {
+                        key: '1.5x',
+                        label: '1.5x 潜空间细化',
+                        desc: '1.5 倍分辨率并重绘精细材质',
+                        scale: 1.5,
+                        denoise: 0.38
+                      },
+                      {
+                        key: '2x',
+                        label: '2x 高清二次采样',
+                        desc: '2 倍高清重建，特写细节更锐利',
+                        scale: 2.0,
+                        denoise: 0.42
+                      }
+                    ].map((opt) => (
+                      <DropdownMenuItem
+                        key={opt.key}
+                        onSelect={() => void handleRunImageRefine(selectedItem, opt.scale, opt.denoise)}
+                        className="flex flex-col items-start gap-0.5 py-2"
+                      >
+                        <span className="font-medium text-foreground">{opt.label}</span>
+                        <span className="text-[11px] text-muted-foreground">{opt.desc}</span>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button variant="secondary" size="sm" disabled={isLiveRunning} className="gap-1.5">
@@ -2855,12 +3257,16 @@ export const QuickCreateView: React.FC = () => {
         <div className="studio-stage-bg relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4">
           {isLiveRunning && activeLiveJob?.previewUrl ? (
             <div className="flex flex-col items-center gap-4">
-              <img
-                src={activeLiveJob.previewUrl}
-                alt="实时预览"
-                draggable={false}
-                className="max-h-[calc(100vh-310px)] max-w-full border border-[var(--studio-border-strong)] object-contain shadow-2xl"
-              />
+              <div className="max-h-[calc(100vh-310px)] max-w-full overflow-hidden border border-[var(--studio-border-strong)] shadow-2xl">
+                <StudioImage
+                  src={activeLiveJob.previewUrl}
+                  fallbackLabel="实时预览刷新中"
+                  allowRetry={false}
+                  alt="实时预览"
+                  draggable={false}
+                  className="max-h-[calc(100vh-310px)] max-w-full object-contain"
+                />
+              </div>
               <div className="flex w-80 flex-col gap-1.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)]/95 p-3 shadow-lg">
                 <div className="flex items-center justify-between text-xs font-semibold">
                   <span>{activeLiveJob.phaseLabel}</span>
@@ -2898,7 +3304,13 @@ export const QuickCreateView: React.FC = () => {
                         selectedItem.height
                       )
                 }
-                leftLabel={selectedIsImage ? '处理前原图' : '处理前原片'}
+                leftLabel={
+                  selectedIsImage
+                    ? selectedItem.preset?.startsWith('refine:') || selectedItem.preset === 'generate'
+                      ? '一轮原图'
+                      : '处理前原图'
+                    : '处理前原片'
+                }
                 rightLabel={
                   selectedItem.kind === 'upscale'
                     ? selectedItem.preset?.includes('taomate')
@@ -2910,7 +3322,9 @@ export const QuickCreateView: React.FC = () => {
                           : selectedItem.preset?.includes('x1.5')
                             ? '1.5x 超清结果'
                             : '2x 超清结果'
-                    : '编辑结果'
+                    : selectedItem.preset?.startsWith('refine:') || selectedItem.preset === 'generate'
+                      ? '二次采样结果'
+                      : '编辑结果'
                 }
                 muted={false}
               />
@@ -3016,14 +3430,11 @@ export const QuickCreateView: React.FC = () => {
               ref={setRecentStripEl}
               className="flex h-[120px] shrink-0 flex-nowrap items-center gap-2.5 overflow-x-auto overflow-y-hidden px-4 pt-1 pb-2.5"
             >
-              {history.map((item) => {
+              {visibleRecentHistory.map((item) => {
                 const active = item.id === selectedItem?.id
                 const itemIsImg = item.kind === 'image' || isImagePath(item.relPath)
-                const thumb = itemIsImg
-                  ? buildMediaUrl(item.relPath)
-                  : item.thumbRelPath
-                    ? buildMediaUrl(item.thumbRelPath)
-                    : ''
+                const thumb = buildThumbUrl(item.relPath, item.thumbRelPath, 320)
+                const origFallback = itemIsImg ? buildMediaUrl(item.relPath) : null
                 return (
                   <button
                     key={item.id}
@@ -3051,21 +3462,25 @@ export const QuickCreateView: React.FC = () => {
                     }}
                     onClick={() => setSelectedId(item.id)}
                     className={cn(
-                      'group relative flex h-[88px] w-[152px] shrink-0 overflow-hidden rounded-xl border-2 bg-[#141518] text-left transition cursor-pointer',
+                      'group relative flex h-[88px] w-[152px] shrink-0 overflow-hidden rounded-xl border-2 bg-[var(--studio-surface-2)] text-left transition cursor-pointer',
                       active
                         ? 'border-[var(--studio-accent)] shadow-md'
-                        : 'border-transparent opacity-80 hover:opacity-100'
+                        : 'border-transparent opacity-85 hover:opacity-100'
                     )}
                   >
                     {thumb ? (
-                      <img
+                      <StudioImage
                         src={thumb}
+                        fallbackSrc={origFallback}
+                        compact
+                        loading="lazy"
+                        decoding="async"
                         alt=""
                         draggable={false}
                         className="pointer-events-none size-full object-cover"
                       />
                     ) : (
-                      <div className="pointer-events-none flex size-full items-center justify-center text-white/50">
+                      <div className="pointer-events-none flex size-full items-center justify-center text-muted-foreground">
                         <IconMovie className="size-6" />
                       </div>
                     )}
@@ -3088,6 +3503,19 @@ export const QuickCreateView: React.FC = () => {
                   </button>
                 )
               })}
+              {remainingRecentCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleRecentCount((c) => c + RECENT_PAGE_SIZE)}
+                  className="flex h-[88px] w-[112px] shrink-0 flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/55 text-xs font-medium text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground cursor-pointer"
+                >
+                  <IconPlus className="size-4 text-[var(--studio-accent)]" />
+                  <span>加载更多</span>
+                  <span className="font-mono text-[10.5px] tabular-nums opacity-80">
+                    +{remainingRecentCount}
+                  </span>
+                </button>
+              )}
             </div>
           )}
         </div>

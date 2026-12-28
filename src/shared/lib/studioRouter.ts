@@ -17,6 +17,7 @@ export type StudioRoute =
       homeSection: HomeSection
       quickTab?: QuickTabParam
       upscaleMode?: UpscaleModeParam
+      historyPage?: number
     }
   | {
       viewMode: 'project'
@@ -95,6 +96,12 @@ export function parseStudioRoute(): StudioRoute {
     return { viewMode: 'home', homeSection: 'quick', quickTab, upscaleMode }
   }
 
+  if (homeSection === 'history') {
+    const rawPage = Number(params.get('page'))
+    const historyPage = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : undefined
+    return { viewMode: 'home', homeSection: 'history', historyPage }
+  }
+
   return { viewMode: 'home', homeSection }
 }
 
@@ -116,6 +123,9 @@ export function formatStudioRouteUrl(route: StudioRoute): string {
     }
     const qs = params.toString()
     return qs ? `${base}?${qs}` : base
+  }
+  if (route.homeSection === 'history' && route.historyPage && route.historyPage > 1) {
+    return `${base}?page=${route.historyPage}`
   }
   return base
 }

@@ -18,11 +18,9 @@ use tokio::sync::Mutex;
 
 use crate::error::{AppError, AppResult};
 use crate::paths::{AppConfig, AppPaths};
+use crate::process::hide_window_tokio;
 use crate::tela::doctor::scan_model_inventory;
 use crate::tela::job_object::WinJobObject;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,8 +196,7 @@ impl TelaSupervisor {
         }
 
         let mut cmd = Command::new(&tela_bin);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        hide_window_tokio(&mut cmd);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -528,6 +528,10 @@ export interface WorkshopImageRequest {
   maskFeather?: number | null
   denoise?: number | null
   snapback?: boolean | null
+  secondPass?: boolean
+  secondPassScale?: number
+  secondPassDenoise?: number
+  secondPassSteps?: number | null
 }
 
 export interface WorkshopImageResponse {
@@ -592,7 +596,7 @@ export interface QuickVideoRequest {
 }
 
 export interface QuickImageRequest {
-  mode: 'generate' | 'edit'
+  mode: 'generate' | 'edit' | 'refine'
   prompt: string
   aspectRatio: string
   megapixels: number
@@ -601,6 +605,10 @@ export interface QuickImageRequest {
   snapback?: boolean | null
   seed?: number | null
   model?: string | null
+  secondPass?: boolean
+  secondPassScale?: number
+  secondPassDenoise?: number
+  secondPassSteps?: number | null
 }
 
 export interface QuickUpscaleOptions {
@@ -710,6 +718,10 @@ export interface QuickDraftPrefill {
   megapixels?: number
   sourceImagePath?: string | null
   snapback?: boolean | null
+  secondPass?: boolean
+  secondPassScale?: number
+  secondPassDenoise?: number
+  secondPassSteps?: number | null
   upscaleSourcePath?: string | null
   upscaler?: 'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b' | 'taomate_refvsr'
   upscalePrompt?: string | null

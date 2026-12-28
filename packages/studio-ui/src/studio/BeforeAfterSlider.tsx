@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Columns2,
+  ImageOff,
   Loader2,
   MoveHorizontal,
+  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   ZoomIn,
@@ -113,6 +115,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
   const [rightWaiting, setRightWaiting] = useState(false)
   const [leftErr, setLeftErr] = useState(false)
   const [rightErr, setRightErr] = useState(false)
+  const [imgRetrySeq, setImgRetrySeq] = useState(0)
 
   const [wantPlay, setWantPlay] = useState(true)
   const [isPlaying, setIsPlaying] = useState(false)
@@ -561,12 +564,23 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         onError={() => triggerSideCompatFallback('left')}
         className="pointer-events-none select-none size-full object-contain will-change-transform"
       />
+    ) : leftErr ? (
+      <div className="flex size-full flex-col items-center justify-center gap-1.5 text-muted-foreground">
+        <ImageOff className="size-6 opacity-75" />
+        <span className="text-xs font-medium">{leftLabel}加载失败</span>
+      </div>
     ) : (
       <img
-        src={leftSrc}
+        src={
+          imgRetrySeq > 0 && leftSrc
+            ? `${leftSrc}${leftSrc.includes('?') ? '&' : '?'}_r=${imgRetrySeq}`
+            : leftSrc
+        }
         alt={leftLabel}
         draggable={false}
         style={mediaTransformStyle}
+        onLoad={() => setLeftErr(false)}
+        onError={() => setLeftErr(true)}
         className="pointer-events-none select-none size-full object-contain will-change-transform"
       />
     )
@@ -601,12 +615,23 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         onError={() => triggerSideCompatFallback('right')}
         className="pointer-events-none select-none size-full object-contain will-change-transform"
       />
+    ) : rightErr ? (
+      <div className="flex size-full flex-col items-center justify-center gap-1.5 text-muted-foreground">
+        <ImageOff className="size-6 opacity-75" />
+        <span className="text-xs font-medium">{rightLabel}加载失败</span>
+      </div>
     ) : (
       <img
-        src={rightSrc}
+        src={
+          imgRetrySeq > 0 && rightSrc
+            ? `${rightSrc}${rightSrc.includes('?') ? '&' : '?'}_r=${imgRetrySeq}`
+            : rightSrc
+        }
         alt={rightLabel}
         draggable={false}
         style={mediaTransformStyle}
+        onLoad={() => setRightErr(false)}
+        onError={() => setRightErr(true)}
         className="pointer-events-none select-none size-full object-contain will-change-transform"
       />
     )
@@ -783,6 +808,27 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
             </button>
           )}
         </div>
+
+        {/* 图片对比任一侧加载失败时的一键重试胶囊 */}
+        {kind === 'image' && (leftErr || rightErr) && (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute inset-x-0 bottom-4 z-30 flex justify-center"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setLeftErr(false)
+                setRightErr(false)
+                setImgRetrySeq((n) => n + 1)
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/95 px-3.5 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur-md transition hover:border-[var(--studio-accent)] hover:text-[var(--studio-accent)] cursor-pointer"
+            >
+              <RefreshCw className="size-3.5" />
+              重新加载图片
+            </button>
+          </div>
+        )}
 
         {/* 双轨加载 / 4K 兼容预览转码缓冲提示 */}
         {kind === 'video' && (anyBuffering || leftErr || rightErr) && (

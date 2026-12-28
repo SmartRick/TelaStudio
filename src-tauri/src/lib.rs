@@ -8,9 +8,12 @@ pub mod mcp;
 pub mod media;
 pub mod models;
 pub mod paths;
+pub mod process;
 pub mod project;
 pub mod quick_lab;
 pub mod tela;
+#[cfg(feature = "web")]
+pub mod web;
 
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

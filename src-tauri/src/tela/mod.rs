@@ -1,5 +1,11 @@
+pub mod cli;
 pub mod client;
 pub mod compiler;
+pub mod controller;
 pub mod doctor;
+pub mod image_exec;
 pub mod job_object;
+pub mod refmod;
 pub mod supervisor;
+pub mod video_exec;
+pub mod workshop;
