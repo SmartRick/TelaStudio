@@ -1482,10 +1482,17 @@ export const DirectorShotInspector: React.FC<Props> = ({
                           </span>
                         </div>
                         <Slider
-                          min={9}
-                          max={45}
-                          step={1}
-                          value={[shot.continuityOverlap]}
+                          min={5}
+                          max={56}
+                          step={17}
+                          value={[
+                            [5, 22, 39, 56].reduce((best, c) =>
+                              Math.abs(c - (shot.continuityOverlap || 22)) <
+                              Math.abs(best - (shot.continuityOverlap || 22))
+                                ? c
+                                : best
+                            )
+                          ]}
                           onValueChange={([v]) => updateActiveShot((s) => ({ ...s, continuityOverlap: v }))}
                         />
                       </div>

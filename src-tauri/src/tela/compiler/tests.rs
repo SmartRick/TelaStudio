@@ -548,11 +548,20 @@ fn test_dub_mode_and_extend_audio_guards() {
     assert!(!o_dub.iter().any(|o| o.starts_with("dwd-adapter=")));
     let _ = std::fs::remove_file(&mask);
 
-    // 3. extend + audio=source (forced) 自动转为 audio=generate
+    // 3. extend + audio=source (forced) 自动转为 audio=generate，且重叠帧自动对齐到 5+17k 网格并附加 :tail:no-audio
+    assert_eq!(snap_extend_overlap_frames(5, 124), 5);
+    assert_eq!(snap_extend_overlap_frames(12, 124), 5);
+    assert_eq!(snap_extend_overlap_frames(21, 124), 22);
+    assert_eq!(snap_extend_overlap_frames(22, 124), 22);
+    assert_eq!(snap_extend_overlap_frames(38, 124), 39);
+    assert_eq!(snap_extend_overlap_frames(55, 124), 56);
+    assert_eq!(snap_extend_overlap_frames(56, 39), 22);
+
     let mut proj2 = build_default_project(Some("Ext".into()), Some("comic_r2v"), Some("16:9"));
     proj2.shots[1].mode = "v2v".into();
     proj2.shots[1].prompt = "Continue walking".into();
     proj2.shots[1].continuity_from_prev = true;
+    proj2.shots[1].continuity_overlap = 21; // 兼容旧工程默认值 21 -> 自动对齐 22
     proj2.shots[1].audio_override = true;
     proj2.shots[1].audio_mode = "source".into();
     let c_ext = compile_shot_video_request(
@@ -567,7 +576,10 @@ fn test_dub_mode_and_extend_audio_guards() {
     .unwrap();
     assert_eq!(c_ext.body["audio"], json!("generate"));
     let o_ext: Vec<String> = serde_json::from_value(c_ext.body["options"].clone()).unwrap();
-    assert!(o_ext.iter().any(|o| o.starts_with("extend=L:/prev.mp4:")));
+    assert!(
+        o_ext.iter().any(|o| o == "extend=L:/prev.mp4:22:tail:no-audio"),
+        "unexpected extend options: {o_ext:?}"
+    );
 }
 
 #[test]

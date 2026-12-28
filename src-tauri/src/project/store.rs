@@ -67,7 +67,7 @@ pub fn make_default_shot(index: usize, mode: &str, prompt: &str) -> DirectorShot
         control_start: 0.0,
         control_end: 1.0,
         continuity_from_prev: index > 1,
-        continuity_overlap: 21,
+        continuity_overlap: 22,
         continuity_redraw: 0.1,
         dub_mode: false,
         mask_rel_path: None,

@@ -391,7 +391,7 @@ export function createEmptyShot(index: number, mode: DirectorShotMode = 'r2v', p
     controlStart: 0,
     controlEnd: 1,
     continuityFromPrev: index > 1,
-    continuityOverlap: 21,
+    continuityOverlap: 22,
     continuityRedraw: 0.1,
     dubMode: false,
     maskRelPath: null,

@@ -205,7 +205,7 @@ fn default_control_strength() -> f64 {
     0.85
 }
 fn default_overlap() -> u32 {
-    21
+    22
 }
 fn default_redraw() -> f64 {
     0.1

@@ -329,8 +329,10 @@ const TimelineClipThumb: React.FC<{
           ref={imgRef}
           src={src}
           alt={alt}
+          draggable={false}
           loading="lazy"
           decoding="async"
+          onDragStart={(e) => e.preventDefault()}
           onLoad={() => {
             setImgLoading(false)
             setImgError(false)
@@ -340,7 +342,7 @@ const TimelineClipThumb: React.FC<{
             setImgError(true)
           }}
           className={cn(
-            'absolute inset-0 size-full object-cover transition-opacity duration-200',
+            'pointer-events-none select-none absolute inset-0 size-full object-cover transition-opacity duration-200',
             imgLoading ? 'opacity-0' : loadedOpacityClass
           )}
         />
@@ -445,7 +447,9 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
   const playheadElRef = useRef<HTMLDivElement | null>(null)
   const timecodeTextRef = useRef<HTMLSpanElement | null>(null)
   const hoverBadgeRef = useRef<HTMLSpanElement | null>(null)
+  const v1LaneRef = useRef<HTMLDivElement | null>(null)
   const audioLaneRefs = useRef<Record<string, HTMLDivElement | null>>({})
+  const suppressShotClickRef = useRef(false)
 
   const initialSec =
     playheadBus
@@ -498,6 +502,14 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
   const [draggingShotId, setDraggingShotId] = useState<string | null>(null)
   const [dragOverShotId, setDragOverShotId] = useState<string | null>(null)
   const [dragOverSide, setDragOverSide] = useState<'left' | 'right'>('left')
+  const [draggingClip, setDraggingClip] = useState<{
+    shotId: string
+    fromIdx: number
+    origLeftPx: number
+    widthPx: number
+    ghostLeftPx: number
+    insertBeforeIdx: number
+  } | null>(null)
   const [isExternalFileDrag, setIsExternalFileDrag] = useState(false)
 
   const hasMultiTrackAudio = Boolean(onAddAudioTrack || audioTracks.length > 0)
@@ -1311,7 +1323,166 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
     window.addEventListener('pointercancel', onUp)
   }
 
-  // 分镜拖拽排序（精确支持左/右半区插入）
+  // V1 轨道片段组件指针拖拽排序（拖动完整片段卡片本体而非缩略图，支持边缘自动滚屏与插入指示线）
+  const startShotClipDrag = (
+    e: React.PointerEvent,
+    shot: SharedTimelineShot,
+    fromIdx: number,
+    origLeftPx: number,
+    widthPx: number
+  ) => {
+    if (e.button !== 0 || resizingDur || trimmingShot || shots.length <= 1) return
+    const target = e.target as HTMLElement | null
+    if (target?.closest('button, input, [role="checkbox"], [data-no-clip-drag="true"]')) {
+      return
+    }
+    e.stopPropagation()
+    stopPanAnim()
+
+    const startX = e.clientX
+    const startY = e.clientY
+    const startScrollLeft = scrollRef.current?.scrollLeft ?? 0
+    const snapshotItems = videoLayout.items.map((it) => ({
+      leftPx: it.leftPx,
+      widthPx: it.widthPx
+    }))
+
+    let moved = false
+    let rafId = 0
+    let edgeRafId = 0
+    let latestClientX = e.clientX
+    let latestState = {
+      shotId: shot.id,
+      fromIdx,
+      origLeftPx,
+      widthPx,
+      ghostLeftPx: origLeftPx,
+      insertBeforeIdx: fromIdx
+    }
+
+    const computeAtClientX = (clientX: number) => {
+      const scrollEl = scrollRef.current
+      const laneEl = v1LaneRef.current
+      const curScrollLeft = scrollEl?.scrollLeft ?? startScrollLeft
+      const dx = clientX - startX + (curScrollLeft - startScrollLeft)
+      const ghostLeftPx = Math.max(0, origLeftPx + dx)
+
+      let pointerLaneX = ghostLeftPx + widthPx * 0.5
+      if (laneEl) {
+        const laneRect = laneEl.getBoundingClientRect()
+        pointerLaneX = Math.max(0, clientX - laneRect.left)
+      }
+
+      let insertBeforeIdx = snapshotItems.length
+      for (let i = 0; i < snapshotItems.length; i++) {
+        const item = snapshotItems[i]
+        if (pointerLaneX < item.leftPx + item.widthPx * 0.5) {
+          insertBeforeIdx = i
+          break
+        }
+      }
+
+      latestState = {
+        ...latestState,
+        ghostLeftPx,
+        insertBeforeIdx
+      }
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0
+          setDraggingClip({ ...latestState })
+        })
+      }
+    }
+
+    const edgeAutoScroll = () => {
+      if (!moved) return
+      const el = scrollRef.current
+      if (el) {
+        const rect = el.getBoundingClientRect()
+        const margin = 44
+        let delta = 0
+        if (latestClientX > rect.right - margin) {
+          delta = Math.min(24, (latestClientX - (rect.right - margin)) * 0.42)
+        } else if (latestClientX < rect.left + margin) {
+          delta = -Math.min(24, (rect.left + margin - latestClientX) * 0.42)
+        }
+        if (Math.abs(delta) > 0.5) {
+          const maxSl = Math.max(0, el.scrollWidth - el.clientWidth)
+          const nextSl = Math.max(0, Math.min(maxSl, el.scrollLeft + delta))
+          if (Math.abs(nextSl - el.scrollLeft) > 0.2) {
+            el.scrollLeft = nextSl
+            rulerRef.current?.redraw(nextSl)
+            computeAtClientX(latestClientX)
+          }
+        }
+      }
+      edgeRafId = requestAnimationFrame(edgeAutoScroll)
+    }
+
+    const cleanup = () => {
+      if (rafId) cancelAnimationFrame(rafId)
+      if (edgeRafId) cancelAnimationFrame(edgeRafId)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onCancel)
+      window.removeEventListener('keydown', onKeyDown)
+      setDraggingClip(null)
+    }
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        cleanup()
+      }
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      latestClientX = ev.clientX
+      if (!moved) {
+        if (Math.abs(ev.clientX - startX) < 5 && Math.abs(ev.clientY - startY) < 5) {
+          return
+        }
+        moved = true
+        suppressShotClickRef.current = true
+        edgeRafId = requestAnimationFrame(edgeAutoScroll)
+      }
+      ev.preventDefault()
+      computeAtClientX(ev.clientX)
+    }
+
+    const onCancel = () => {
+      cleanup()
+      if (moved) {
+        setTimeout(() => {
+          suppressShotClickRef.current = false
+        }, 0)
+      }
+    }
+
+    const onUp = () => {
+      const wasMoved = moved
+      const finalState = latestState
+      cleanup()
+      if (!wasMoved) return
+      setTimeout(() => {
+        suppressShotClickRef.current = false
+      }, 0)
+      const targetIdx =
+        finalState.insertBeforeIdx > finalState.fromIdx
+          ? finalState.insertBeforeIdx - 1
+          : finalState.insertBeforeIdx
+      if (targetIdx !== finalState.fromIdx && targetIdx >= 0 && targetIdx < shots.length) {
+        onReorderShots(finalState.fromIdx, targetIdx)
+      }
+    }
+
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
+    window.addEventListener('keydown', onKeyDown)
+  }
+
+  // 故事板模式分镜拖拽排序（精确支持左/右半区插入）
   const handleDropReorderShot = (fromId: string, toId: string, side: 'left' | 'right') => {
     if (fromId === toId) return
     const fromIdx = shots.findIndex((s) => s.id === fromId)
@@ -2379,6 +2550,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
 
                     {/* V1 线性视频内容轨（空白处左键拖动 1:1 抓手平移） */}
                     <div
+                      ref={v1LaneRef}
                       onPointerDown={(e) => {
                         if (e.button === 0 && e.target === e.currentTarget) {
                           setSelectedAudio(null)
@@ -2390,6 +2562,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                       {videoLayout.items.map((seg) => {
                         const { shot, index: idx, startSec, leftPx, widthPx, durSec } = seg
                         const isActive = shot.id === activeShotId
+                        const isDraggingThis = draggingClip?.shotId === shot.id
                         const isTrimmingThis = trimmingShot?.shotId === shot.id
                         const effTrimStart = isTrimmingThis
                           ? trimmingShot.trimStartSec
@@ -2434,35 +2607,10 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                                     left: visualLeftPx + 1,
                                     width: Math.max(14, visualWidthPx - 2)
                                   }}
-                                  draggable={!resizingDur && !trimmingShot}
-                                  onDragStart={() => setDraggingShotId(shot.id)}
-                                  onDragOver={(e) => {
-                                    if (!draggingShotId) return
-                                    e.preventDefault()
-                                    if (draggingShotId !== shot.id) {
-                                      const rect = e.currentTarget.getBoundingClientRect()
-                                      setDragOverSide(
-                                        e.clientX - rect.left < rect.width / 2 ? 'left' : 'right'
-                                      )
-                                      setDragOverShotId(shot.id)
-                                    }
-                                  }}
-                                  onDragLeave={() => {
-                                    if (dragOverShotId === shot.id) setDragOverShotId(null)
-                                  }}
-                                  onDrop={(e) => {
-                                    if (!draggingShotId) return
-                                    e.preventDefault()
-                                    handleDropReorderShot(draggingShotId, shot.id, dragOverSide)
-                                    setDraggingShotId(null)
-                                    setDragOverShotId(null)
-                                  }}
-                                  onDragEnd={() => {
-                                    setDraggingShotId(null)
-                                    setDragOverShotId(null)
-                                  }}
+                                  onPointerDown={(e) => startShotClipDrag(e, shot, idx, leftPx, widthPx)}
                                   onClick={(e) => {
                                     e.stopPropagation()
+                                    if (suppressShotClickRef.current) return
                                     setSelectedAudio(null)
                                     onSelectShot(shot.id)
                                   }}
@@ -2472,26 +2620,17 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                                     onJumpAndPlayShot?.(shot.id)
                                   }}
                                   className={cn(
-                                    'group absolute bottom-2 top-2 cursor-pointer overflow-hidden rounded-xl border bg-[#141518] transition-shadow',
+                                    'group absolute bottom-2 top-2 overflow-hidden rounded-xl border bg-[#141518] transition-[box-shadow,opacity,border-color]',
+                                    shots.length > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
                                     isTrimmingThis ? 'z-30 border-amber-400 ring-2 ring-amber-400/45 shadow-lg' : 'z-10',
                                     !isTrimmingThis &&
+                                      !isDraggingThis &&
                                       (isActive
                                         ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/25 shadow-md'
                                         : 'border-[var(--studio-border-strong)] hover:border-[var(--studio-accent)]/60'),
-                                    draggingShotId === shot.id && 'opacity-45'
+                                    isDraggingThis && 'border-dashed border-blue-400/70 opacity-30'
                                   )}
                                 >
-                                  {/* 拖拽换序精确插入竖线 */}
-                                  {dragOverShotId === shot.id &&
-                                    draggingShotId !== null &&
-                                    draggingShotId !== shot.id && (
-                                      <div
-                                        className={cn(
-                                          'pointer-events-none absolute inset-y-0 z-30 w-[3px] bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.9)]',
-                                          dragOverSide === 'left' ? 'left-0' : 'right-0'
-                                        )}
-                                      />
-                                    )}
 
                                   {shot.thumbUrl ? (
                                     <TimelineClipThumb
@@ -2781,10 +2920,17 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                                           </span>
                                         </div>
                                         <Slider
-                                          min={9}
-                                          max={45}
-                                          step={1}
-                                          value={[shot.continuityOverlap]}
+                                          min={5}
+                                          max={56}
+                                          step={17}
+                                          value={[
+                                            [5, 22, 39, 56].reduce((best, c) =>
+                                              Math.abs(c - (shot.continuityOverlap || 22)) <
+                                              Math.abs(best - (shot.continuityOverlap || 22))
+                                                ? c
+                                                : best
+                                            )
+                                          ]}
                                           onValueChange={([v]) =>
                                             onChangeShotContinuityOverlap(shot.id, v)
                                           }
@@ -2798,6 +2944,90 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                           </React.Fragment>
                         )
                       })}
+
+                      {/* 拖拽中的完整视频片段悬浮本体 + 精确落点插入线 */}
+                      {draggingClip && (() => {
+                        const dragSeg = videoLayout.items.find((it) => it.shot.id === draggingClip.shotId)
+                        if (!dragSeg) return null
+                        const dShot = dragSeg.shot
+                        const dIdx = dragSeg.index
+                        const dWidth = Math.max(14, draggingClip.widthPx - 2)
+                        const showInsertLine =
+                          draggingClip.insertBeforeIdx !== draggingClip.fromIdx &&
+                          draggingClip.insertBeforeIdx !== draggingClip.fromIdx + 1
+                        const insertLinePx =
+                          draggingClip.insertBeforeIdx <= 0
+                            ? 0
+                            : draggingClip.insertBeforeIdx >= videoLayout.items.length
+                              ? videoLayout.totalSec * pxPerSec
+                              : videoLayout.items[draggingClip.insertBeforeIdx].leftPx
+
+                        return (
+                          <>
+                            {showInsertLine && (
+                              <div
+                                style={{ left: insertLinePx - 1.5 }}
+                                className="pointer-events-none absolute bottom-1 top-1 z-45 w-[3px] rounded-full bg-blue-500 shadow-[0_0_10px_rgba(59,130,246,0.95)]"
+                              >
+                                <span className="absolute -left-[3.5px] -top-1 size-2.5 rounded-full border-2 border-white bg-blue-500 shadow" />
+                                <span className="absolute -bottom-1 -left-[3.5px] size-2.5 rounded-full border-2 border-white bg-blue-500 shadow" />
+                              </div>
+                            )}
+                            <div
+                              style={{
+                                left: draggingClip.ghostLeftPx + 1,
+                                width: dWidth
+                              }}
+                              className="pointer-events-none absolute bottom-2 top-2 z-40 -translate-y-1 scale-[1.015] overflow-hidden rounded-xl border-2 border-[var(--studio-accent)] bg-[#141518] shadow-[0_14px_32px_rgba(0,0,0,0.5)] ring-2 ring-blue-500/35"
+                            >
+                              {dShot.thumbUrl ? (
+                                <img
+                                  src={dShot.thumbUrl}
+                                  alt={dShot.title}
+                                  draggable={false}
+                                  className="pointer-events-none select-none absolute inset-0 size-full object-cover opacity-92"
+                                />
+                              ) : (
+                                <div className="absolute inset-0 flex items-center justify-center px-3 text-center text-xs text-white/55 line-clamp-2">
+                                  {dWidth >= 64 ? dShot.prompt || '待生成画面' : ''}
+                                </div>
+                              )}
+                              <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/65 via-transparent to-black/75" />
+                              <div className="absolute left-2 right-2 top-2 flex items-center gap-1.5 text-xs font-semibold text-white">
+                                <span className="truncate">
+                                  #{String(dIdx + 1).padStart(2, '0')}
+                                  {dWidth >= 95 ? ` ${dShot.title}` : ''}
+                                </span>
+                                {dWidth >= 175 && (
+                                  <span className="shrink-0 rounded bg-white/15 px-1.5 py-0.5 text-[10.5px] font-medium">
+                                    {dShot.modeLabel}
+                                  </span>
+                                )}
+                              </div>
+                              {dWidth >= 52 && (
+                                <div className="absolute bottom-1.5 left-2 right-2.5 flex items-center justify-between gap-1 text-xs text-white/95">
+                                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                                    <span
+                                      className={cn(
+                                        'size-2 shrink-0 rounded-full',
+                                        dShot.hasTake ? 'bg-emerald-400' : 'bg-slate-400'
+                                      )}
+                                    />
+                                    {dWidth >= 105 && (
+                                      <span className="truncate">
+                                        {dShot.hasTake ? '移动中' : '未生成'}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="shrink-0 font-mono font-semibold tabular-nums">
+                                    {dragSeg.durSec.toFixed(1)}s
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          </>
+                        )
+                      })()}
 
                       {/* 末尾轻量新增分镜按钮 */}
                       <button
@@ -3207,10 +3437,22 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                     <ContextMenuTrigger asChild>
                       <div
                         draggable
-                        onDragStart={() => setDraggingShotId(shot.id)}
+                        onDragStart={(e) => {
+                          setDraggingShotId(shot.id)
+                          e.dataTransfer.effectAllowed = 'move'
+                          e.dataTransfer.setData('application/x-tela-shot', shot.id)
+                          const rect = e.currentTarget.getBoundingClientRect()
+                          e.dataTransfer.setDragImage(
+                            e.currentTarget,
+                            Math.max(0, Math.round(e.clientX - rect.left)),
+                            Math.max(0, Math.round(e.clientY - rect.top))
+                          )
+                        }}
                         onDragOver={(e) => {
+                          if (!draggingShotId) return
                           e.preventDefault()
-                          if (draggingShotId && draggingShotId !== shot.id) {
+                          e.dataTransfer.dropEffect = 'move'
+                          if (draggingShotId !== shot.id) {
                             const rect = e.currentTarget.getBoundingClientRect()
                             setDragOverSide(
                               e.clientX - rect.left < rect.width / 2 ? 'left' : 'right'
@@ -3222,10 +3464,9 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                           if (dragOverShotId === shot.id) setDragOverShotId(null)
                         }}
                         onDrop={(e) => {
+                          if (!draggingShotId) return
                           e.preventDefault()
-                          if (draggingShotId) {
-                            handleDropReorderShot(draggingShotId, shot.id, dragOverSide)
-                          }
+                          handleDropReorderShot(draggingShotId, shot.id, dragOverSide)
                           setDraggingShotId(null)
                           setDragOverShotId(null)
                         }}
@@ -3240,14 +3481,24 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                           onJumpAndPlayShot?.(shot.id)
                         }}
                         className={cn(
-                          'group relative flex w-[238px] shrink-0 cursor-pointer flex-col overflow-hidden rounded-xl border bg-[var(--studio-surface)] transition-all',
+                          'group relative flex w-[238px] shrink-0 cursor-grab active:cursor-grabbing flex-col overflow-hidden rounded-xl border bg-[var(--studio-surface)] transition-all',
                           isActive
                             ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/20 shadow-md'
                             : 'border-[var(--studio-border)] hover:border-[var(--studio-border-strong)]',
-                          draggingShotId === shot.id && 'scale-[0.98] opacity-50',
-                          dragOverShotId === shot.id && 'border-blue-500 ring-2 ring-blue-500'
+                          draggingShotId === shot.id && 'scale-[0.98] opacity-40 border-dashed',
+                          dragOverShotId === shot.id && 'border-blue-500 ring-2 ring-blue-500/40'
                         )}
                       >
+                        {dragOverShotId === shot.id &&
+                          draggingShotId !== null &&
+                          draggingShotId !== shot.id && (
+                            <div
+                              className={cn(
+                                'pointer-events-none absolute inset-y-0 z-30 w-[4px] bg-blue-500 shadow-[0_0_10px_rgba(59,130,246,0.95)]',
+                                dragOverSide === 'left' ? 'left-0' : 'right-0'
+                              )}
+                            />
+                          )}
                         <div className="relative aspect-video w-full shrink-0 overflow-hidden bg-[var(--studio-surface-2)]">
                           {shot.thumbUrl ? (
                             <TimelineClipThumb

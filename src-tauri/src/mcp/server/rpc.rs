@@ -6,8 +6,9 @@ use crate::history;
 use crate::mcp::access::McpAccessMode;
 use crate::mcp::guides::{
     get_mcp_prompt, list_mcp_prompts, list_mcp_resource_templates, list_mcp_resources,
-    DIRECTOR_GUIDE_MARKDOWN, H3_PROMPT_GUIDE_MARKDOWN, MCP_DEFAULT_PROTOCOL, MCP_INSTRUCTIONS,
-    MCP_SERVER_NAME, MCP_SERVER_VERSION, MCP_SUPPORTED_PROTOCOLS,
+    DIRECTOR_GUIDE_MARKDOWN, H3_BASE_EN_GUIDE_MARKDOWN, H3_PROMPT_GUIDE_MARKDOWN,
+    H3_REF2VA_EN_GUIDE_MARKDOWN, MCP_DEFAULT_PROTOCOL, MCP_INSTRUCTIONS, MCP_SERVER_NAME,
+    MCP_SERVER_VERSION, MCP_SUPPORTED_PROTOCOLS,
 };
 use crate::mcp::tools::{
     dispatch_tool, list_visible_tools_json, summarize_project_for_agent, McpContext,
@@ -189,6 +190,24 @@ async fn read_mcp_resource(
                 "uri": uri,
                 "mimeType": "text/markdown",
                 "text": H3_PROMPT_GUIDE_MARKDOWN
+            }]
+        }));
+    }
+    if uri == "tela://director/prompt-guide-ref2va-en" {
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": H3_REF2VA_EN_GUIDE_MARKDOWN
+            }]
+        }));
+    }
+    if uri == "tela://director/prompt-guide-base-en" {
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": H3_BASE_EN_GUIDE_MARKDOWN
             }]
         }));
     }

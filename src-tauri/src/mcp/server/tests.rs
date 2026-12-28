@@ -494,7 +494,36 @@ async fn test_mcp_http_e2e_auth_handshake_tools_and_access_mode() {
     assert!(guide_res["result"]["contents"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("MiniMax H3"));
+        .contains("画外音旁白，画面中人物嘴唇全程闭合"));
+
+    for (req_id, uri, needle) in [
+        (71, "tela://director/prompt-guide-ref2va-en", "subject_definitions:"),
+        (72, "tela://director/prompt-guide-base-en", "integrated_multimodal_description:"),
+    ] {
+        let extra: Value = client
+            .post(&url)
+            .header("Authorization", "Bearer mcp_test_secret_token_123")
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            extra["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(needle),
+            "resource {uri} missing {needle}"
+        );
+    }
 
     // 7. 验证新增只读工具与生成历史 / 模型套餐资源
     for (req_id, tool_name) in [

@@ -38,6 +38,29 @@ pub struct CompiledVideoRequest {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 将续拍重叠帧数对齐到 MiniMax H3 视频 VAE 的 5 + 17k 网格（5 / 22 / 39 / 56）
+pub(crate) fn snap_extend_overlap_frames(raw: u32, max_total_frames: u32) -> u32 {
+    let clamped = raw.clamp(5, 60);
+    let candidates = [5u32, 22, 39, 56];
+    let nearest = candidates
+        .iter()
+        .copied()
+        .min_by_key(|&c| c.abs_diff(clamped))
+        .unwrap_or(22);
+    // 绝不吞没整个目标片段，确保重叠帧严格小于目标总帧数
+    let limit = max_total_frames.saturating_sub(17).max(5);
+    if nearest <= limit {
+        nearest
+    } else {
+        candidates
+            .iter()
+            .rev()
+            .copied()
+            .find(|&c| c <= limit)
+            .unwrap_or(5)
+    }
+}
+
 pub fn compile_shot_video_request(
     paths: &AppPaths,
     project: &DirectorProject,
@@ -345,12 +368,14 @@ pub fn compile_shot_video_request(
     }
 
     // 顺延续写：映射原生 --extend（不得与 --dub / --mask 同时使用；且 TELA 禁止 --extend 与 --audio forced 组合）
+    // TELA v0.6.1 锁定音画续写要求严格 39+51k 帧且会复播上镜尾音，导演分镜跨镜续拍统一对齐到 5+17k 视频网格并追加 :no-audio，
+    // 既保证视觉画面无缝承接（5/22/39/56 帧均有效，且兼容 >15s 滑窗长镜），又让本镜原生生成独立干净对白/音效。
     let mut has_extend = false;
     if shot.continuity_from_prev && !has_dub && !has_mask {
         if let Some(prev_mp4) = prev_take_abs_path {
-            let ov = shot.continuity_overlap.clamp(5, 60);
-            options.push(format!("extend={prev_mp4}:{ov}:tail"));
-            if shot.continuity_redraw > 0.0 {
+            let ov = snap_extend_overlap_frames(shot.continuity_overlap, frames);
+            options.push(format!("extend={prev_mp4}:{ov}:tail:no-audio"));
+            if shot.continuity_redraw > 0.0 && !has_facefix {
                 options.push(format!(
                     "prefix-noise-aug={:.3}",
                     shot.continuity_redraw.clamp(0.0, 0.5)
