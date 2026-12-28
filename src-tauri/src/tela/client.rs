@@ -138,6 +138,74 @@ pub async fn render_director_shot_with_source(
         source_video_abs.as_deref().and_then(|p| p.to_str()),
     )?;
 
+    // 计算当前渲染的「对比前原片」元数据（仅蒙版重绘 / 视频重绘 / 人物替换 / ControlNet 记录；纯文生/图生不设置）
+    let mut compare_source_rel: Option<String> = None;
+    let mut compare_source_take_id: Option<String> = None;
+    let mut compare_kind: Option<String> = None;
+    let mut persist_slice_for_compare = false;
+
+    let has_mask = !shot.dub_mode
+        && shot
+            .mask_rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+    let has_control = !shot.dub_mode
+        && !has_mask
+        && shot
+            .control_rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+
+    if has_mask {
+        if let Some(sf) = &shot.start_frame {
+            compare_source_rel = Some(sf.rel_path.clone());
+            compare_kind = Some("mask".into());
+        } else if source_video_abs.is_some() {
+            if temp_slice_path.is_some() {
+                persist_slice_for_compare = true;
+            } else if let Some(clip) = project.source_timeline.clips.first() {
+                compare_source_rel = Some(clip.rel_path.clone());
+            }
+            compare_kind = Some("mask".into());
+        } else if let Some(base_take) = shot
+            .active_take_id
+            .as_deref()
+            .and_then(|aid| shot.takes.iter().find(|t| t.id == aid))
+            .or_else(|| shot.takes.first())
+        {
+            compare_source_rel = Some(base_take.rel_path.clone());
+            compare_source_take_id = Some(base_take.id.clone());
+            compare_kind = Some("mask".into());
+        }
+    } else if (shot.remake_enabled || shot.mode == "v2v" || shot.mode == "rv2v")
+        && source_video_abs.is_some()
+    {
+        if temp_slice_path.is_some() {
+            persist_slice_for_compare = true;
+        } else if let Some(clip) = project.source_timeline.clips.first() {
+            compare_source_rel = Some(clip.rel_path.clone());
+        }
+        compare_kind = Some(if shot.remake_enabled {
+            "remake".into()
+        } else {
+            "repaint".into()
+        });
+    } else if has_control {
+        if let Some(ctrl_rel) = shot
+            .control_rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            compare_source_rel = Some(ctrl_rel.to_string());
+            compare_kind = Some("controlnet".into());
+        }
+    }
+
     let history_meta = VideoHistoryMeta {
         source: history_source.into(),
         task_kind: if shot.dub_mode {
@@ -155,7 +223,14 @@ pub async fn render_director_shot_with_source(
         ref_image_rels: compiled.ref_image_rels.clone(),
         ref_video_rels: compiled.ref_video_rels.clone(),
         ref_audio_rels: compiled.ref_audio_rels.clone(),
-        source_rel_path: None,
+        source_rel_path: compare_source_rel.clone(),
+        source_take_id: compare_source_take_id,
+        compare_kind,
+        slice_source_abs: if persist_slice_for_compare {
+            temp_slice_path.clone()
+        } else {
+            None
+        },
         upscaler: if project.pipeline.preset == "master_vsr" {
             Some("relayvsr".into())
         } else if project.pipeline.upscaler != "none" {
@@ -279,6 +354,9 @@ pub async fn upscale_shot_take_with_source(
         ref_video_rels: Vec::new(),
         ref_audio_rels: Vec::new(),
         source_rel_path: Some(take.rel_path.clone()),
+        source_take_id: Some(take.id.clone()),
+        compare_kind: Some("upscale".into()),
+        slice_source_abs: None,
         upscaler: Some(up_name.clone()),
     };
 
@@ -318,6 +396,9 @@ struct VideoHistoryMeta {
     ref_video_rels: Vec<String>,
     ref_audio_rels: Vec<String>,
     source_rel_path: Option<String>,
+    source_take_id: Option<String>,
+    compare_kind: Option<String>,
+    slice_source_abs: Option<PathBuf>,
     upscaler: Option<String>,
 }
 
@@ -444,6 +525,19 @@ async fn submit_and_collect_director_video(
         .to_rel_path(&mp4_path)
         .ok_or_else(|| AppError::msg("计算成片路径失败"))?;
 
+    // 若本次重绘使用了源视频区间裁切临时文件，将裁切片持久落盘供对比视图逐帧对齐播放
+    let mut final_source_rel = history_meta.source_rel_path.clone();
+    if final_source_rel.is_none() {
+        if let Some(slice_abs) = &history_meta.slice_source_abs {
+            if slice_abs.is_file() {
+                let dst = takes_dir.join(format!("src_{take_id}.mp4"));
+                if tokio::fs::copy(slice_abs, &dst).await.is_ok() {
+                    final_source_rel = paths.to_rel_path(&dst);
+                }
+            }
+        }
+    }
+
     let take = DirectorShotTake {
         id: take_id.clone(),
         rel_path: mp4_rel.clone(),
@@ -457,6 +551,9 @@ async fn submit_and_collect_director_video(
         wall_ms: outcome.wall_ms,
         created_at: now_ms(),
         starred: false,
+        source_rel_path: final_source_rel.clone(),
+        source_take_id: history_meta.source_take_id.clone(),
+        compare_kind: history_meta.compare_kind.clone(),
     };
 
     let updated = store::register_take(paths, project_id, shot_id, take)?;
@@ -468,6 +565,9 @@ async fn submit_and_collect_director_video(
         .unwrap_or_else(|| wall_timer.elapsed().as_millis() as i64);
     let mut rec = build_base_record("succeeded", duration_ms, outcome.execution_path);
     rec.take_id = Some(take_id);
+    if final_source_rel.is_some() {
+        rec.source_rel_path = final_source_rel;
+    }
     if let Some(p) = &probed {
         rec.width = Some(p.width);
         rec.height = Some(p.height);

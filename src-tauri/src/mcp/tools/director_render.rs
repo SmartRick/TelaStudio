@@ -511,7 +511,7 @@ pub(super) async fn tool_director_manage_audio_tracks(
                 .map(|p| p.duration_sec)
                 .filter(|d| *d > 0.05)
                 .unwrap_or(5.0);
-            let peaks = ffmpeg::extract_audio_peaks(&ctx.paths, &abs, 96)
+            let peaks = ffmpeg::extract_audio_peaks(&ctx.paths, &abs, 240)
                 .await
                 .unwrap_or_default();
 

@@ -355,7 +355,7 @@ export function isProjectRelPathReferenced(project: DirectorProject, relPath: st
       s.refVideos.some((a) => eq(a.relPath)) ||
       s.refAudios.some((a) => eq(a.relPath)) ||
       s.remakePins.some((p) => eq(p.relPath)) ||
-      s.takes.some((t) => eq(t.relPath) || eq(t.thumbRelPath))
+      s.takes.some((t) => eq(t.relPath) || eq(t.thumbRelPath) || eq(t.sourceRelPath))
     ) {
       return true
     }
@@ -827,6 +827,170 @@ export function getNextSlotIndex(existing: DirectorAsset[], offset = 0): number 
     if (!used.has(i)) return i
   }
   return offset + existing.length
+}
+
+export interface TakeCompareInfo {
+  sourceRelPath: string
+  leftKind: 'video' | 'image'
+  leftLabel: string
+  rightLabel: string
+  compareKind: 'upscale' | 'repaint' | 'remake' | 'mask' | 'controlnet'
+}
+
+function isImageRelPath(relPath: string): boolean {
+  return /\.(png|jpe?g|webp|bmp|gif)$/i.test(relPath.trim())
+}
+
+function upscaleRightLabel(preset?: string | null, model?: string | null): string {
+  const low = `${preset || ''} ${model || ''}`.toLowerCase()
+  if (low.includes('x4')) return '4x 超清后'
+  if (low.includes('seedvr2-7b') || low.includes('7b')) return 'SeedVR2 7B 超清'
+  if (low.includes('seedvr2')) return 'SeedVR2 超清'
+  if (low.includes('taomate')) return 'RefVSR 超清'
+  return '2x 超清后'
+}
+
+/** 获取已生成版本卡片上的精简类型标识（仅超清/重绘/蒙版/ControlNet 显示） */
+export function getTakeTypeBadge(take: DirectorShotTake): string | null {
+  if (take.compareKind === 'upscale' || take.preset?.startsWith('upscale:')) {
+    const low = `${take.preset || ''} ${take.model || ''}`.toLowerCase()
+    return low.includes('x4') ? '4x' : '2x'
+  }
+  if (take.compareKind === 'mask') return '蒙版'
+  if (take.compareKind === 'remake') return '换装'
+  if (take.compareKind === 'repaint') return '重绘'
+  if (take.compareKind === 'controlnet') return 'CN'
+  return null
+}
+
+/**
+ * 解析当前选中版本片段的对比源信息：
+ * - 仅当选中版本属于超清放大、视频重绘、人物替换/编辑、局部蒙版重绘或 ControlNet 结构控制时返回有效对比信息
+ * - 纯文生视频 / 首尾帧图生视频 / 普通全能参考生成返回 null（不显示对比模式）
+ */
+export function resolveTakeCompareInfo(
+  project: DirectorProject | null | undefined,
+  shot: DirectorShot | null | undefined,
+  take: DirectorShotTake | null | undefined
+): TakeCompareInfo | null {
+  if (!project || !shot || !take) return null
+
+  const preset = take.preset || ''
+  const isUpscaleTake = take.compareKind === 'upscale' || preset.startsWith('upscale:')
+
+  const buildResult = (
+    sourceRelPath: string,
+    kind: TakeCompareInfo['compareKind']
+  ): TakeCompareInfo | null => {
+    const clean = sourceRelPath.trim()
+    if (!clean || clean === take.relPath) return null
+    const leftKind: 'video' | 'image' = isImageRelPath(clean) ? 'image' : 'video'
+    if (kind === 'upscale') {
+      return {
+        sourceRelPath: clean,
+        leftKind,
+        leftLabel: '放大前原片',
+        rightLabel: upscaleRightLabel(take.preset, take.model),
+        compareKind: 'upscale'
+      }
+    }
+    if (kind === 'mask') {
+      return {
+        sourceRelPath: clean,
+        leftKind,
+        leftLabel: leftKind === 'image' ? '蒙版原画布' : '蒙版重绘前',
+        rightLabel: '蒙版重绘后',
+        compareKind: 'mask'
+      }
+    }
+    if (kind === 'remake') {
+      return {
+        sourceRelPath: clean,
+        leftKind,
+        leftLabel: '原始源视频',
+        rightLabel: shot.remakeMode === 'edit' ? '视频编辑后' : '人物替换后',
+        compareKind: 'remake'
+      }
+    }
+    if (kind === 'controlnet') {
+      return {
+        sourceRelPath: clean,
+        leftKind,
+        leftLabel: leftKind === 'image' ? 'ControlNet 参考图' : 'ControlNet 参考视频',
+        rightLabel: '结构控制成片',
+        compareKind: 'controlnet'
+      }
+    }
+    return {
+      sourceRelPath: clean,
+      leftKind,
+      leftLabel: '重绘前原片',
+      rightLabel: '视频重绘后',
+      compareKind: 'repaint'
+    }
+  }
+
+  // 1. 优先使用后端精确记录的对比原片路径
+  if (take.sourceRelPath) {
+    const kind: TakeCompareInfo['compareKind'] =
+      isUpscaleTake
+        ? 'upscale'
+        : take.compareKind === 'mask'
+          ? 'mask'
+          : take.compareKind === 'remake'
+            ? 'remake'
+            : take.compareKind === 'controlnet'
+              ? 'controlnet'
+              : 'repaint'
+    return buildResult(take.sourceRelPath, kind)
+  }
+
+  // 2. 兼容历史旧工程 Take（未记录 sourceRelPath 时的合理回退）
+  if (isUpscaleTake) {
+    const byId = take.sourceTakeId
+      ? shot.takes.find((t) => t.id === take.sourceTakeId)
+      : null
+    const earlier =
+      byId ||
+      shot.takes.find(
+        (t) =>
+          t.id !== take.id &&
+          !t.preset?.startsWith('upscale:') &&
+          t.compareKind !== 'upscale' &&
+          t.createdAt <= take.createdAt
+      ) ||
+      shot.takes.find(
+        (t) =>
+          t.id !== take.id &&
+          !t.preset?.startsWith('upscale:') &&
+          t.compareKind !== 'upscale'
+      )
+    return earlier ? buildResult(earlier.relPath, 'upscale') : null
+  }
+
+  const sourceClip = project.sourceTimeline.clips[0] || null
+  if (shot.maskRelPath && !shot.dubMode) {
+    const earlier = shot.takes.find(
+      (t) => t.id !== take.id && t.createdAt < take.createdAt
+    )
+    if (earlier) return buildResult(earlier.relPath, 'mask')
+    if (sourceClip && (shot.mode === 'v2v' || shot.mode === 'rv2v')) {
+      return buildResult(sourceClip.relPath, 'mask')
+    }
+    if (shot.startFrame?.relPath) {
+      return buildResult(shot.startFrame.relPath, 'mask')
+    }
+  }
+
+  if ((shot.mode === 'v2v' || shot.mode === 'rv2v' || shot.remakeEnabled) && sourceClip) {
+    return buildResult(sourceClip.relPath, shot.remakeEnabled ? 'remake' : 'repaint')
+  }
+
+  if (shot.controlRelPath && !shot.dubMode) {
+    return buildResult(shot.controlRelPath, 'controlnet')
+  }
+
+  return null
 }
 
 export function parseScriptToShots(

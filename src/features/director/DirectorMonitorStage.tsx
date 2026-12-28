@@ -12,6 +12,7 @@ import {
   IconBrush,
   IconCamera,
   IconChevronDown,
+  IconColumns,
   IconCut,
   IconDots,
   IconGridDots,
@@ -45,6 +46,7 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/menus'
 import {
+  BeforeAfterSlider,
   fitMonitorAspectBox,
   MonitorDoubleBufferPlayer,
   MonitorFullscreenBar,
@@ -53,7 +55,7 @@ import {
 } from '@pixlab-studio/studio'
 import { useTimelineAudioEngine } from '@/features/director/useTimelineAudioEngine'
 import type { PlayheadBus } from '@/features/director/playheadBus'
-import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, buildVideoPreviewUrl, telaApi } from '@/shared/lib/telaBridge'
 import {
   computeCanvasDimensions,
   createAssetId,
@@ -62,14 +64,15 @@ import {
   getActiveShotTake,
   getNextSlotIndex,
   getShotTimelineDuration,
-  MAX_SHOT_DURATION_SEC
+  MAX_SHOT_DURATION_SEC,
+  resolveTakeCompareInfo
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import { cn } from '@/lib/utils'
 
 /** 离散播放状态（高频时间码已剥离至 PlayheadBus，彻底消除 60fps 全树重渲染） */
 export interface DirectorPlaybackState {
-  mode: 'program' | 'source'
+  mode: 'program' | 'compare' | 'source'
   playScope: 'movie'
   isPlaying: boolean
   isBuffering?: boolean
@@ -170,7 +173,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const [naturalMediaSize, setNaturalMediaSize] = useState<{ width: number; height: number } | null>(null)
     const [naturalSourceSize, setNaturalSourceSize] = useState<{ width: number; height: number } | null>(null)
 
-    const [mode, setMode] = useState<'program' | 'source'>('program')
+    const [mode, setMode] = useState<'program' | 'compare' | 'source'>('program')
     const [isPlaying, setIsPlaying] = useState(false)
     const [isVideoLoading, setIsVideoLoading] = useState(false)
     const [loopEnabled, setLoopEnabled] = useState(true)
@@ -257,8 +260,13 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     )
     const shot = shotIndex >= 0 && project ? project.shots[shotIndex] : project?.shots[0] || null
     const activeTake = useMemo(() => getActiveShotTake(shot), [shot])
+    const compareInfo = useMemo(
+      () => resolveTakeCompareInfo(project, shot, activeTake),
+      [project, shot, activeTake]
+    )
     const sourceClip = project?.sourceTimeline.clips[0] || null
     const showSourceTab = Boolean(sourceClip || shot?.mode === 'v2v' || shot?.mode === 'rv2v')
+    const showModeSwitcher = Boolean(compareInfo || showSourceTab)
 
     const shotOffsets = useMemo(() => {
       const map: Record<string, { start: number; duration: number; index: number }> = {}
@@ -308,6 +316,20 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     useEffect(() => {
       if (!showSourceTab && mode === 'source') setMode('program')
     }, [showSourceTab, mode])
+
+    useEffect(() => {
+      if (!compareInfo && mode === 'compare') setMode('program')
+    }, [compareInfo, mode])
+
+    // 进入对比视图时暂停主监视器回放，防止双轨背景音串音
+    useEffect(() => {
+      if (mode === 'compare') {
+        videoRefA.current?.pause()
+        videoRefB.current?.pause()
+        sourceVideoRef.current?.pause()
+        setIsPlaying(false)
+      }
+    }, [mode])
 
     const liveJob = shot ? liveJobs[shot.id] : undefined
     const isRendering =
@@ -670,6 +692,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     }, [])
 
     const togglePlay = useCallback(() => {
+      if (mode === 'compare') return
       if (mode === 'source') {
         const sv = sourceVideoRef.current
         if (!sv) return
@@ -743,6 +766,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
 
     const stepFrame = useCallback(
       (delta: number) => {
+        if (mode === 'compare') return
         const step = 1 / fps
         if (mode === 'source') {
           const sv = sourceVideoRef.current
@@ -1177,11 +1201,11 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           isFullscreen ? 'bg-[#0b0c0f]' : 'bg-[var(--studio-stage)]'
         )}
       >
-        {/* 顶栏：参考 pixlab-web-ui 广播级简洁审片头部（严格不折行、居中分镜指示、全屏自动隐藏） */}
+        {/* 顶栏：三栏等距居中布局（保证中间标题严格居中且不折行、不带“镜 01”前缀） */}
         {!isFullscreen && (
-          <div className="flex h-12 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5">
-            {/* 左：资产栏折叠 + 三模式胶囊 */}
-            <div className="flex shrink-0 items-center gap-1.5">
+          <div className="grid h-12 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 overflow-hidden border-b border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5">
+            {/* 左：资产栏折叠 + 模式切换（选中超清/重绘版本时出现「对比」） */}
+            <div className="flex min-w-0 items-center gap-1.5 justify-self-start">
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -1196,7 +1220,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                 <TooltipContent>{showAssetBin ? '收起左侧资产库' : '展开左侧资产库'}</TooltipContent>
               </Tooltip>
 
-              {showSourceTab ? (
+              {showModeSwitcher ? (
                 <div className="inline-flex shrink-0 items-center rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)] p-0.5 text-[12px] font-medium">
                   <button
                     type="button"
@@ -1213,20 +1237,39 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                     <span className="hidden @[400px]:inline">画面预览</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setMode('source')}
-                    title="查看源视频"
-                    className={cn(
-                      'inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 transition cursor-pointer',
-                      mode === 'source'
-                        ? 'bg-[var(--studio-surface)] font-semibold text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    )}
-                  >
-                    <IconVideo className="size-3.5 shrink-0" />
-                    <span className="hidden @[400px]:inline">源视频</span>
-                  </button>
+                  {compareInfo && (
+                    <button
+                      type="button"
+                      onClick={() => setMode('compare')}
+                      title={`前后对比：${compareInfo.leftLabel} vs ${compareInfo.rightLabel}`}
+                      className={cn(
+                        'inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 transition cursor-pointer',
+                        mode === 'compare'
+                          ? 'bg-[var(--studio-primary)] font-semibold text-[var(--studio-primary-ink)] shadow-xs'
+                          : 'text-[var(--studio-accent)] hover:bg-[var(--studio-surface)]/70'
+                      )}
+                    >
+                      <IconColumns className="size-3.5 shrink-0" />
+                      <span className="hidden @[400px]:inline">对比</span>
+                    </button>
+                  )}
+
+                  {showSourceTab && (
+                    <button
+                      type="button"
+                      onClick={() => setMode('source')}
+                      title="查看源视频"
+                      className={cn(
+                        'inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 transition cursor-pointer',
+                        mode === 'source'
+                          ? 'bg-[var(--studio-surface)] font-semibold text-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      <IconVideo className="size-3.5 shrink-0" />
+                      <span className="hidden @[400px]:inline">源视频</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <span className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-[12.5px] font-semibold text-foreground">
@@ -1236,35 +1279,32 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
               )}
             </div>
 
-            {/* 中：清晰分镜上下文标识（无画布遮挡） */}
-            {mode === 'program' ? (
-              <div className="hidden min-w-0 flex-1 items-center justify-center gap-1.5 overflow-hidden text-[12.5px] @[540px]:flex">
-                <span className="shrink-0 whitespace-nowrap rounded-md bg-[var(--studio-surface-2)] px-1.5 py-0.5 font-mono text-[11.5px] font-bold tabular-nums text-foreground">
-                  镜 {String(shotIndex + 1).padStart(2, '0')}
-                </span>
-                <span className="min-w-0 truncate font-semibold text-foreground" title={shot.title}>
-                  {shot.title}
-                </span>
-                {isSourceFallback && (
-                  <Badge variant="warning" className="shrink-0 whitespace-nowrap px-1.5 py-0 text-[10.5px]">
-                    源片预演
-                  </Badge>
-                )}
-                {activeTake?.wallMs && (
-                  <Badge
-                    variant="success"
-                    className="hidden @[860px]:inline-flex shrink-0 whitespace-nowrap px-1.5 py-0 font-mono text-[10.5px] tabular-nums"
-                  >
-                    {(activeTake.wallMs / 1000).toFixed(1)}s
-                  </Badge>
-                )}
-              </div>
-            ) : (
-              <div className="flex-1" />
-            )}
+            {/* 中：严格居中的分镜标题（去除“镜 01”前缀） */}
+            <div className="hidden min-w-0 max-w-[180px] @[540px]:max-w-[280px] @[760px]:max-w-[380px] @[960px]:max-w-[480px] items-center justify-center gap-1.5 overflow-hidden text-[13px] justify-self-center @[400px]:flex">
+              {mode !== 'source' && (
+                <>
+                  <span className="min-w-0 truncate font-semibold text-foreground" title={shot.title}>
+                    {shot.title}
+                  </span>
+                  {mode === 'program' && isSourceFallback && (
+                    <Badge variant="warning" className="shrink-0 whitespace-nowrap px-1.5 py-0 text-[10.5px]">
+                      源片预演
+                    </Badge>
+                  )}
+                  {mode === 'program' && activeTake?.wallMs && (
+                    <Badge
+                      variant="success"
+                      className="hidden @[860px]:inline-flex shrink-0 whitespace-nowrap px-1.5 py-0 font-mono text-[10.5px] tabular-nums"
+                    >
+                      {(activeTake.wallMs / 1000).toFixed(1)}s
+                    </Badge>
+                  )}
+                </>
+              )}
+            </div>
 
             {/* 右：审片与画面工具 */}
-            <div className="flex shrink-0 items-center justify-end gap-1">
+            <div className="flex min-w-0 items-center justify-end gap-1 justify-self-end">
               <div className="hidden @[660px]:flex items-center gap-1 shrink-0">
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -1571,8 +1611,34 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
             </div>
           )}
 
-          {/* MODE 1: 源视频监看与拆镜（直角广播画框） */}
-          {mode === 'source' && sourceClip ? (
+          {/* MODE 1: 前后对比视图（仅选中超清放大 / 视频重绘 / 蒙版重绘 / ControlNet 版本时可用） */}
+          {mode === 'compare' && compareInfo && activeTake ? (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="flex size-full items-center justify-center p-2.5"
+            >
+              <BeforeAfterSlider
+                key={`${activeTake.id}:${compareInfo.sourceRelPath}`}
+                kind="video"
+                leftKind={compareInfo.leftKind}
+                rightKind="video"
+                leftUrl={
+                  compareInfo.leftKind === 'image'
+                    ? buildMediaUrl(compareInfo.sourceRelPath)
+                    : buildVideoPreviewUrl(compareInfo.sourceRelPath)
+                }
+                rightUrl={buildVideoPreviewUrl(
+                  activeTake.relPath,
+                  activeTake.width,
+                  activeTake.height
+                )}
+                leftLabel={compareInfo.leftLabel}
+                rightLabel={compareInfo.rightLabel}
+                muted={muted}
+                rounded={false}
+              />
+            </div>
+          ) : mode === 'source' && sourceClip ? (
             /* MODE 2: 源视频监看与拆镜（直角广播画框） */
             <div className="flex size-full flex-col items-center justify-center gap-2">
               <div className="flex h-8 shrink-0 flex-wrap items-center justify-center gap-2 px-2">
@@ -1786,9 +1852,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                           isFullscreen ? 'text-white/90' : 'text-foreground'
                         )}
                       >
-                        {isRendering
-                          ? '正在渲染本镜视频…'
-                          : `镜 ${String(shotIndex + 1).padStart(2, '0')} · ${shot.title}`}
+                        {isRendering ? '正在渲染本镜视频…' : shot.title}
                       </div>
                       {!isRendering && (
                         <>

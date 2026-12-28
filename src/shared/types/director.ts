@@ -274,6 +274,9 @@ export interface DirectorShotTake {
   wallMs?: number | null
   createdAt: number
   starred?: boolean
+  sourceRelPath?: string | null
+  sourceTakeId?: string | null
+  compareKind?: 'upscale' | 'repaint' | 'remake' | 'mask' | 'controlnet' | string | null
 }
 
 export interface DirectorShot {

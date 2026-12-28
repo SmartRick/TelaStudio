@@ -98,6 +98,15 @@ pub struct DirectorShotTake {
     pub created_at: i64,
     #[serde(default)]
     pub starred: bool,
+    /// 对比原片相对路径（超清放大=原Take，视频重绘/蒙版/ControlNet=原视频或控制参考），纯文生/图生为 None
+    #[serde(default)]
+    pub source_rel_path: Option<String>,
+    /// 若源自本镜的某个历史 Take（如超清放大或基于已有 Take 的局部蒙版重绘），记录其 take_id
+    #[serde(default)]
+    pub source_take_id: Option<String>,
+    /// 对比类型："upscale" | "repaint" | "remake" | "mask" | "controlnet"
+    #[serde(default)]
+    pub compare_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

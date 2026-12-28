@@ -477,6 +477,24 @@ pub fn delete_take(
         if shot.active_take_id.as_deref() == Some(take_id) {
             shot.active_take_id = shot.takes.first().map(|t| t.id.clone());
         }
+        // 仅当 source_rel_path 是为该 Take 单独保存的源片裁切拷贝（takes/src_*.mp4）且不再被其他地方引用时删盘
+        if let Some(src_rel) = removed.source_rel_path {
+            let norm = src_rel.trim().replace('\\', "/");
+            let slice_prefix = format!("projects/{project_id}/takes/src_");
+            if norm.starts_with(&slice_prefix) {
+                let still_used = proj.shots.iter().any(|s| {
+                    s.takes.iter().any(|t| {
+                        t.source_rel_path
+                            .as_deref()
+                            .map(|p| p.trim().replace('\\', "/") == norm)
+                            .unwrap_or(false)
+                    })
+                });
+                if !still_used {
+                    remove_project_rel_file(paths, project_id, &norm);
+                }
+            }
+        }
     }
     save_project(paths, proj)
 }
@@ -534,6 +552,9 @@ where
             f(&mut take.rel_path);
             if let Some(th) = take.thumb_rel_path.as_mut() {
                 f(th);
+            }
+            if let Some(src) = take.source_rel_path.as_mut() {
+                f(src);
             }
         }
     }
@@ -856,6 +877,8 @@ mod tests {
         fs::write(pdir.join("assets/ctrl.png"), b"ctrl-png").unwrap();
         fs::write(pdir.join("masks/m1.png"), b"mask-png").unwrap();
         fs::write(pdir.join("takes/t1.mp4"), b"take-mp4").unwrap();
+        fs::write(pdir.join("takes/src_t2.mp4"), b"slice-src-mp4").unwrap();
+        fs::write(pdir.join("takes/t2.mp4"), b"upscaled-take-mp4").unwrap();
         fs::write(pdir.join("thumbs/t1.jpg"), b"take-thumb").unwrap();
         fs::write(paths.outputs_dir.join("quick/inputs/ext_bg.png"), b"ext-bg-bytes").unwrap();
         fs::write(paths.models_dir.join("refmods/hero_card.safetensors"), b"fake-refmod").unwrap();
@@ -964,8 +987,28 @@ mod tests {
             wall_ms: Some(12345.0),
             created_at: 1000,
             starred: true,
+            source_rel_path: None,
+            source_take_id: None,
+            compare_kind: None,
         });
-        s.active_take_id = Some("t1".into());
+        s.takes.push(DirectorShotTake {
+            id: "t2".into(),
+            rel_path: format!("projects/{pid}/takes/t2.mp4"),
+            thumb_rel_path: None,
+            seed: Some(42),
+            preset: Some("upscale:relayvsr".into()),
+            model: Some("relayvsr".into()),
+            duration_sec: Some(5.0),
+            width: Some(2560),
+            height: Some(1440),
+            wall_ms: Some(4567.0),
+            created_at: 2000,
+            starred: false,
+            source_rel_path: Some(format!("projects/{pid}/takes/src_t2.mp4")),
+            source_take_id: Some("t1".into()),
+            compare_kind: Some("upscale".into()),
+        });
+        s.active_take_id = Some("t2".into());
         save_project(&paths, proj).unwrap();
 
         let pack_zip = tmp_root.join("backup.mmxpack.zip");
@@ -1013,6 +1056,21 @@ mod tests {
             .is_file());
         assert!(paths
             .resolve_safe_rel_path(&imported.shots[0].takes[0].rel_path)
+            .unwrap()
+            .is_file());
+        // 验证对比原片路径在导出/导入时正确重写并随包还原，删除 Take 时同步清理独立 src_ 切片而不误删原 Take
+        let t2 = &imported.shots[0].takes[1];
+        assert_eq!(t2.compare_kind.as_deref(), Some("upscale"));
+        assert_eq!(t2.source_take_id.as_deref(), Some("t1"));
+        let t2_src = t2.source_rel_path.as_deref().unwrap();
+        assert!(t2_src.starts_with(&new_prefix));
+        assert!(paths.resolve_safe_rel_path(t2_src).unwrap().is_file());
+
+        let after_del = delete_take(&paths, &imported.id, &imported.shots[0].id, "t2").unwrap();
+        assert_eq!(after_del.shots[0].takes.len(), 1);
+        assert!(!paths.resolve_safe_rel_path(t2_src).unwrap().exists());
+        assert!(paths
+            .resolve_safe_rel_path(&after_del.shots[0].takes[0].rel_path)
             .unwrap()
             .is_file());
         assert!(paths

@@ -199,6 +199,8 @@ export interface SharedDirectorTimelineDockProps {
   audioTracks?: SharedAudioTrack[]
   libraryAudios?: SharedLibraryAudioItem[]
   audioDragMime?: string
+  /** 可选：将音频相对路径转为可读取 URL（用于高清 Web Audio 波形解码） */
+  resolveAudioUrl?: (relPath: string) => string
   onAddAudioTrack?: (role: SharedAudioTrackRole) => void
   onUpdateAudioTrack?: (trackId: string, patch: Partial<SharedAudioTrack>) => void
   onDeleteAudioTrack?: (trackId: string) => void
@@ -417,6 +419,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
   audioTracks = [],
   libraryAudios = [],
   audioDragMime = 'application/x-tela-audio',
+  resolveAudioUrl,
   onAddAudioTrack,
   onUpdateAudioTrack,
   onDeleteAudioTrack,
@@ -2539,7 +2542,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                     </div>
                   </div>
 
-                  {/* 3. A1..An 多轨独立音频（紧凑 50px） */}
+                  {/* 3. A1..An 多轨独立音频（剪映风波形与音量包络 62px） */}
                   {audioTracks.map((track, trackIdx) => {
                     const roleStyle = getRoleBadgeStyle(track.role)
                     const trackDimmed = track.muted || (anySolo && !track.solo)
@@ -2585,7 +2588,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                     return (
                       <div
                         key={track.id}
-                        className="flex h-[50px] shrink-0 border-b border-[var(--studio-border)]"
+                        className="flex h-[62px] shrink-0 border-b border-[var(--studio-border)]"
                       >
                         {!headerCollapsed && (
                           <div
@@ -2855,6 +2858,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                                 key={clip.id}
                                 clip={clip}
                                 role={track.role}
+                                mediaUrl={resolveAudioUrl ? resolveAudioUrl(clip.relPath) : undefined}
                                 leftPx={leftPx}
                                 widthPx={widthPx}
                                 selected={

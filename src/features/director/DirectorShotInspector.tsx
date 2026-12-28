@@ -58,6 +58,7 @@ import {
   getNextSlotIndexForProject,
   getShotActiveRefUsage,
   getShotActiveSlotNumbers,
+  getTakeTypeBadge,
   isProjectRelPathReferenced,
   MAX_SHOT_DURATION_SEC,
   officialTagForAsset,
@@ -1854,6 +1855,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
               const isSelected = activeTake?.id === take.id
               const thumb = buildThumbUrl(take.relPath, take.thumbRelPath, 320)
               const verLabel = `V${shot.takes.length - idx}`
+              const typeBadge = getTakeTypeBadge(take)
               return (
                 <ContextMenu key={take.id}>
                   <ContextMenuTrigger asChild>
@@ -1880,6 +1882,11 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           <div className="flex size-full items-center justify-center text-xs text-white/75">
                             {verLabel}
                           </div>
+                        )}
+                        {typeBadge && (
+                          <span className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/72 px-1.5 py-0.5 text-[9.5px] font-semibold tracking-tight text-white backdrop-blur-xs">
+                            {typeBadge}
+                          </span>
                         )}
                       </div>
                       <div className="flex items-center justify-between bg-[var(--studio-surface)] px-2 py-1.5 text-xs">

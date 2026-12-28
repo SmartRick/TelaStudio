@@ -262,6 +262,15 @@ pub fn promote_to_project(paths: &AppPaths, item_id: &str) -> AppResult<Director
                 wall_ms: item.wall_ms,
                 created_at: item.created_at,
                 starred: true,
+                source_rel_path: item.source_rel_path.clone(),
+                source_take_id: None,
+                compare_kind: if item.kind == "upscale" {
+                    Some("upscale".into())
+                } else if item.source_rel_path.is_some() {
+                    Some("repaint".into())
+                } else {
+                    None
+                },
             });
             shot.active_take_id = Some(take_id);
         }

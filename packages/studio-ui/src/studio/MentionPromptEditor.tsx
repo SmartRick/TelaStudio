@@ -32,6 +32,8 @@ export interface MentionPromptEditorProps {
   emptyMentionsText?: string
   /** 启用底部可视化拖拽手柄，支持上下自由调整输入框高度 */
   resizable?: boolean
+  /** 外部受控高度（用于父容器自定义顶部拖拽条等场景，不渲染内置底部手柄） */
+  height?: number
   defaultHeight?: number
   minHeight?: number
   maxHeight?: number
@@ -251,6 +253,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       showMentionButton = true,
       emptyMentionsText = '暂无可引用素材，请先添加图片、视频或音色',
       resizable = false,
+      height: controlledHeight,
       defaultHeight,
       minHeight: minHeightProp,
       maxHeight: maxHeightProp = 460,
@@ -1396,7 +1399,13 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             aria-multiline="true"
             spellCheck={false}
             data-placeholder={placeholder}
-            style={resizable ? { height: `${editorHeight}px` } : { minHeight: computedMinHeight }}
+            style={
+              controlledHeight !== undefined
+                ? { height: `${controlledHeight}px` }
+                : resizable
+                  ? { height: `${editorHeight}px` }
+                  : { minHeight: computedMinHeight }
+            }
             onInput={(e) => {
               clearHoverPreview()
               if (isComposingRef.current || (e.nativeEvent as InputEvent).isComposing) {
@@ -1459,7 +1468,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             }}
             className={cn(
               'mention-editor w-full overflow-y-auto text-foreground outline-none whitespace-pre-wrap break-words',
-              !resizable && 'max-h-[260px]',
+              !resizable && controlledHeight === undefined && 'max-h-[260px]',
               compact ? 'px-3 py-2.5 text-[13.5px] leading-[1.65]' : 'px-4 py-3.5 text-[15.5px] leading-[1.72]'
             )}
           />

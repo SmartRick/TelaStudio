@@ -113,7 +113,7 @@ pub async fn import_project_media(
         }
     } else if kind == "audio" {
         probed = ffmpeg::probe_video(&state.paths, &abs).await.ok();
-        audio_peaks = ffmpeg::extract_audio_peaks(&state.paths, &abs, 96).await.ok();
+        audio_peaks = ffmpeg::extract_audio_peaks(&state.paths, &abs, 240).await.ok();
     }
 
     let url = state.media_server.media_url(&rel_path);
@@ -146,7 +146,7 @@ pub async fn probe_project_audio(
         return Err(AppError::msg("音频文件不存在"));
     }
     let info = ffmpeg::probe_video(&state.paths, &abs).await.ok();
-    let peaks = ffmpeg::extract_audio_peaks(&state.paths, &abs, 96)
+    let peaks = ffmpeg::extract_audio_peaks(&state.paths, &abs, 240)
         .await
         .unwrap_or_default();
     let dur = info
@@ -258,7 +258,7 @@ pub async fn extract_video_audio(
     ffmpeg::extract_audio(&state.paths, &vid_abs, &out_wav).await?;
 
     let probed = ffmpeg::probe_video(&state.paths, &out_wav).await.ok();
-    let audio_peaks = ffmpeg::extract_audio_peaks(&state.paths, &out_wav, 96).await.ok();
+    let audio_peaks = ffmpeg::extract_audio_peaks(&state.paths, &out_wav, 240).await.ok();
 
     let rel_path = state
         .paths

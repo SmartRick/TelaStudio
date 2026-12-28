@@ -100,6 +100,47 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
   const [historyImportKind, setHistoryImportKind] = useState<DirectorAssetKind | null>(null)
   const [globalInsertTag, setGlobalInsertTag] = useState<{ tag: string; nonce: number } | null>(null)
   const [detailRecord, setDetailRecord] = useState<GenerationRecord | null>(null)
+  const [globalPromptHeight, setGlobalPromptHeight] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('tela-studio:global-prompt-height:v1'))
+      if (Number.isFinite(saved) && saved >= 60 && saved <= 360) return saved
+    } catch {
+      // ignore
+    }
+    return 88
+  })
+  const [globalPromptResizing, setGlobalPromptResizing] = useState(false)
+
+  const startResizeGlobalPrompt = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    const startY = e.clientY
+    const startH = globalPromptHeight
+    setGlobalPromptResizing(true)
+
+    const onMove = (ev: PointerEvent) => {
+      // 向上拖动增加底部栏高度，向下拖动减小高度
+      const next = Math.max(60, Math.min(360, Math.round(startH + (startY - ev.clientY))))
+      setGlobalPromptHeight(next)
+    }
+    const onUp = () => {
+      setGlobalPromptResizing(false)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('tela-studio:global-prompt-height:v1', String(globalPromptHeight))
+    } catch {
+      // ignore
+    }
+  }, [globalPromptHeight])
 
   const [historyItems, setHistoryItems] = useState<HistoryAssetItem[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
@@ -1054,73 +1095,91 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
         )}
       </div>
 
-      {/* 底部全局风格前缀区（支持 @ 引用全局剧组资产，全局 + 当前分镜合并计数受模型上限约束） */}
-      <div className="shrink-0 border-t border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3 flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <IconSparkles className="size-4 shrink-0 text-[var(--studio-accent)]" />
-            <span className="truncate text-[13px] font-semibold text-foreground">全局风格前缀</span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {(refUsage.image.count > 0 || refUsage.video.count > 0 || refUsage.audio.count > 0) && (
-              <span
-                title="全局 + 当前分镜合计生效引用数量"
-                className={cn(
-                  'rounded-full px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums',
-                  refUsage.image.count >= refUsage.image.limit ||
-                    refUsage.video.count >= refUsage.video.limit ||
-                    refUsage.audio.count >= refUsage.audio.limit
-                    ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300'
-                    : 'bg-[var(--studio-surface)] text-muted-foreground'
-                )}
-              >
-                {[
-                  refUsage.image.count > 0 ? `图${refUsage.image.count}/${refUsage.image.limit}` : '',
-                  refUsage.video.count > 0 ? `视${refUsage.video.count}/${refUsage.video.limit}` : '',
-                  refUsage.audio.count > 0 ? `音${refUsage.audio.count}/${refUsage.audio.limit}` : ''
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-              </span>
+      {/* 底部全局风格前缀区（顶边拖拽手柄向上拉伸高度，支持 @ 引用全局剧组资产） */}
+      <div className="relative shrink-0 border-t border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 flex flex-col">
+        <div
+          onPointerDown={startResizeGlobalPrompt}
+          onDoubleClick={() => setGlobalPromptHeight(88)}
+          title="向上拖动增大全局风格输入框高度（双击重置）"
+          className={cn(
+            'group flex h-3.5 w-full shrink-0 cursor-ns-resize select-none items-center justify-center transition-colors hover:bg-[var(--studio-surface-3)]/70',
+            globalPromptResizing && 'bg-[var(--studio-surface-3)]/80'
+          )}
+        >
+          <span
+            className={cn(
+              'h-1 w-10 rounded-full transition-colors',
+              globalPromptResizing
+                ? 'bg-[var(--studio-accent)]'
+                : 'bg-[var(--studio-border-strong)] group-hover:bg-[var(--studio-accent)]/85'
             )}
-            <Switch
-              checked={project.shared.commonEnabled}
-              onCheckedChange={(checked) =>
-                updateProject((p) => ({
-                  ...p,
-                  shared: { ...p.shared, commonEnabled: checked }
-                }))
-              }
-            />
-          </div>
+          />
         </div>
 
-        <div className={cn(!project.shared.commonEnabled && 'opacity-55')}>
-          <DirectorMentionEditor
-            value={project.shared.commonPrompt}
-            onChange={(val) =>
-              updateProject((p) => ({
-                ...p,
-                shared: { ...p.shared, commonPrompt: val }
-              }))
-            }
-            mentions={sharedMentionCatalog}
-            compact
-            resizable
-            defaultHeight={84}
-            minHeight={64}
-            maxHeight={240}
-            dropdownPlacement="top"
-            showCameraChips={false}
-            showMentionButton={true}
-            placeholder="全片统一画风与光影，输入 @ 引用上方全局资产…"
-            emptyMentionsText="上方剧组资产为空，请先导入图片、视频或音频"
-            canInsertMention={(tag, pendingTags) =>
-              checkCanInsertMentionForGlobal(project, activeShot, tag, pendingTags)
-            }
-            onBlocked={(reason) => pushToast('error', reason)}
-            externalInsert={globalInsertTag}
-          />
+        <div className="flex flex-col gap-2 px-3 pb-3 pt-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <IconSparkles className="size-4 shrink-0 text-[var(--studio-accent)]" />
+              <span className="truncate text-[13px] font-semibold text-foreground">全局风格前缀</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {(refUsage.image.count > 0 || refUsage.video.count > 0 || refUsage.audio.count > 0) && (
+                <span
+                  title="全局 + 当前分镜合计生效引用数量"
+                  className={cn(
+                    'rounded-full px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums',
+                    refUsage.image.count >= refUsage.image.limit ||
+                      refUsage.video.count >= refUsage.video.limit ||
+                      refUsage.audio.count >= refUsage.audio.limit
+                      ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300'
+                      : 'bg-[var(--studio-surface)] text-muted-foreground'
+                  )}
+                >
+                  {[
+                    refUsage.image.count > 0 ? `图${refUsage.image.count}/${refUsage.image.limit}` : '',
+                    refUsage.video.count > 0 ? `视${refUsage.video.count}/${refUsage.video.limit}` : '',
+                    refUsage.audio.count > 0 ? `音${refUsage.audio.count}/${refUsage.audio.limit}` : ''
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                </span>
+              )}
+              <Switch
+                checked={project.shared.commonEnabled}
+                onCheckedChange={(checked) =>
+                  updateProject((p) => ({
+                    ...p,
+                    shared: { ...p.shared, commonEnabled: checked }
+                  }))
+                }
+              />
+            </div>
+          </div>
+
+          <div className={cn(!project.shared.commonEnabled && 'opacity-55')}>
+            <DirectorMentionEditor
+              value={project.shared.commonPrompt}
+              onChange={(val) =>
+                updateProject((p) => ({
+                  ...p,
+                  shared: { ...p.shared, commonPrompt: val }
+                }))
+              }
+              mentions={sharedMentionCatalog}
+              compact
+              height={globalPromptHeight}
+              dropdownPlacement="top"
+              showCameraChips={false}
+              showMentionButton={true}
+              placeholder="全片统一画风与光影，输入 @ 引用上方全局资产…"
+              emptyMentionsText="上方剧组资产为空，请先导入图片、视频或音频"
+              canInsertMention={(tag, pendingTags) =>
+                checkCanInsertMentionForGlobal(project, activeShot, tag, pendingTags)
+              }
+              onBlocked={(reason) => pushToast('error', reason)}
+              externalInsert={globalInsertTag}
+            />
+          </div>
         </div>
       </div>
         </>

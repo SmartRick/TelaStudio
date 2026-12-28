@@ -518,6 +518,7 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       audioTracks={audioTracks as SharedAudioTrack[]}
       libraryAudios={libraryAudios}
       audioDragMime="application/x-tela-audio"
+      resolveAudioUrl={buildMediaUrl}
       onAddAudioTrack={handleAddAudioTrack}
       onUpdateAudioTrack={(trackId, patch) =>
         updateAudioTrack(trackId, (t) => ({ ...t, ...patch }))

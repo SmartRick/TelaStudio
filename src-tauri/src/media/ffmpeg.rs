@@ -409,8 +409,10 @@ pub async fn extract_audio_peaks(
     }
 
     let sample_count = out.stdout.len() / 4;
-    let target_buckets = buckets.clamp(16, 160).min(sample_count.max(1));
-    let mut raw = vec![0.0f32; target_buckets];
+    let target_buckets = buckets.clamp(32, 480).min(sample_count.max(1));
+    let mut peak_buf = vec![0.0f32; target_buckets];
+    let mut sq_sum = vec![0.0f64; target_buckets];
+    let mut counts = vec![0u32; target_buckets];
 
     for i in 0..sample_count {
         let base = i * 4;
@@ -425,16 +427,28 @@ pub async fn extract_audio_peaks(
         }
         let b = (i * target_buckets) / sample_count;
         let mag = sample.abs();
-        if mag > raw[b] {
-            raw[b] = mag;
+        if mag > peak_buf[b] {
+            peak_buf[b] = mag;
         }
+        sq_sum[b] += (mag as f64) * (mag as f64);
+        counts[b] += 1;
     }
 
-    let max_peak = raw.iter().copied().fold(0.0f32, f32::max).max(0.02);
-    let normalized = raw
+    let mut blended = vec![0.0f32; target_buckets];
+    for b in 0..target_buckets {
+        let rms = if counts[b] > 0 {
+            (sq_sum[b] / counts[b] as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        blended[b] = peak_buf[b] * 0.62 + rms * 0.38;
+    }
+
+    let max_peak = blended.iter().copied().fold(0.0f32, f32::max).max(0.02);
+    let normalized = blended
         .into_iter()
         .map(|v| {
-            let norm = (v / max_peak).clamp(0.06, 1.0);
+            let norm = (v / max_peak).clamp(0.0, 1.0).powf(0.82).clamp(0.04, 1.0);
             (norm * 1000.0).round() / 1000.0
         })
         .collect();
@@ -523,7 +537,7 @@ pub fn build_export_filter_complex(
             let trim_start = ac.trim_start_sec.max(0.0);
             let dur = ac.duration_sec.max(0.05);
             let vol = ac.volume.clamp(0.0, 2.0);
-            let fade_in = ac.fade_in_sec.clamp(0.0, dur * 0.5);
+            let fade_in = ac.fade_in_sec.clamp(0.0, dur);
             let fade_out = ac.fade_out_sec.clamp(0.0, (dur - fade_in).max(0.0));
             let delay_ms = (ac.start_sec.max(0.0) * 1000.0).round() as u64;
 

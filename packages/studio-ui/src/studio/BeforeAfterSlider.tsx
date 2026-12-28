@@ -20,6 +20,9 @@ export interface BeforeAfterSliderProps {
   leftLabel: string
   rightLabel: string
   kind: 'video' | 'image'
+  /** 可选：左右两侧分别指定媒体类型（例如左侧为 ControlNet/蒙版参考图，右侧为生成视频） */
+  leftKind?: 'video' | 'image'
+  rightKind?: 'video' | 'image'
   muted?: boolean
   /** 默认直角广播审片画框（false），显式开启圆角时传 true */
   rounded?: boolean
@@ -82,10 +85,17 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
   leftLabel,
   rightLabel,
   kind,
+  leftKind: leftKindProp,
+  rightKind: rightKindProp,
   muted = false,
   rounded = false,
   defaultMode = 'curtain'
 }) => {
+  const effectiveLeftKind = leftKindProp ?? kind
+  const effectiveRightKind = rightKindProp ?? kind
+  const leftIsVideo = effectiveLeftKind === 'video'
+  const rightIsVideo = effectiveRightKind === 'video'
+  const hasVideo = leftIsVideo || rightIsVideo
   const stageRef = useRef<HTMLDivElement | null>(null)
   const leftVidRef = useRef<HTMLVideoElement | null>(null)
   const rightVidRef = useRef<HTMLVideoElement | null>(null)
@@ -262,75 +272,88 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     [leftUrl, rightUrl, leftCompatFallback, rightCompatFallback, leftSrc, rightSrc]
   )
 
-  const bothReady = kind === 'video' ? leftReady && rightReady : true
-  const anyBuffering = kind === 'video' ? !leftReady || !rightReady || leftWaiting || rightWaiting : false
+  const leftSideReady = leftIsVideo ? leftReady : true
+  const rightSideReady = rightIsVideo ? rightReady : true
+  const bothReady = hasVideo ? leftSideReady && rightSideReady : true
+  const anyBuffering = hasVideo
+    ? !leftSideReady ||
+      !rightSideReady ||
+      (leftIsVideo && leftWaiting) ||
+      (rightIsVideo && rightWaiting)
+    : false
 
-  // 视频双轨同步：等待双边就绪、任一侧缓冲时暂停另一侧、处理未静音自动播放被拒的回退
+  // 视频双轨/单轨同步：等待视频侧就绪、任一侧缓冲时暂停另一侧、处理未静音自动播放被拒的回退
   useEffect(() => {
-    if (kind !== 'video') return
-    const l = leftVidRef.current
-    const r = rightVidRef.current
-    if (!l || !r) return
+    if (!hasVideo) return
+    const l = leftIsVideo ? leftVidRef.current : null
+    const r = rightIsVideo ? rightVidRef.current : null
+    const vids = [l, r].filter((v): v is HTMLVideoElement => Boolean(v))
+    if (vids.length === 0) return
 
-    l.playbackRate = playbackRate
-    r.playbackRate = playbackRate
+    vids.forEach((v) => {
+      v.playbackRate = playbackRate
+    })
 
-    if (!wantPlay || !leftReady || !rightReady || leftWaiting || rightWaiting || scrubbingRef.current) {
-      if (!l.paused) l.pause()
-      if (!r.paused) r.pause()
+    if (!wantPlay || !bothReady || anyBuffering || scrubbingRef.current) {
+      vids.forEach((v) => {
+        if (!v.paused) v.pause()
+      })
       setIsPlaying(false)
       return
     }
 
-    const targetT = Number.isFinite(l.currentTime) ? l.currentTime : 0
-    if (Math.abs(r.currentTime - targetT) > 0.05) {
-      try {
-        r.currentTime = targetT
-      } catch {
-        // ignore
+    if (l && r) {
+      const targetT = Number.isFinite(l.currentTime) ? l.currentTime : 0
+      if (Math.abs(r.currentTime - targetT) > 0.05) {
+        try {
+          r.currentTime = targetT
+        } catch {
+          // ignore
+        }
       }
     }
 
     let cancelled = false
-    Promise.allSettled([l.play(), r.play()]).then((results) => {
+    Promise.allSettled(vids.map((v) => v.play())).then((results) => {
       if (cancelled) return
       const anyRejected = results.some((res) => res.status === 'rejected')
-      if (anyRejected && (l.paused || r.paused)) {
+      const anyPaused = vids.some((v) => v.paused)
+      if (anyRejected && anyPaused) {
         // 若浏览器拦截首次非静音自动播放，重置 wantPlay=false，确保首次按空格立刻起播
-        l.pause()
-        r.pause()
+        vids.forEach((v) => v.pause())
         setIsPlaying(false)
         setWantPlay(false)
       } else {
-        setIsPlaying(!l.paused && !r.paused)
+        setIsPlaying(vids.every((v) => !v.paused))
       }
     })
     return () => {
       cancelled = true
     }
-  }, [kind, wantPlay, leftReady, rightReady, leftWaiting, rightWaiting, playbackRate, leftSrc, rightSrc, mode])
+  }, [hasVideo, leftIsVideo, rightIsVideo, wantPlay, bothReady, anyBuffering, playbackRate, leftSrc, rightSrc, mode])
 
   // 高频时间轴同步与防漂移校准
   useEffect(() => {
-    if (kind !== 'video') return
+    if (!hasVideo) return
     let rafId = 0
     const tick = () => {
-      const l = leftVidRef.current
-      const r = rightVidRef.current
-      if (l && r && !scrubbingRef.current) {
-        const lt = l.currentTime || 0
-        setCurrentTime(lt)
+      const l = leftIsVideo ? leftVidRef.current : null
+      const r = rightIsVideo ? rightVidRef.current : null
+      const master = l || r
+      if (master && !scrubbingRef.current) {
+        const mt = master.currentTime || 0
+        setCurrentTime(mt)
         const dur = Math.max(
-          Number.isFinite(l.duration) ? l.duration : 0,
-          Number.isFinite(r.duration) ? r.duration : 0
+          l && Number.isFinite(l.duration) ? l.duration : 0,
+          r && Number.isFinite(r.duration) ? r.duration : 0
         )
         if (dur > 0) setDuration(dur)
 
-        if (!l.paused && !r.paused) {
-          const drift = Math.abs(r.currentTime - lt)
+        if (l && r && !l.paused && !r.paused) {
+          const drift = Math.abs(r.currentTime - mt)
           if (drift > 0.045) {
             try {
-              r.currentTime = lt
+              r.currentTime = mt
             } catch {
               // ignore
             }
@@ -341,12 +364,12 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     }
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [kind])
+  }, [hasVideo, leftIsVideo, rightIsVideo])
 
   const seekBoth = useCallback(
     (timeSec: number) => {
-      const l = leftVidRef.current
-      const r = rightVidRef.current
+      const l = leftIsVideo ? leftVidRef.current : null
+      const r = rightIsVideo ? rightVidRef.current : null
       const maxDur =
         duration ||
         Math.max(
@@ -370,54 +393,55 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         }
       }
     },
-    [duration]
+    [duration, leftIsVideo, rightIsVideo]
   )
 
   const togglePlay = useCallback(() => {
-    if (kind !== 'video') return
-    const l = leftVidRef.current
-    const r = rightVidRef.current
-    const actuallyPlaying = Boolean(l && r && !l.paused && !r.paused)
+    if (!hasVideo) return
+    const l = leftIsVideo ? leftVidRef.current : null
+    const r = rightIsVideo ? rightVidRef.current : null
+    const vids = [l, r].filter((v): v is HTMLVideoElement => Boolean(v))
+    const actuallyPlaying = vids.length > 0 && vids.every((v) => !v.paused)
     if (actuallyPlaying) {
-      l?.pause()
-      r?.pause()
+      vids.forEach((v) => v.pause())
       setWantPlay(false)
       setIsPlaying(false)
     } else {
       setWantPlay(true)
-      if (l && r && leftReady && rightReady) {
-        if (Math.abs(r.currentTime - l.currentTime) > 0.05) {
+      if (vids.length > 0 && bothReady) {
+        if (l && r && Math.abs(r.currentTime - l.currentTime) > 0.05) {
           try {
             r.currentTime = l.currentTime
           } catch {
             // ignore
           }
         }
-        Promise.allSettled([l.play(), r.play()]).then(() => {
-          setIsPlaying(!l.paused && !r.paused)
+        Promise.allSettled(vids.map((v) => v.play())).then(() => {
+          setIsPlaying(vids.every((v) => !v.paused))
         })
       }
     }
-  }, [kind, leftReady, rightReady])
+  }, [hasVideo, leftIsVideo, rightIsVideo, bothReady])
 
   const stepFrame = useCallback(
     (deltaFrames: number) => {
-      if (kind !== 'video') return
+      if (!hasVideo) return
       setWantPlay(false)
-      const l = leftVidRef.current
-      const r = rightVidRef.current
+      const l = leftIsVideo ? leftVidRef.current : null
+      const r = rightIsVideo ? rightVidRef.current : null
       if (l && !l.paused) l.pause()
       if (r && !r.paused) r.pause()
       setIsPlaying(false)
-      const base = l ? l.currentTime : currentTime
+      const master = l || r
+      const base = master ? master.currentTime : currentTime
       seekBoth(base + deltaFrames * FRAME_STEP_SEC)
     },
-    [kind, currentTime, seekBoth]
+    [hasVideo, leftIsVideo, rightIsVideo, currentTime, seekBoth]
   )
 
   // 全局空格键播放/暂停 & 左右方向键逐帧步进（capture 阶段截获，防止按钮焦点吞掉空格）
   useEffect(() => {
-    if (kind !== 'video') return
+    if (!hasVideo) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return
       if (isEditableKeyboardTarget(e.target)) return
@@ -442,7 +466,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [kind, togglePlay, stepFrame])
+  }, [hasVideo, togglePlay, stepFrame])
 
   const updateSplitFromClientX = (clientX: number) => {
     const el = stageRef.current
@@ -515,7 +539,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
   const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (zoomRef.current > 1.001) {
       resetView()
-    } else if (kind === 'image') {
+    } else if (!hasVideo) {
       applyZoom(2.5, e.clientX, e.clientY)
     } else {
       togglePlay()
@@ -528,7 +552,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
   }
 
   const leftMediaEl =
-    kind === 'video' ? (
+    leftIsVideo ? (
       <video
         ref={leftVidRef}
         src={leftSrc}
@@ -586,11 +610,11 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     )
 
   const rightMediaEl =
-    kind === 'video' ? (
+    rightIsVideo ? (
       <video
         ref={rightVidRef}
         src={rightSrc}
-        muted
+        muted={leftIsVideo ? true : isMuted}
         playsInline
         preload="auto"
         draggable={false}
@@ -612,6 +636,14 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         }}
         onWaiting={() => setRightWaiting(true)}
         onPlaying={() => setRightWaiting(false)}
+        onEnded={() => {
+          if (!leftIsVideo) {
+            seekBoth(0)
+            if (wantPlay) {
+              void rightVidRef.current?.play()
+            }
+          }
+        }}
         onError={() => triggerSideCompatFallback('right')}
         className="pointer-events-none select-none size-full object-contain will-change-transform"
       />
@@ -810,7 +842,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         </div>
 
         {/* 图片对比任一侧加载失败时的一键重试胶囊 */}
-        {kind === 'image' && (leftErr || rightErr) && (
+        {((!leftIsVideo && leftErr) || (!rightIsVideo && rightErr)) && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
             className="absolute inset-x-0 bottom-4 z-30 flex justify-center"
@@ -831,10 +863,10 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         )}
 
         {/* 双轨加载 / 4K 兼容预览转码缓冲提示 */}
-        {kind === 'video' && (anyBuffering || leftErr || rightErr) && (
+        {hasVideo && (anyBuffering || (leftIsVideo && leftErr) || (rightIsVideo && rightErr)) && (
           <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center">
             <div className="inline-flex items-center gap-2 rounded-full border border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/92 px-3.5 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur-md">
-              {leftErr || rightErr ? (
+              {(leftIsVideo && leftErr) || (rightIsVideo && rightErr) ? (
                 <span className="text-amber-600 dark:text-amber-300">
                   视频流解码受限，请直接下载查看原始高清文件
                 </span>
@@ -844,7 +876,9 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
                   <span>
                     {leftCompatFallback || rightCompatFallback
                       ? '正在准备高分辨率兼容预览流…'
-                      : '正在同步缓冲两侧视频…'}
+                      : leftIsVideo && rightIsVideo
+                        ? '正在同步缓冲两侧视频…'
+                        : '正在加载视频…'}
                   </span>
                 </>
               )}
@@ -853,8 +887,8 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
         )}
       </div>
 
-      {/* 底部统一同步时间轴控制条（仅视频对比） */}
-      {kind === 'video' && (
+      {/* 底部统一同步时间轴控制条（含视频时显示） */}
+      {hasVideo && (
         <VideoTransportBar
           isPlaying={isPlaying || (wantPlay && !bothReady)}
           currentTime={currentTime}
