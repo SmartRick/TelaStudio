@@ -309,9 +309,9 @@ export const AUDIO_TRACK_ROLE_META: Record<
   DirectorAudioTrackRole,
   { label: string; short: string; defaultName: string }
 > = {
-  sfx: { label: '音效轨', short: '音效', defaultName: '音效' },
-  voice: { label: '旁白配音', short: '旁白', defaultName: '旁白配音' },
-  bgm: { label: '背景音乐', short: '音乐', defaultName: '背景音乐' }
+  sfx: { label: '音效或配乐轨', short: '音频', defaultName: '音效或配乐轨' },
+  voice: { label: '音效或配乐轨', short: '音频', defaultName: '音效或配乐轨' },
+  bgm: { label: '音效或配乐轨', short: '音频', defaultName: '音效或配乐轨' }
 }
 
 export function createAudioTrack(
@@ -319,12 +319,11 @@ export function createAudioTrack(
   index: number,
   customName?: string
 ): DirectorAudioTrack {
-  const meta = AUDIO_TRACK_ROLE_META[role] || AUDIO_TRACK_ROLE_META.sfx
   return {
     id: createAudioTrackId(),
-    name: customName || `${meta.defaultName} ${index}`,
-    role,
-    volume: role === 'bgm' ? 0.65 : 1.0,
+    name: customName || `音效或配乐轨 ${index}`,
+    role: role || 'sfx',
+    volume: 1.0,
     muted: false,
     solo: false,
     locked: false,
@@ -374,6 +373,7 @@ export function createEmptyShot(index: number, mode: DirectorShotMode = 'r2v', p
     mode,
     prompt,
     durationSec: 5.0,
+    seed: null,
     startFrame: null,
     endFrame: null,
     refs: [],
@@ -713,20 +713,112 @@ export function tokenizePromptWithMentions(prompt: string, catalog: DirectorMent
 export function checkCanInsertMentionForShot(
   project: DirectorProject | null,
   shot: DirectorShot | null,
-  tag: string
+  tag: string,
+  pendingTags?: string[]
 ): { ok: boolean; reason?: string } {
   const parsed = parseMediaTag(tag)
   if (!parsed || !project) return { ok: true }
   const usage = getShotActiveRefUsage(project, shot)[parsed.kind]
-  if (usage.activeSlots.has(parsed.slotIndex)) return { ok: true }
-  if (usage.count >= usage.limit) {
+  const active = new Set<number>(usage.activeSlots)
+  for (const pt of pendingTags || []) {
+    const p = parseMediaTag(pt)
+    if (p && p.kind === parsed.kind) active.add(p.slotIndex)
+  }
+  if (active.has(parsed.slotIndex)) return { ok: true }
+  if (active.size >= usage.limit) {
     const label = KIND_LABELS[parsed.kind]
     return {
       ok: false,
-      reason: `当前分镜${label}引用已达上限（${usage.count}/${usage.limit}）`
+      reason: `全局 + 当前分镜${label}引用已达上限（${active.size}/${usage.limit}），无法继续添加`
     }
   }
   return { ok: true }
+}
+
+export function checkCanInsertMentionForGlobal(
+  project: DirectorProject | null,
+  activeShot: DirectorShot | null,
+  tag: string,
+  pendingTags?: string[]
+): { ok: boolean; reason?: string } {
+  const parsed = parseMediaTag(tag)
+  if (!parsed || !project) return { ok: true }
+  const label = KIND_LABELS[parsed.kind]
+  const limit = MAX_SHOT_REF_LIMITS[parsed.kind]
+
+  // 即使当前临时关闭了全局开关，也按启用状态校验，避免打开开关时突破模型上限
+  const effectiveProject: DirectorProject = project.shared.commonEnabled
+    ? project
+    : { ...project, shared: { ...project.shared, commonEnabled: true } }
+
+  const shotsToCheck: DirectorShot[] = []
+  if (activeShot) shotsToCheck.push(activeShot)
+  for (const sh of project.shots) {
+    if (!activeShot || sh.id !== activeShot.id) shotsToCheck.push(sh)
+  }
+
+  if (shotsToCheck.length === 0) {
+    const mentioned = extractMentionedSlotIndices(effectiveProject.shared.commonPrompt || '')[parsed.kind]
+    const slots = new Set<number>(mentioned)
+    for (const pt of pendingTags || []) {
+      const p = parseMediaTag(pt)
+      if (p && p.kind === parsed.kind) slots.add(p.slotIndex)
+    }
+    if (slots.has(parsed.slotIndex)) return { ok: true }
+    if (slots.size >= limit) {
+      return {
+        ok: false,
+        reason: `全局${label}引用已达上限（${slots.size}/${limit}），无法继续添加`
+      }
+    }
+    return { ok: true }
+  }
+
+  for (const sh of shotsToCheck) {
+    const usage = getShotActiveRefUsage(effectiveProject, sh)[parsed.kind]
+    const slots = new Set<number>(usage.activeSlots)
+    for (const pt of pendingTags || []) {
+      const p = parseMediaTag(pt)
+      if (p && p.kind === parsed.kind) slots.add(p.slotIndex)
+    }
+    if (slots.has(parsed.slotIndex)) continue
+    if (slots.size >= usage.limit) {
+      const isCurrent = Boolean(activeShot && sh.id === activeShot.id)
+      return {
+        ok: false,
+        reason: isCurrent
+          ? `全局 + 当前分镜${label}引用已达上限（${slots.size}/${usage.limit}），无法继续添加`
+          : `添加后「${sh.title}」的${label}引用将超出上限（${usage.limit}），无法继续添加`
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/** 为项目公共素材分配不与任何公共或分镜局部槽位冲突的 slotIndex */
+export function getNextSlotIndexForProject(
+  project: DirectorProject,
+  kind: DirectorAssetKind,
+  extraExisting: DirectorAsset[] = []
+): number {
+  const used = new Set<number>()
+  const sharedList =
+    kind === 'image'
+      ? project.shared.images
+      : kind === 'video'
+        ? project.shared.videos
+        : project.shared.audios
+  for (const a of sharedList) used.add(a.slotIndex)
+  for (const a of extraExisting) used.add(a.slotIndex)
+  for (const sh of project.shots) {
+    const localList =
+      kind === 'image' ? sh.refs : kind === 'video' ? sh.refVideos : sh.refAudios
+    for (const a of localList) used.add(a.slotIndex)
+  }
+  for (let i = 0; i < used.size + 4; i++) {
+    if (!used.has(i)) return i
+  }
+  return used.size
 }
 
 export function getNextSlotIndex(existing: DirectorAsset[], offset = 0): number {

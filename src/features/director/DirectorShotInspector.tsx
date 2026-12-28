@@ -9,10 +9,10 @@ import {
   IconFileDescription,
   IconFolderOpen,
   IconHistory,
+  IconInfoCircle,
   IconLayersSubtract,
   IconLink,
   IconLoader2,
-  IconLock,
   IconMovie,
   IconPhoto,
   IconPin,
@@ -20,18 +20,21 @@ import {
   IconRefresh,
   IconScissors,
   IconSparkles,
-  IconStar,
-  IconStarFilled,
   IconTrash,
   IconUpload,
   IconUsers,
+  IconWand,
   IconX
 } from '@tabler/icons-react'
 import { ShotReferenceSection, StudioImage, type SharedRefAssetItem } from '@pixlab-studio/studio'
 import { HistoryAssetPickerModal } from '@/components/studio/HistoryAssetPickerModal'
+import {
+  directorTakeToFallbackRecord,
+  GenerationDetailModal
+} from '@/features/history/GenerationDetailModal'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { Input, Textarea } from '@/components/ui/input'
+import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue, Slider } from '@/components/ui/controls'
 import { Switch } from '@/components/ui/primitives'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/popover'
@@ -52,7 +55,7 @@ import {
   createEmptyShot,
   framesToSeconds,
   getActiveShotTake,
-  getNextSlotIndex,
+  getNextSlotIndexForProject,
   getShotActiveRefUsage,
   getShotActiveSlotNumbers,
   isProjectRelPathReferenced,
@@ -68,6 +71,7 @@ import type {
   DirectorShot,
   DirectorShotMode,
   DirectorShotTake,
+  GenerationRecord,
   HistoryAssetItem
 } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
@@ -132,11 +136,13 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
   const pushToast = useStudioStore((s) => s.pushToast)
 
   const [showMoreOptions, setShowMoreOptions] = useState(false)
-  const [commonOpen, setCommonOpen] = useState(false)
   const [relaying, setRelaying] = useState(false)
   const [importingSource, setImportingSource] = useState(false)
+  const [detectingScenes, setDetectingScenes] = useState(false)
+  const [detailRecord, setDetailRecord] = useState<GenerationRecord | null>(null)
+  const [detailTake, setDetailTake] = useState<DirectorShotTake | null>(null)
   const [historyPicker, setHistoryPicker] = useState<{
-    target: 'startFrame' | 'endFrame' | 'omni' | 'remakePin' | 'control'
+    target: 'startFrame' | 'endFrame' | 'omni' | 'remakePin' | 'control' | 'sourceVideo'
     allowedTypes: DirectorAssetKind[]
     defaultType?: 'all' | DirectorAssetKind
     multiple: boolean
@@ -244,6 +250,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
       : '纯文生视频'
 
   const customMoreSummary = [
+    shot.seed != null && shot.seed >= 0 ? `种子 ${shot.seed}` : '',
     shot.continuityFromPrev && shotIndex > 0 ? '续拍' : '',
     shot.dubMode ? '无损配音' : '',
     shot.remakeEnabled
@@ -323,6 +330,25 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
       }
       return
     }
+    if (target === 'sourceVideo') {
+      setImportingSource(true)
+      try {
+        const clip = await telaApi.importSourceClipFromRel(project.id, picked[0].relPath)
+        updateProject(
+          (p) => ({
+            ...p,
+            sourceTimeline: { clips: [clip] }
+          }),
+          true
+        )
+        pushToast('success', `已从历史素材载入源视频（${clip.durationSec.toFixed(1)}s）`)
+      } catch (err) {
+        pushToast('error', String(err))
+      } finally {
+        setImportingSource(false)
+      }
+      return
+    }
     if (target === 'control') {
       try {
         const kind = picked[0].mediaType === 'video' ? 'video' : 'image'
@@ -348,12 +374,6 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
       const quota = refUsage[kind]
       if (quota.remaining <= 0) continue
       const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
-      const sharedOffset =
-        kind === 'image'
-          ? project.shared.images.length
-          : kind === 'video'
-            ? project.shared.videos.length
-            : project.shared.audios.length
       const nextList = [...shot[listKey]]
       let rem = quota.remaining
       let added = 0
@@ -361,7 +381,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
         if (rem <= 0) break
         try {
           const res = await telaApi.importProjectMediaFromRel(project.id, it.relPath, kind)
-          const slotIndex = getNextSlotIndex(nextList, sharedOffset)
+          const slotIndex = getNextSlotIndexForProject(project, kind, nextList)
           const rawName = (it.filename || res.media.originalName || '').replace(/\.[^.]+$/, '')
           nextList.push({
             id: createAssetId(),
@@ -459,6 +479,32 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
     }
   }
 
+  const handleAutoDetectScenes = async () => {
+    const clip = project.sourceTimeline.clips[0]
+    if (!clip) return
+    setDetectingScenes(true)
+    try {
+      const res = await telaApi.detectVideoScenes(clip.relPath, 0.32, 1.5)
+      if (!res.segments.length) {
+        pushToast('info', '未检测到明显转场切点')
+        return
+      }
+      const newShots = res.segments.map((seg, i) => ({
+        ...createEmptyShot(i + 1, 'v2v', ''),
+        durationSec: Math.max(1, Math.min(MAX_SHOT_DURATION_SEC, Number(seg.durationSec.toFixed(1)))),
+        sourceStartSec: seg.startSec,
+        sourceEndSec: seg.endSec,
+        continuityFromPrev: false
+      }))
+      updateProject((p) => ({ ...p, shots: newShots }), true)
+      pushToast('success', `已智能切分生成 ${newShots.length} 个重绘分镜`)
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setDetectingScenes(false)
+    }
+  }
+
   const handleAddLocalRef = async (kind: DirectorAssetKind) => {
     const quota = refUsage[kind]
     if (quota.remaining <= 0) {
@@ -468,12 +514,6 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
     const files = await telaApi.pickMediaFiles(kind, true)
     if (!files.length) return
     const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
-    const sharedOffset =
-      kind === 'image'
-        ? project.shared.images.length
-        : kind === 'video'
-          ? project.shared.videos.length
-          : project.shared.audios.length
     const nextList = [...shot[listKey]]
     let rem = quota.remaining
     let added = 0
@@ -481,7 +521,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
       if (rem <= 0) break
       try {
         const res = await telaApi.importProjectMedia(project.id, fp, kind)
-        const slotIndex = getNextSlotIndex(nextList, sharedOffset)
+        const slotIndex = getNextSlotIndexForProject(project, kind, nextList)
         const rawName = (res.media.originalName || '').replace(/\.[^.]+$/, '')
         nextList.push({
           id: createAssetId(),
@@ -576,11 +616,25 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
     }
   }
 
-  const handleToggleStarTake = (takeId: string) => {
-    updateActiveShot((s) => ({
-      ...s,
-      takes: s.takes.map((t) => (t.id === takeId ? { ...t, starred: !t.starred } : t))
-    }))
+  const handleOpenTakeDetail = async (take: DirectorShotTake) => {
+    const fallback = directorTakeToFallbackRecord(project, shot, take)
+    setDetailTake(take)
+    setDetailRecord(fallback)
+    try {
+      const page = await telaApi.listGenerationHistory({
+        projectId: project.id,
+        limit: 200,
+        offset: 0
+      })
+      const matched = page.items.find(
+        (r) => r.takeId === take.id || r.outputRelPath === take.relPath
+      )
+      if (matched) {
+        setDetailRecord((cur) => (cur?.id === fallback.id ? matched : cur))
+      }
+    } catch {
+      // 保留兜底记录展示
+    }
   }
 
   const handleClearControl = async () => {
@@ -642,14 +696,6 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
     } finally {
       setRelaying(false)
     }
-  }
-
-  const handleLockSeed = (seed: number) => {
-    updateProject((p) => ({
-      ...p,
-      pipeline: { ...p.pipeline, seed, autoRandomSeed: false }
-    }))
-    pushToast('success', `已固定种子 ${seed}`)
   }
 
   return (
@@ -874,25 +920,33 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
           </div>
         )}
 
-        {/* 模式 3：源视频片段区间裁剪（视频重绘 / 无损配音） */}
+        {/* 模式 3：源视频与片段区间裁剪（视频重绘 / 无损配音） */}
         {(isVideoEditTab || shot.dubMode) && (
           <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 p-3">
-            <div className="flex items-center justify-between text-[13px]">
+            <div className="flex items-center justify-between gap-2 text-[13px]">
               <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
                 <IconScissors className="size-4 text-[var(--studio-accent)]" />
-                源视频片段范围
+                源视频片段
               </span>
-              {sourceClip ? (
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={importingSource}
                   onClick={() =>
-                    updateActiveShot((s) => ({ ...s, sourceStartSec: null, sourceEndSec: null }))
+                    setHistoryPicker({
+                      target: 'sourceVideo',
+                      allowedTypes: ['video'],
+                      defaultType: 'video',
+                      multiple: false,
+                      maxSelect: 1,
+                      title: '从历史素材选择源视频'
+                    })
                   }
-                  className="text-xs text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
                 >
-                  全段 ({sourceClip.durationSec.toFixed(1)}s)
+                  <IconHistory className="size-3.5" />
+                  历史选
                 </button>
-              ) : (
                 <button
                   type="button"
                   disabled={importingSource}
@@ -900,65 +954,92 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                   className="inline-flex items-center gap-1 rounded-full bg-blue-500/12 px-2.5 py-0.5 text-xs font-medium text-[var(--studio-accent)] hover:bg-blue-500/20 cursor-pointer"
                 >
                   <IconUpload className="size-3.5" />
-                  {importingSource ? '载入中…' : '导入源视频'}
+                  {importingSource ? '载入中…' : sourceClip ? '更换' : '导入'}
                 </button>
-              )}
+              </div>
             </div>
 
             {sourceClip ? (
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="flex flex-col gap-1">
-                  <span className="text-xs text-muted-foreground">起始时间 (秒)</span>
-                  <Input
-                    type="number"
-                    step={0.1}
-                    min={0}
-                    max={Math.max(0, sourceClip.durationSec - 0.3)}
-                    value={shot.sourceStartSec ?? 0}
-                    onChange={(e) => {
-                      const v = Math.max(
-                        0,
-                        Math.min(sourceClip.durationSec - 0.2, Number(e.target.value) || 0)
-                      )
-                      updateActiveShot((s) => ({
-                        ...s,
-                        sourceStartSec: Number(v.toFixed(2)),
-                        sourceEndSec: s.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))
-                      }))
-                    }}
-                    className="h-8.5 tabular-nums"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-xs text-muted-foreground">结束时间 (秒)</span>
-                  <Input
-                    type="number"
-                    step={0.1}
-                    min={0.3}
-                    max={sourceClip.durationSec}
-                    value={shot.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))}
-                    onChange={(e) => {
-                      const st = shot.sourceStartSec ?? 0
-                      const v = Math.max(
-                        st + 0.3,
-                        Math.min(
-                          sourceClip.durationSec,
-                          Number(e.target.value) || sourceClip.durationSec
+              <>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5 py-1.5 text-xs">
+                  <span className="truncate font-medium text-foreground">
+                    {sourceClip.originalName || '源视频'}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateActiveShot((s) => ({ ...s, sourceStartSec: null, sourceEndSec: null }))
+                      }
+                      className="font-mono text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
+                    >
+                      全段 {sourceClip.durationSec.toFixed(1)}s
+                    </button>
+                    <button
+                      type="button"
+                      disabled={detectingScenes}
+                      onClick={() => void handleAutoDetectScenes()}
+                      className="inline-flex items-center gap-1 rounded-md bg-[var(--studio-surface-2)] px-1.5 py-0.5 font-medium text-foreground hover:bg-blue-500/12 hover:text-[var(--studio-accent)] disabled:opacity-50 cursor-pointer"
+                    >
+                      <IconWand className={cn('size-3', detectingScenes && 'animate-spin')} />
+                      {detectingScenes ? '拆镜中…' : '智能拆镜'}
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs text-muted-foreground">起始时间 (秒)</span>
+                    <Input
+                      type="number"
+                      step={0.1}
+                      min={0}
+                      max={Math.max(0, sourceClip.durationSec - 0.3)}
+                      value={shot.sourceStartSec ?? 0}
+                      onChange={(e) => {
+                        const v = Math.max(
+                          0,
+                          Math.min(sourceClip.durationSec - 0.2, Number(e.target.value) || 0)
                         )
-                      )
-                      updateActiveShot((s) => ({
-                        ...s,
-                        sourceStartSec: s.sourceStartSec ?? 0,
-                        sourceEndSec: Number(v.toFixed(2))
-                      }))
-                    }}
-                    className="h-8.5 tabular-nums"
-                  />
-                </label>
-              </div>
+                        updateActiveShot((s) => ({
+                          ...s,
+                          sourceStartSec: Number(v.toFixed(2)),
+                          sourceEndSec: s.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))
+                        }))
+                      }}
+                      className="h-8.5 tabular-nums"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs text-muted-foreground">结束时间 (秒)</span>
+                    <Input
+                      type="number"
+                      step={0.1}
+                      min={0.3}
+                      max={sourceClip.durationSec}
+                      value={shot.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))}
+                      onChange={(e) => {
+                        const st = shot.sourceStartSec ?? 0
+                        const v = Math.max(
+                          st + 0.3,
+                          Math.min(
+                            sourceClip.durationSec,
+                            Number(e.target.value) || sourceClip.durationSec
+                          )
+                        )
+                        updateActiveShot((s) => ({
+                          ...s,
+                          sourceStartSec: s.sourceStartSec ?? 0,
+                          sourceEndSec: Number(v.toFixed(2))
+                        }))
+                      }}
+                      className="h-8.5 tabular-nums"
+                    />
+                  </label>
+                </div>
+              </>
             ) : (
               <p className="text-xs text-amber-600 dark:text-amber-300">
-                请先导入一段源视频作为重绘底片（也可在左侧「源片轨」管理）
+                请先导入或从历史选择一段源视频作为重绘底片
               </p>
             )}
           </div>
@@ -1006,43 +1087,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
               <IconFileDescription className="size-4 text-[var(--studio-accent)]" />
               画面与动作描述
             </span>
-            <button
-              type="button"
-              onClick={() => setCommonOpen((o) => !o)}
-              className="text-[13px] font-medium text-muted-foreground hover:text-[var(--studio-accent)] transition-colors cursor-pointer"
-            >
-              {commonOpen ? '收起全局风格' : '全局风格前缀'}
-            </button>
           </div>
-
-          {commonOpen && (
-            <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 p-3">
-              <div className="flex items-center justify-between text-[13px]">
-                <span className="font-medium text-foreground">全片统一叠加画风前缀</span>
-                <Switch
-                  checked={project.shared.commonEnabled}
-                  onCheckedChange={(checked) =>
-                    updateProject((p) => ({
-                      ...p,
-                      shared: { ...p.shared, commonEnabled: checked }
-                    }))
-                  }
-                />
-              </div>
-              <Textarea
-                rows={2}
-                value={project.shared.commonPrompt}
-                onChange={(e) =>
-                  updateProject((p) => ({
-                    ...p,
-                    shared: { ...p.shared, commonPrompt: e.target.value }
-                  }))
-                }
-                placeholder="例如：35mm 电影胶片质感，自然窗光，细腻皮肤纹理…"
-                className="min-h-[72px] text-[15px]"
-              />
-            </div>
-          )}
 
           <DirectorMentionEditor
             value={shot.prompt}
@@ -1053,7 +1098,9 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
             minHeight={96}
             maxHeight={420}
             emptyMentionsText="左侧素材库为空，请先导入图片、视频或音色"
-            canInsertMention={(tag) => checkCanInsertMentionForShot(project, shot, tag)}
+            canInsertMention={(tag, pendingTags) =>
+              checkCanInsertMentionForShot(project, shot, tag, pendingTags)
+            }
             onBlocked={(reason) => pushToast('error', reason)}
             externalInsert={pendingMentionInsert}
           />
@@ -1124,6 +1171,46 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
 
           {showMoreOptions && (
             <div className="mt-3 flex flex-col gap-3.5 text-sm">
+              {/* 本镜随机种子（留空则跟随全局设置，默认始终随机） */}
+              <label className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-[13px]">
+                  <span className="text-muted-foreground">随机种子（选填）</span>
+                  {shot.seed != null && shot.seed >= 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => updateActiveShot((s) => ({ ...s, seed: null }))}
+                      className="text-xs text-[var(--studio-accent)] hover:underline cursor-pointer"
+                    >
+                      清空（恢复随机）
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-muted-foreground">留空始终随机</span>
+                  )}
+                </div>
+                <Input
+                  type="number"
+                  min={0}
+                  value={shot.seed != null && shot.seed >= 0 ? String(shot.seed) : ''}
+                  placeholder={
+                    !project.pipeline.autoRandomSeed && project.pipeline.seed >= 0
+                      ? `留空跟随全局种子 (${project.pipeline.seed})`
+                      : '留空则每次始终随机'
+                  }
+                  onChange={(e) => {
+                    const raw = e.target.value.trim()
+                    if (!raw) {
+                      updateActiveShot((s) => ({ ...s, seed: null }))
+                      return
+                    }
+                    const n = Math.floor(Number(raw))
+                    if (Number.isFinite(n) && n >= 0) {
+                      updateActiveShot((s) => ({ ...s, seed: n }))
+                    }
+                  }}
+                  className="h-9 tabular-nums"
+                />
+              </label>
+
               {/* 本镜生成声音（仅视频重绘模式展示「保留源片原声」） */}
               <div className="flex flex-col gap-1.5">
                 <span className="text-[13px] text-muted-foreground">本镜生成声音</span>
@@ -1797,39 +1884,26 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                       </div>
                       <div className="flex items-center justify-between bg-[var(--studio-surface)] px-2 py-1.5 text-xs">
                         <span className="font-semibold tabular-nums text-foreground">{verLabel}</span>
-                        {take.seed && (
-                          <button
-                            type="button"
-                            title={`固定此版本种子 (${take.seed})`}
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleLockSeed(take.seed!)
-                            }}
-                            className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-[var(--studio-surface-2)] hover:text-[var(--studio-accent)] cursor-pointer"
-                          >
-                            <IconLock className="size-3.5" />
-                          </button>
-                        )}
+                        {take.wallMs ? (
+                          <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                            {(take.wallMs / 1000).toFixed(1)}s
+                          </span>
+                        ) : null}
                       </div>
                       <button
                         type="button"
-                        title={take.starred ? '取消收藏' : '收藏此版本'}
+                        title="查看生成参数详情"
                         onClick={(e) => {
                           e.stopPropagation()
-                          handleToggleStarTake(take.id)
+                          void handleOpenTakeDetail(take)
                         }}
                         className={cn(
-                          'absolute left-1.5 top-1.5 flex size-6 items-center justify-center rounded-full bg-black/65 transition cursor-pointer',
-                          take.starred
-                            ? 'text-amber-400 opacity-100'
-                            : 'text-white opacity-0 hover:text-amber-300 group-hover:opacity-100'
+                          'absolute left-1.5 top-1.5 inline-flex items-center gap-0.5 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-xs transition hover:bg-[var(--studio-accent)] cursor-pointer',
+                          isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
                         )}
                       >
-                        {take.starred ? (
-                          <IconStarFilled className="size-3.5" />
-                        ) : (
-                          <IconStar className="size-3.5" />
-                        )}
+                        <IconInfoCircle className="size-3" />
+                        <span>详情</span>
                       </button>
                       <button
                         type="button"
@@ -1850,24 +1924,14 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                       {verLabel}
                       {take.wallMs ? ` · 耗时 ${(take.wallMs / 1000).toFixed(1)}s` : ''}
                     </ContextMenuLabel>
-                    <ContextMenuItem onClick={() => handleToggleStarTake(take.id)}>
-                      {take.starred ? (
-                        <IconStarFilled className="text-amber-400" />
-                      ) : (
-                        <IconStar className="text-muted-foreground" />
-                      )}
-                      {take.starred ? '取消星标收藏' : '星标收藏此版本'}
+                    <ContextMenuItem onClick={() => void handleOpenTakeDetail(take)}>
+                      <IconInfoCircle className="text-[var(--studio-accent)]" />
+                      查看生成参数详情
                     </ContextMenuItem>
                     <ContextMenuItem onClick={() => void handleRelayTailFrame(take)}>
                       <IconArrowRightCircle className="text-[var(--studio-accent)]" />
                       截取尾帧接力到下一镜
                     </ContextMenuItem>
-                    {take.seed && (
-                      <ContextMenuItem onClick={() => handleLockSeed(take.seed!)}>
-                        <IconLock className="text-muted-foreground" />
-                        固定此版本种子 ({take.seed})
-                      </ContextMenuItem>
-                    )}
                     <ContextMenuSeparator />
                     <ContextMenuItem onClick={() => void telaApi.revealProjectFile(take.relPath).catch(() => {})}>
                       {isTauriRuntime() ? (
@@ -1905,6 +1969,22 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
           onConfirm={handleHistoryPicked}
         />
       )}
+
+      <GenerationDetailModal
+        record={detailRecord}
+        open={Boolean(detailRecord)}
+        onClose={() => {
+          setDetailRecord(null)
+          setDetailTake(null)
+        }}
+        onDeleteCustom={
+          detailTake
+            ? async () => {
+                await handleDeleteTake(detailTake)
+              }
+            : undefined
+        }
+      />
     </aside>
   )
 }

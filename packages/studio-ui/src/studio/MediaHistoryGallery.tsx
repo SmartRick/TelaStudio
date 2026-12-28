@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { IconMusic, IconRefresh, IconZoomIn } from '@tabler/icons-react'
+import { IconInfoCircle, IconMusic, IconRefresh, IconZoomIn } from '@tabler/icons-react'
 import { Button } from '../ui/button'
 import { StudioImage } from '../ui/StudioImage'
 import { openMediaLightbox } from './useMediaLightbox'
@@ -31,6 +31,8 @@ export interface MediaHistoryGalleryProps<T extends SharedHistoryMediaItem = Sha
   useAsSourceVideoLabel?: string
   /** 可选：将音频直接加入时间轴音轨 */
   onAddAudioToTimeline?: (item: T) => void | Promise<void>
+  /** 可选：查看该历史作品的完整生成参数详情弹窗 */
+  onViewDetail?: (item: T) => void | Promise<void>
   className?: string
 }
 
@@ -56,6 +58,7 @@ export function MediaHistoryGallery<T extends SharedHistoryMediaItem = SharedHis
   onUseAsSourceVideo,
   useAsSourceVideoLabel = '载入源视频编辑',
   onAddAudioToTimeline,
+  onViewDetail,
   className
 }: MediaHistoryGalleryProps<T>) {
   const [filter, setFilter] = useState<'all' | SharedAssetKind>('all')
@@ -189,6 +192,20 @@ export function MediaHistoryGallery<T extends SharedHistoryMediaItem = SharedHis
 
                 {/* 悬停一键复用操作层 */}
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/72 p-2 opacity-0 transition group-hover:opacity-100">
+                  {onViewDetail && (item.mediaType === 'image' || item.mediaType === 'video') && (
+                    <button
+                      type="button"
+                      className="absolute left-1.5 top-1.5 inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full bg-black/75 px-2 text-[10.5px] font-semibold text-white backdrop-blur-xs transition hover:bg-blue-600"
+                      title="查看生成参数详情"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void onViewDetail(item)
+                      }}
+                    >
+                      <IconInfoCircle className="size-3.5" />
+                      详情
+                    </button>
+                  )}
                   {(item.mediaType === 'image' || item.mediaType === 'video') && (
                     <button
                       type="button"

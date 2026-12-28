@@ -14,6 +14,7 @@ fn shot_patch_schema() -> Value {
             "mode": { "type": "string", "enum": ["t2v", "i2v", "fl2v", "r2v", "v2v", "rv2v"] },
             "prompt": { "type": "string" },
             "durationSec": { "type": "number", "description": "0.5–30 秒（>15 秒自动滑窗长镜）" },
+            "seed": { "type": ["integer", "null"], "description": "可选：本镜独立随机种子；留空或 null 则跟随工程全局设置（默认始终随机）" },
             "startFrame": { "type": ["string", "object", "null"] },
             "endFrame": { "type": ["string", "object", "null"] },
             "refs": {
@@ -371,7 +372,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "title": { "type": "string", "description": "工程名称" },
                     "template": { "type": "string", "enum": ["comic_r2v", "cinema_fl2v", "vertical_short", "blank"] },
                     "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"] },
-                    "commonPrompt": { "type": "string", "description": "全局通用影像美学提示词（严禁含角色名/场景名或资产标签）" },
+                    "commonPrompt": { "type": "string", "description": "全局风格前置提示词，支持用 @别名 或 <Picture/Video/Audio N> 引用全局资产（未引用的全局资产不会传入）" },
                     "shots": { "type": "array", "items": { "type": "object" }, "description": "可选初始分镜列表" }
                 }
             }),
@@ -533,7 +534,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
         McpToolSpec {
             name: "tela_director_manage_takes",
             title: "管理分镜成片 Take 版本",
-            description: "切换指定分镜当前激活成片（set_active）、收藏/取消星标（toggle_star）或删除指定 Take 及关联视频文件（delete）。",
+            description: "切换指定分镜当前激活成片（set_active）或删除指定 Take 及关联视频文件（delete）。",
             risk: ToolRisk::Write,
             input_schema: json!({
                 "type": "object",
@@ -542,7 +543,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "projectId": { "type": "string" },
                     "shotId": { "type": "string" },
                     "takeId": { "type": "string" },
-                    "action": { "type": "string", "enum": ["set_active", "toggle_star", "delete"] }
+                    "action": { "type": "string", "enum": ["set_active", "delete"] }
                 }
             }),
         },

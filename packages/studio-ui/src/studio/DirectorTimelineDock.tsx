@@ -218,12 +218,6 @@ const DEFAULT_PPS = 56
 const EXPANDED_HEADER_W = 140
 const SNAP_THRESHOLD_PX = 9
 
-const AUDIO_ROLE_LABELS: Record<SharedAudioTrackRole, string> = {
-  sfx: '音效轨',
-  voice: '旁白配音轨',
-  bgm: '背景音乐轨'
-}
-
 function formatTimecode(sec: number, fps = 24): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0)
   const mins = Math.floor(safe / 60)
@@ -1959,7 +1953,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
               {onImportAudioFilesToTrack && (
                 <DropdownMenuItem onClick={() => onImportAudioFilesToTrack()}>
                   <IconMusic className="text-amber-500" />
-                  <span>导入音效 / 旁白 / 音乐…</span>
+                  <span>导入音效或配乐…</span>
                 </DropdownMenuItem>
               )}
               {viewMode === 'timeline' && (
@@ -2785,17 +2779,6 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                                       )}
                                       {track.locked ? '解锁此轨道' : '锁定此轨道'}
                                     </DropdownMenuItem>
-                                    <DropdownMenuSeparator />
-                                    <DropdownMenuLabel>音轨用途标识</DropdownMenuLabel>
-                                    {(['sfx', 'voice', 'bgm'] as SharedAudioTrackRole[]).map((r) => (
-                                      <DropdownMenuItem
-                                        key={r}
-                                        onClick={() => onUpdateAudioTrack?.(track.id, { role: r })}
-                                      >
-                                        {getRoleBadgeStyle(r).icon}
-                                        设为{AUDIO_ROLE_LABELS[r]}
-                                      </DropdownMenuItem>
-                                    ))}
                                     {onDeleteAudioTrack && (
                                       <>
                                         <DropdownMenuSeparator />
@@ -2925,23 +2908,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                           className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 text-xs font-medium text-amber-700 transition hover:bg-amber-500/18 dark:text-amber-300 cursor-pointer"
                         >
                           <IconPlus className="size-3.5" />
-                          音效轨
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onAddAudioTrack('voice')}
-                          className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 text-xs font-medium text-sky-700 transition hover:bg-sky-500/18 dark:text-sky-300 cursor-pointer"
-                        >
-                          <IconPlus className="size-3.5" />
-                          旁白配音轨
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onAddAudioTrack('bgm')}
-                          className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/18 dark:text-emerald-300 cursor-pointer"
-                        >
-                          <IconPlus className="size-3.5" />
-                          背景音乐轨
+                          音效或配乐轨
                         </button>
                       </div>
                     </div>

@@ -146,15 +146,15 @@ pub async fn render_director_shot_with_source(
             shot.mode.clone()
         },
         project_title: Some(project.title.clone()),
-        prompt: shot.prompt.clone(),
+        prompt: compiled.effective_prompt.clone(),
         aspect_ratio: Some(project.canvas.aspect_ratio.clone()),
         fps: Some(project.canvas.fps),
         ref_mode: Some(shot.mode.clone()),
         first_frame_rel: shot.start_frame.as_ref().map(|m| m.rel_path.clone()),
         last_frame_rel: shot.end_frame.as_ref().map(|m| m.rel_path.clone()),
-        ref_image_rels: shot.refs.iter().map(|r| r.rel_path.clone()).collect(),
-        ref_video_rels: shot.ref_videos.iter().map(|r| r.rel_path.clone()).collect(),
-        ref_audio_rels: shot.ref_audios.iter().map(|r| r.rel_path.clone()).collect(),
+        ref_image_rels: compiled.ref_image_rels.clone(),
+        ref_video_rels: compiled.ref_video_rels.clone(),
+        ref_audio_rels: compiled.ref_audio_rels.clone(),
         source_rel_path: None,
         upscaler: if project.pipeline.preset == "master_vsr" {
             Some("relayvsr".into())

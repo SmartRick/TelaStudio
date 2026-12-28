@@ -250,9 +250,8 @@ export const DirectorTimelineDock: React.FC<Props> = ({
     }))
   }
 
-  const handleAddAudioTrack = (role: SharedAudioTrackRole) => {
-    const sameRoleCount = audioTracks.filter((t) => t.role === role).length + 1
-    const track = createAudioTrack(role, sameRoleCount)
+  const handleAddAudioTrack = (_role: SharedAudioTrackRole) => {
+    const track = createAudioTrack('sfx', audioTracks.length + 1)
     updateProject((p) => ({
       ...p,
       audioTracks: [...(p.audioTracks || []), track]

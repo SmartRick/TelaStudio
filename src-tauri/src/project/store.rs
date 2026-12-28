@@ -49,6 +49,7 @@ pub fn make_default_shot(index: usize, mode: &str, prompt: &str) -> DirectorShot
         mode: mode.to_string(),
         prompt: prompt.to_string(),
         duration_sec: 5.0,
+        seed: None,
         start_frame: None,
         end_frame: None,
         refs: Vec::new(),
@@ -177,7 +178,7 @@ pub fn build_default_project(
         video_track_volume: 1.0,
         audio_tracks: vec![DirectorAudioTrack {
             id: format!("atrk_{}", &Uuid::new_v4().simple().to_string()[..8]),
-            name: "音效 / 配乐".to_string(),
+            name: "音效或配乐轨 1".to_string(),
             role: "sfx".to_string(),
             volume: 1.0,
             muted: false,

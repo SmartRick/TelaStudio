@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::mcp::tools::diagnostics::{apply_shot_patch, summarize_project_for_agent};
 use crate::mcp::tools::helpers::{
-    download_remote_media_to_uploads, format_mention_tag, is_http_url, next_slot_index, opt_str,
-    req_str,
+    download_remote_media_to_uploads, format_mention_tag, is_http_url, next_slot_index,
+    normalize_prompt_alias_mentions, opt_str, req_str,
 };
 use crate::mcp::tools::{McpContext, McpToolOutput};
 use crate::media::ffmpeg;
@@ -46,7 +46,8 @@ pub(super) async fn tool_director_create_project(ctx: &McpContext, args: &Value)
     )?;
 
     if let Some(cp) = args.get("commonPrompt").and_then(|v| v.as_str()) {
-        proj.shared.common_prompt = cp.trim().to_string();
+        proj.shared.common_prompt =
+            normalize_prompt_alias_mentions(cp.trim(), &proj.shared, None);
     }
     if let Some(arr) = args.get("shots").and_then(|v| v.as_array()) {
         if !arr.is_empty() {
@@ -78,7 +79,8 @@ pub(super) async fn tool_director_update_project(ctx: &McpContext, args: &Value)
         proj.description = d.trim().to_string();
     }
     if let Some(cp) = args.get("commonPrompt").and_then(|v| v.as_str()) {
-        proj.shared.common_prompt = cp.trim().to_string();
+        proj.shared.common_prompt =
+            normalize_prompt_alias_mentions(cp.trim(), &proj.shared, None);
     }
     if let Some(ce) = args.get("commonEnabled").and_then(|v| v.as_bool()) {
         proj.shared.common_enabled = ce;

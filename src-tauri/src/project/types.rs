@@ -108,6 +108,9 @@ pub struct DirectorShot {
     pub mode: String, // "t2v" | "i2v" | "fl2v" | "r2v" | "v2v" | "rv2v"
     pub prompt: String,
     pub duration_sec: f64,
+    /// 可选：本镜独立随机种子；留空（None 或 <0）则跟随工程全局设置（默认始终随机）
+    #[serde(default)]
+    pub seed: Option<i64>,
     #[serde(default)]
     pub start_frame: Option<DirectorMediaRef>,
     #[serde(default)]

@@ -32,8 +32,12 @@ import {
 } from '@/shared/lib/telaBridge'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type {
+  DirectorProject,
   DirectorQualityPreset,
+  DirectorShot,
+  DirectorShotTake,
   GenerationRecord,
+  HistoryAssetItem,
   QuickDraftPrefill,
   QuickOutputItem,
   QuickVideoRefMode
@@ -169,6 +173,89 @@ export function quickItemToFallbackRecord(item: QuickOutputItem): GenerationReco
     refVideoRels: [],
     refAudioRels: [],
     sourceRelPath: item.sourceRelPath ?? null,
+    outputRelPath: item.relPath,
+    thumbRelPath: item.thumbRelPath ?? null
+  }
+}
+
+/** 将导演台单镜 Take 转换为兜底 GenerationRecord（先秒开详情弹窗，再异步匹配历史账本补全完整参数） */
+export function directorTakeToFallbackRecord(
+  project: DirectorProject,
+  shot: DirectorShot,
+  take: DirectorShotTake
+): GenerationRecord {
+  const isUpscale = Boolean(take.preset?.startsWith('upscale:'))
+  const taskKind = isUpscale ? 'upscale' : shot.dubMode ? 'dub' : shot.mode
+  const taskLabel = isUpscale
+    ? '超清放大'
+    : shot.dubMode
+      ? '无损 AI 配音'
+      : REF_MODE_LABELS[shot.mode] || '分镜生成'
+  const wallMs = Math.round(take.wallMs || 0)
+  const combinedPrompt =
+    project.shared.commonEnabled && project.shared.commonPrompt.trim()
+      ? [project.shared.commonPrompt.trim(), shot.prompt.trim()].filter(Boolean).join('\n')
+      : shot.prompt.trim()
+  return {
+    id: `take_fallback_${take.id}`,
+    source: isUpscale ? 'director_upscale' : 'director_shot',
+    sourceLabel: isUpscale ? '导演台超清' : '导演台分镜',
+    mediaKind: 'video',
+    taskKind,
+    taskLabel,
+    status: 'succeeded',
+    submittedAt: take.createdAt - wallMs,
+    finishedAt: take.createdAt,
+    durationMs: wallMs,
+    projectId: project.id,
+    projectTitle: project.title,
+    shotId: shot.id,
+    shotTitle: shot.title,
+    takeId: take.id,
+    prompt: combinedPrompt,
+    negativePrompt: project.pipeline.negativePrompt || null,
+    model: take.model ?? null,
+    preset: take.preset ?? project.pipeline.preset ?? null,
+    aspectRatio: project.canvas.aspectRatio,
+    width: take.width ?? null,
+    height: take.height ?? null,
+    mediaDurationSec: take.durationSec ?? shot.durationSec,
+    fps: project.canvas.fps,
+    steps: project.pipeline.steps,
+    cfg: project.pipeline.useTurboLora ? 1.0 : project.pipeline.cfg,
+    sampler: project.pipeline.sampler,
+    seed: take.seed ?? shot.seed ?? null,
+    audioMode: shot.audioOverride ? shot.audioMode : project.canvas.audioMode,
+    refMode: shot.mode,
+    firstFrameRel: shot.startFrame?.relPath ?? null,
+    lastFrameRel: shot.endFrame?.relPath ?? null,
+    refImageRels: shot.refs.map((r) => r.relPath),
+    refVideoRels: shot.refVideos.map((r) => r.relPath),
+    refAudioRels: shot.refAudios.map((r) => r.relPath),
+    outputRelPath: take.relPath,
+    thumbRelPath: take.thumbRelPath ?? null
+  }
+}
+
+/** 将左侧「历史生成」资产条目转换为兜底 GenerationRecord（当账本中暂无匹配记录时仍可查看基本信息与预览） */
+export function historyAssetToFallbackRecord(item: HistoryAssetItem): GenerationRecord {
+  const mediaKind = item.mediaType === 'image' ? 'image' : 'video'
+  return {
+    id: `hist_fallback_${item.id}`,
+    source: 'history_asset',
+    sourceLabel: item.sourceLabel || '历史素材',
+    mediaKind,
+    taskKind: mediaKind === 'image' ? 't2i' : 't2v',
+    taskLabel: item.sourceLabel || (mediaKind === 'image' ? '历史图片' : '历史视频'),
+    status: 'succeeded',
+    submittedAt: item.createdAt,
+    finishedAt: item.createdAt,
+    durationMs: 0,
+    prompt: item.filename || '',
+    model: item.subtitle ?? null,
+    refImageRels: [],
+    refVideoRels: [],
+    refAudioRels: [],
     outputRelPath: item.relPath,
     thumbRelPath: item.thumbRelPath ?? null
   }

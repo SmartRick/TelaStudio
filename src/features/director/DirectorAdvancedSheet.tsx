@@ -93,25 +93,18 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-3xl max-h-[86vh] flex flex-col gap-0 p-0 overflow-hidden">
-        <DialogHeader className="border-b border-[var(--studio-border)] px-6 py-4">
+        <DialogHeader className="border-b border-[var(--studio-border)] px-6 py-4 pr-12">
           <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="flex size-9 items-center justify-center rounded-xl bg-blue-500/12 text-[var(--studio-accent)]">
-                  <IconAdjustments className="size-5" />
-                </div>
-                <div>
-                  <DialogTitle>出片模式与高级参数</DialogTitle>
-                  <DialogDescription>
-                    选择预设自动填充推荐参数；手动修改后自动切换为「自定义」，点任一预设即可切回
-                  </DialogDescription>
-                </div>
+            <div className="flex items-center gap-2.5">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-blue-500/12 text-[var(--studio-accent)]">
+                <IconAdjustments className="size-5" />
               </div>
-              <Badge variant={activePresetKey === 'custom' ? 'accent' : 'secondary'}>
-                {activePresetKey === 'custom'
-                  ? '当前：自定义'
-                  : `当前：${QUALITY_PRESETS.find((q) => q.key === activePresetKey)?.label || '预设'}`}
-              </Badge>
+              <div className="min-w-0">
+                <DialogTitle>出片模式与高级参数</DialogTitle>
+                <DialogDescription>
+                  选择预设自动填充推荐参数；手动修改后自动切换为「自定义」，点任一预设即可切回
+                </DialogDescription>
+              </div>
             </div>
 
             {/* 顶部模式快速切换栏 */}
@@ -226,28 +219,40 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
               />
             </label>
 
-            <div className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] px-3.5 py-2.5">
-              <div>
-                <div className="text-[13.5px] font-medium text-foreground">每次随机种子</div>
-                <div className="text-xs text-muted-foreground">关闭后可固定构图复现</div>
+            <label className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] font-medium text-foreground">随机种子（选填）</span>
+                {!pipe.autoRandomSeed && pipe.seed >= 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => patchPipe({ autoRandomSeed: true, seed: -1 })}
+                    className="text-xs text-[var(--studio-accent)] hover:underline cursor-pointer"
+                  >
+                    清空（恢复随机）
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-muted-foreground">留空始终随机</span>
+                )}
               </div>
-              <Switch
-                checked={pipe.autoRandomSeed}
-                onCheckedChange={(checked) => patchPipe({ autoRandomSeed: checked })}
+              <Input
+                type="number"
+                min={0}
+                value={pipe.autoRandomSeed || pipe.seed < 0 ? '' : String(pipe.seed)}
+                placeholder="留空则每次始终随机"
+                onChange={(e) => {
+                  const raw = e.target.value.trim()
+                  if (!raw) {
+                    patchPipe({ autoRandomSeed: true, seed: -1 })
+                    return
+                  }
+                  const n = Math.floor(Number(raw))
+                  if (Number.isFinite(n) && n >= 0) {
+                    patchPipe({ autoRandomSeed: false, seed: n })
+                  }
+                }}
+                className="tabular-nums"
               />
-            </div>
-
-            {!pipe.autoRandomSeed && (
-              <label className="flex flex-col gap-1.5">
-                <span className="text-[13px] font-medium text-foreground">固定随机种子</span>
-                <Input
-                  type="number"
-                  value={pipe.seed < 0 ? 42 : pipe.seed}
-                  onChange={(e) => patchPipe({ seed: Number(e.target.value) || 42 })}
-                  className="tabular-nums"
-                />
-              </label>
-            )}
+            </label>
           </div>
 
           {/* 右列：引擎加速与超清 */}

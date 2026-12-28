@@ -6,18 +6,15 @@ import {
   IconEye,
   IconFolderOpen,
   IconHistory,
-  IconMovie,
   IconMusic,
   IconPhoto,
   IconPlus,
   IconReplace,
-  IconScissors,
   IconSparkles,
   IconTimeline,
   IconTrash,
   IconUserCheck,
-  IconVideo,
-  IconWand
+  IconVideo
 } from '@tabler/icons-react'
 import {
   MediaHistoryGallery,
@@ -26,10 +23,15 @@ import {
   type SharedHistoryMediaItem
 } from '@pixlab-studio/studio'
 import { HistoryAssetPickerModal } from '@/components/studio/HistoryAssetPickerModal'
+import { DirectorMentionEditor } from '@/features/director/DirectorMentionEditor'
+import {
+  GenerationDetailModal,
+  historyAssetToFallbackRecord
+} from '@/features/history/GenerationDetailModal'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
-import { Badge } from '@/components/ui/badge'
+import { Switch } from '@/components/ui/primitives'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -48,17 +50,25 @@ import {
 } from '@/components/ui/dialog'
 import { buildMediaUrl, buildThumbUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
+  buildMentionCatalog,
+  checkCanInsertMentionForGlobal,
   createAssetId,
   createAudioClipId,
   createAudioTrack,
-  createEmptyShot,
-  getNextSlotIndex,
+  extractMentionedSlotIndices,
+  getNextSlotIndexForProject,
+  getShotActiveRefUsage,
   isProjectRelPathReferenced,
   MAX_SHOT_DURATION_SEC,
   officialTagForAsset
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
-import type { DirectorAsset, DirectorAssetKind, HistoryAssetItem } from '@/shared/types/director'
+import type {
+  DirectorAsset,
+  DirectorAssetKind,
+  GenerationRecord,
+  HistoryAssetItem
+} from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
 interface Props {
@@ -75,6 +85,7 @@ interface LocalHistoryGalleryItem extends SharedHistoryMediaItem {
 
 export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => {
   const project = useStudioStore((s) => s.activeProject)
+  const activeShotId = useStudioStore((s) => s.activeShotId)
   const refmodInfos = useStudioStore((s) => s.refmodInfos)
   const updateProject = useStudioStore((s) => s.updateProject)
   const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
@@ -85,8 +96,10 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
   const [panelView, setPanelView] = useState<PanelView>('cast')
   const [tab, setTab] = useState<BinTab>('image')
   const [importing, setImporting] = useState(false)
-  const [detecting, setDetecting] = useState(false)
   const [previewAsset, setPreviewAsset] = useState<DirectorAsset | null>(null)
+  const [historyImportKind, setHistoryImportKind] = useState<DirectorAssetKind | null>(null)
+  const [globalInsertTag, setGlobalInsertTag] = useState<{ tag: string; nonce: number } | null>(null)
+  const [detailRecord, setDetailRecord] = useState<GenerationRecord | null>(null)
 
   const [historyItems, setHistoryItems] = useState<HistoryAssetItem[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
@@ -95,6 +108,31 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
   const [refmodName, setRefmodName] = useState('')
   const [selectedRefPaths, setSelectedRefPaths] = useState<string[]>([])
   const [thumbPickerRefmod, setThumbPickerRefmod] = useState<string | null>(null)
+
+  const activeShot = useMemo(
+    () => project?.shots.find((s) => s.id === activeShotId) || project?.shots[0] || null,
+    [project, activeShotId]
+  )
+
+  const sharedMentionCatalog = useMemo(
+    () => buildMentionCatalog(project, activeShot, buildMediaUrl).filter((m) => m.scope === 'shared'),
+    [project, activeShot]
+  )
+
+  const refUsage = useMemo(() => getShotActiveRefUsage(project, activeShot), [project, activeShot])
+
+  const globalMentionedSlots = useMemo(
+    () =>
+      extractMentionedSlotIndices(
+        project?.shared.commonEnabled ? project.shared.commonPrompt || '' : ''
+      ),
+    [project?.shared.commonEnabled, project?.shared.commonPrompt]
+  )
+
+  const shotMentionedSlots = useMemo(
+    () => extractMentionedSlotIndices(activeShot?.prompt || ''),
+    [activeShot?.prompt]
+  )
 
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true)
@@ -159,7 +197,7 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
 
       for (const filePath of files) {
         const res = await telaApi.importProjectMedia(project.id, filePath, kind)
-        const nextSlot = getNextSlotIndex(tempList, 0)
+        const nextSlot = getNextSlotIndexForProject(project, kind, tempList)
         const rawName = (res.media.originalName || '').replace(/\.[^.]+$/, '')
         const asset: DirectorAsset = {
           id: createAssetId(),
@@ -186,6 +224,61 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
       pushToast('success', `已导入 ${added.length} 份素材`)
     } catch (err) {
       pushToast('error', `导入失败：${String(err)}`)
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  const handleImportAssetsFromHistory = async (
+    kind: DirectorAssetKind,
+    picked: HistoryAssetItem[]
+  ) => {
+    if (!picked.length) return
+    setImporting(true)
+    try {
+      const added: DirectorAsset[] = []
+      const existing =
+        kind === 'image'
+          ? project.shared.images
+          : kind === 'video'
+            ? project.shared.videos
+            : project.shared.audios
+      const tempList = [...existing]
+
+      for (const item of picked) {
+        const res = await telaApi.importProjectMediaFromRel(project.id, item.relPath, kind)
+        const nextSlot = getNextSlotIndexForProject(project, kind, tempList)
+        const rawName = (item.filename || res.media.originalName || '').replace(/\.[^.]+$/, '')
+        const asset: DirectorAsset = {
+          id: createAssetId(),
+          kind,
+          slotIndex: nextSlot,
+          alias:
+            rawName.slice(0, 16) ||
+            (kind === 'image' ? '角色' : kind === 'video' ? '参考视频' : '参考音色'),
+          relPath: res.media.relPath,
+          originalName: res.media.originalName || item.filename,
+          thumbRelPath: res.thumbRelPath
+        }
+        tempList.push(asset)
+        added.push(asset)
+      }
+
+      updateProject(
+        (p) => ({
+          ...p,
+          shared: {
+            ...p.shared,
+            images: kind === 'image' ? [...p.shared.images, ...added] : p.shared.images,
+            videos: kind === 'video' ? [...p.shared.videos, ...added] : p.shared.videos,
+            audios: kind === 'audio' ? [...p.shared.audios, ...added] : p.shared.audios
+          }
+        }),
+        true
+      )
+      pushToast('success', `已从历史素材导入 ${added.length} 份素材`)
+    } catch (err) {
+      pushToast('error', `从历史导入失败：${String(err)}`)
     } finally {
       setImporting(false)
     }
@@ -331,47 +424,32 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     })
   }
 
-  const handleImportSourceVideo = async () => {
-    const files = await telaApi.pickMediaFiles('video', false)
-    if (!files.length) return
-    setImporting(true)
-    try {
-      const clip = await telaApi.importSourceClip(project.id, files[0])
+  const handleInsertToGlobalPrompt = (tag: string) => {
+    const check = checkCanInsertMentionForGlobal(project, activeShot, tag)
+    if (!check.ok) {
+      pushToast('error', check.reason || '已达到素材引用上限')
+      return
+    }
+    if (!project.shared.commonEnabled) {
       updateProject((p) => ({
         ...p,
-        sourceTimeline: { clips: [clip] }
-      }), true)
-      pushToast('success', `已载入源视频（${clip.durationSec.toFixed(1)}s）`)
-    } catch (err) {
-      pushToast('error', String(err))
-    } finally {
-      setImporting(false)
+        shared: { ...p.shared, commonEnabled: true }
+      }))
     }
+    setGlobalInsertTag({ tag, nonce: Date.now() })
   }
 
-  const handleAutoDetectScenes = async () => {
-    const clip = project.sourceTimeline.clips[0]
-    if (!clip) return
-    setDetecting(true)
+  const handleOpenHistoryDetail = async (item: LocalHistoryGalleryItem) => {
+    const fallback = historyAssetToFallbackRecord(item.raw)
+    setDetailRecord(fallback)
     try {
-      const res = await telaApi.detectVideoScenes(clip.relPath, 0.32, 1.5)
-      if (!res.segments.length) {
-        pushToast('info', '未检测到明显转场切点')
-        return
+      const page = await telaApi.listGenerationHistory({ limit: 200, offset: 0 })
+      const matched = page.items.find((r) => r.outputRelPath === item.raw.relPath)
+      if (matched) {
+        setDetailRecord((cur) => (cur?.id === fallback.id ? matched : cur))
       }
-      const newShots = res.segments.map((seg, i) => ({
-        ...createEmptyShot(i + 1, 'v2v', ''),
-        durationSec: Math.max(1, Math.min(MAX_SHOT_DURATION_SEC, Number(seg.durationSec.toFixed(1)))),
-        sourceStartSec: seg.startSec,
-        sourceEndSec: seg.endSec,
-        continuityFromPrev: false
-      }))
-      updateProject((p) => ({ ...p, shots: newShots }), true)
-      pushToast('success', `已智能切分生成 ${newShots.length} 个重绘分镜`)
-    } catch (err) {
-      pushToast('error', String(err))
-    } finally {
-      setDetecting(false)
+    } catch {
+      // 保留兜底记录展示
     }
   }
 
@@ -408,13 +486,7 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     try {
       const kind = item.mediaType
       const res = await telaApi.importProjectMediaFromRel(project.id, item.raw.relPath, kind)
-      const existing =
-        kind === 'image'
-          ? project.shared.images
-          : kind === 'video'
-            ? project.shared.videos
-            : project.shared.audios
-      const nextSlot = getNextSlotIndex(existing, 0)
+      const nextSlot = getNextSlotIndexForProject(project, kind)
       const alias =
         item.filename.replace(/\.[^.]+$/, '').slice(0, 14) ||
         (kind === 'image' ? '角色' : kind === 'video' ? '参考视频' : '参考音色')
@@ -464,14 +536,8 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
         return
       }
       const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
-      const sharedOffset =
-        kind === 'image'
-          ? project.shared.images.length
-          : kind === 'video'
-            ? project.shared.videos.length
-            : project.shared.audios.length
       updateActiveShot((s) => {
-        const nextSlot = getNextSlotIndex(s[listKey], sharedOffset)
+        const nextSlot = getNextSlotIndexForProject(project, kind, s[listKey])
         const nextAsset: DirectorAsset = {
           id: createAssetId(),
           kind,
@@ -528,8 +594,6 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     }
   }
 
-  const sourceClip = project.sourceTimeline.clips[0] || null
-
   return (
     <aside
       style={{ width }}
@@ -576,6 +640,7 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           onSendToShot={handleSendHistoryToShot}
           onUseAsSourceVideo={handleUseHistoryVideoAsSource}
           onAddAudioToTimeline={handleAddHistoryAudioToTimeline}
+          onViewDetail={handleOpenHistoryDetail}
         />
       ) : (
         <>
@@ -607,31 +672,47 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
       <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-3">
         {tab !== 'refmod' ? (
           <>
-            <button
-              type="button"
-              disabled={importing}
-              onClick={() => handleImportAssets(tab)}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 py-3 text-[13.5px] font-medium text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground disabled:opacity-50 cursor-pointer"
-            >
-              <IconPlus className="size-4.5" />
-              {importing
-                ? '导入中…'
-                : tab === 'image'
-                  ? '导入角色 / 场景图片'
-                  : tab === 'video'
-                    ? '导入参考视频'
-                    : '导入参考音色'}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => handleImportAssets(tab)}
+                className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 px-2.5 py-2.5 text-[13px] font-medium text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground disabled:opacity-50 cursor-pointer"
+              >
+                <IconPlus className="size-4 shrink-0" />
+                <span className="truncate">
+                  {importing
+                    ? '导入中…'
+                    : tab === 'image'
+                      ? '导入图片'
+                      : tab === 'video'
+                        ? '导入视频'
+                        : '导入音频'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => setHistoryImportKind(tab)}
+                title="从历史上传与生成素材中导入"
+                className="inline-flex shrink-0 items-center justify-center gap-1 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/60 px-2.5 py-2.5 text-[12.5px] font-medium text-[var(--studio-accent)] transition hover:border-[var(--studio-accent)] hover:bg-blue-500/10 disabled:opacity-50 cursor-pointer"
+              >
+                <IconHistory className="size-3.5 shrink-0" />
+                <span>历史上传</span>
+              </button>
+            </div>
 
             {currentList.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 py-12 text-center text-[13px] text-muted-foreground">
-                <span>支持直接拖入本地图片 / 视频 / 音频</span>
-                <span className="text-xs opacity-80">点击卡片即可 @ 引用，右键可预览或设为首尾帧</span>
+              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 py-10 text-center text-[13px] text-muted-foreground">
+                <span>支持拖入本地文件或从历史上传导入</span>
+                <span className="text-xs opacity-80">在全局或分镜提示词 @ 引用后生效</span>
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2.5">
                 {currentList.map((asset) => {
                   const tag = officialTagForAsset(asset.kind, asset.slotIndex + 1)
+                  const inGlobal = globalMentionedSlots[asset.kind].has(asset.slotIndex)
+                  const inShot = shotMentionedSlots[asset.kind].has(asset.slotIndex)
                   const preview =
                     asset.kind === 'audio'
                       ? ''
@@ -653,7 +734,12 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                               })
                             )
                           }}
-                          className="group relative flex flex-col overflow-hidden rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 transition hover:border-[var(--studio-accent)]"
+                          className={cn(
+                            'group relative flex flex-col overflow-hidden rounded-xl border bg-[var(--studio-surface-2)]/50 transition hover:border-[var(--studio-accent)]',
+                            inGlobal || inShot
+                              ? 'border-[var(--studio-accent)]/60'
+                              : 'border-[var(--studio-border)]'
+                          )}
                         >
                           <button
                             type="button"
@@ -682,6 +768,16 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                                   <IconPhoto className="size-8 text-emerald-400/80" />
                                 )}
                               </div>
+                            )}
+                            {(inGlobal || inShot) && (
+                              <span
+                                className={cn(
+                                  'pointer-events-none absolute bottom-1.5 right-1.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-xs transition-opacity group-hover:opacity-0',
+                                  inGlobal ? 'bg-blue-600/90' : 'bg-emerald-600/90'
+                                )}
+                              >
+                                {inGlobal && inShot ? '全局+本镜' : inGlobal ? '全局' : '本镜'}
+                              </span>
                             )}
                             <span className="absolute bottom-2 left-2 rounded-full bg-black/80 px-2.5 py-0.5 text-xs font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
                               @ 引用
@@ -733,7 +829,11 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                         <ContextMenuLabel>{asset.alias || asset.originalName || '素材'}</ContextMenuLabel>
                         <ContextMenuItem onClick={() => requestInsertMention(tag)}>
                           <IconAt className="text-emerald-500" />
-                          插入 @ 引用到提示词
+                          插入 @ 到当前分镜
+                        </ContextMenuItem>
+                        <ContextMenuItem onClick={() => handleInsertToGlobalPrompt(tag)}>
+                          <IconSparkles className="text-[var(--studio-accent)]" />
+                          插入 @ 到全局风格前缀
                         </ContextMenuItem>
                         <ContextMenuItem onClick={() => setPreviewAsset(asset)}>
                           <IconEye className="text-[var(--studio-accent)]" />
@@ -954,46 +1054,74 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
         )}
       </div>
 
-      {/* 底部源视频区 */}
-      <div className="shrink-0 border-t border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3 flex flex-col gap-2.5">
-        <div className="flex items-center justify-between">
-          <span className="flex items-center gap-2 text-[13.5px] font-semibold text-foreground">
-            <IconMovie className="size-4.5 text-[var(--studio-accent)]" />
-            源视频轨
-          </span>
-          <button
-            type="button"
-            onClick={handleImportSourceVideo}
-            className="text-[13px] font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
-          >
-            {sourceClip ? '更换' : '导入'}
-          </button>
+      {/* 底部全局风格前缀区（支持 @ 引用全局剧组资产，全局 + 当前分镜合并计数受模型上限约束） */}
+      <div className="shrink-0 border-t border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3 flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <IconSparkles className="size-4 shrink-0 text-[var(--studio-accent)]" />
+            <span className="truncate text-[13px] font-semibold text-foreground">全局风格前缀</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {(refUsage.image.count > 0 || refUsage.video.count > 0 || refUsage.audio.count > 0) && (
+              <span
+                title="全局 + 当前分镜合计生效引用数量"
+                className={cn(
+                  'rounded-full px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums',
+                  refUsage.image.count >= refUsage.image.limit ||
+                    refUsage.video.count >= refUsage.video.limit ||
+                    refUsage.audio.count >= refUsage.audio.limit
+                    ? 'bg-amber-500/18 text-amber-700 dark:text-amber-300'
+                    : 'bg-[var(--studio-surface)] text-muted-foreground'
+                )}
+              >
+                {[
+                  refUsage.image.count > 0 ? `图${refUsage.image.count}/${refUsage.image.limit}` : '',
+                  refUsage.video.count > 0 ? `视${refUsage.video.count}/${refUsage.video.limit}` : '',
+                  refUsage.audio.count > 0 ? `音${refUsage.audio.count}/${refUsage.audio.limit}` : ''
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+              </span>
+            )}
+            <Switch
+              checked={project.shared.commonEnabled}
+              onCheckedChange={(checked) =>
+                updateProject((p) => ({
+                  ...p,
+                  shared: { ...p.shared, commonEnabled: checked }
+                }))
+              }
+            />
+          </div>
         </div>
 
-        {sourceClip ? (
-          <div className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-[13px] font-medium text-foreground">
-                {sourceClip.originalName || '源视频'}
-              </span>
-              <Badge variant="secondary" className="font-mono text-xs px-2">
-                {sourceClip.durationSec.toFixed(1)}s
-              </Badge>
-            </div>
-            <Button variant="secondary" size="sm" disabled={detecting} onClick={handleAutoDetectScenes} className="w-full">
-              {detecting ? <IconWand className="animate-spin" /> : <IconScissors />}
-              {detecting ? '分析转场中…' : '智能拆分为重绘分镜'}
-            </Button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={handleImportSourceVideo}
-            className="w-full rounded-xl border border-dashed border-[var(--studio-border-strong)] py-2.5 text-[13px] text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground cursor-pointer"
-          >
-            导入视频用于重绘或无损配音
-          </button>
-        )}
+        <div className={cn(!project.shared.commonEnabled && 'opacity-55')}>
+          <DirectorMentionEditor
+            value={project.shared.commonPrompt}
+            onChange={(val) =>
+              updateProject((p) => ({
+                ...p,
+                shared: { ...p.shared, commonPrompt: val }
+              }))
+            }
+            mentions={sharedMentionCatalog}
+            compact
+            resizable
+            defaultHeight={84}
+            minHeight={64}
+            maxHeight={240}
+            dropdownPlacement="top"
+            showCameraChips={false}
+            showMentionButton={true}
+            placeholder="全片统一画风与光影，输入 @ 引用上方全局资产…"
+            emptyMentionsText="上方剧组资产为空，请先导入图片、视频或音频"
+            canInsertMention={(tag, pendingTags) =>
+              checkCanInsertMentionForGlobal(project, activeShot, tag, pendingTags)
+            }
+            onBlocked={(reason) => pushToast('error', reason)}
+            externalInsert={globalInsertTag}
+          />
+        </div>
       </div>
         </>
       )}
@@ -1085,6 +1213,39 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           )}
         </DialogContent>
       </Dialog>
+
+      {/* 从历史上传/生成素材导入到剧组公共资产池 */}
+      {historyImportKind && (
+        <HistoryAssetPickerModal
+          open={Boolean(historyImportKind)}
+          onClose={() => setHistoryImportKind(null)}
+          allowedTypes={[historyImportKind]}
+          defaultType={historyImportKind}
+          multiple={true}
+          maxSelect={20}
+          title={
+            historyImportKind === 'image'
+              ? '从历史素材导入图片'
+              : historyImportKind === 'video'
+                ? '从历史素材导入视频'
+                : '从历史素材导入音频'
+          }
+          onConfirm={async (picked) => {
+            const targetKind = historyImportKind
+            setHistoryImportKind(null)
+            if (targetKind) {
+              await handleImportAssetsFromHistory(targetKind, picked)
+            }
+          }}
+        />
+      )}
+
+      {/* 左侧「历史生成」参数详情弹窗 */}
+      <GenerationDetailModal
+        record={detailRecord}
+        open={Boolean(detailRecord)}
+        onClose={() => setDetailRecord(null)}
+      />
 
       {/* 为角色固定卡选择或更换封面缩略图 */}
       {thumbPickerRefmod && (

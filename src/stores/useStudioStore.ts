@@ -1,7 +1,11 @@
 import { create } from 'zustand'
 import { toast } from 'sonner'
 import { configureMediaServer, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
-import { createAssetId, createEmptyShot, getNextSlotIndex } from '@/shared/lib/directorHelpers'
+import {
+  createAssetId,
+  createEmptyShot,
+  getNextSlotIndexForProject
+} from '@/shared/lib/directorHelpers'
 import {
   parseStudioRoute,
   syncStudioUrl,
@@ -750,7 +754,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       try {
         const res = await telaApi.importProjectMedia(project.id, fp, kind)
         const targetList = kind === 'image' ? imgList : kind === 'video' ? vidList : audList
-        const nextSlot = getNextSlotIndex(targetList, 0)
+        const nextSlot = getNextSlotIndexForProject(project, kind, targetList)
         const rawName = (res.media.originalName || '').replace(/\.[^.]+$/, '')
         const asset: DirectorAsset = {
           id: createAssetId(),

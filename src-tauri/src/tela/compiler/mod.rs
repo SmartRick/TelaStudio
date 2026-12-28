@@ -29,8 +29,12 @@ pub struct CompiledVideoRequest {
     pub model: String,
     pub seed: i64,
     pub frames: u32,
-    pub width: u32,
     pub height: u32,
+    pub width: u32,
+    pub effective_prompt: String,
+    pub ref_image_rels: Vec<String>,
+    pub ref_video_rels: Vec<String>,
+    pub ref_audio_rels: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -134,7 +138,7 @@ pub fn compile_shot_video_request(
     if shot.remake_enabled {
         if abs_videos.len() != 1 {
             return Err(AppError::msg(
-                "人物换装/重制模式需要且仅能提供 1 段源视频（请在左侧导入源视频）",
+                "人物换装/重制模式需要且仅能提供 1 段源视频（请先在「视频重绘」中导入源视频）",
             ));
         }
         if !is_remake_edit && abs_images.is_empty() && !has_refmod {
@@ -210,7 +214,9 @@ pub fn compile_shot_video_request(
     );
     let frames = snap_minimax_frames(shot.duration_sec, project.canvas.fps);
 
-    let seed = if project.pipeline.auto_random_seed || project.pipeline.seed < 0 {
+    let seed = if let Some(s) = shot.seed.filter(|&v| v >= 0) {
+        s
+    } else if project.pipeline.auto_random_seed || project.pipeline.seed < 0 {
         rand::random::<u32>() as i64 % 2_000_000_000 + 1
     } else {
         project.pipeline.seed
@@ -770,6 +776,10 @@ pub fn compile_shot_video_request(
         frames,
         width,
         height,
+        effective_prompt: final_prompt,
+        ref_image_rels: img_rels,
+        ref_video_rels: vid_rels,
+        ref_audio_rels: aud_rels,
     })
 }
 

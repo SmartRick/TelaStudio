@@ -326,7 +326,7 @@ pub(super) async fn tool_director_manage_takes(ctx: &McpContext, args: &Value) -
 
     let updated = match action.as_str() {
         "delete" => store::delete_take(&ctx.paths, &project_id, &shot_id, &take_id)?,
-        "set_active" | "toggle_star" => {
+        "set_active" => {
             let mut proj = store::get_project(&ctx.paths, &project_id)?;
             let shot = proj
                 .shots
@@ -338,11 +338,7 @@ pub(super) async fn tool_director_manage_takes(ctx: &McpContext, args: &Value) -
                 .iter_mut()
                 .find(|t| t.id == take_id)
                 .ok_or_else(|| AppError::msg("未找到目标 Take 版本"))?;
-            if action == "set_active" {
-                shot.active_take_id = Some(take.id.clone());
-            } else {
-                take.starred = !take.starred;
-            }
+            shot.active_take_id = Some(take.id.clone());
             store::save_project(&ctx.paths, proj)?
         }
         other => return Err(AppError::msg(format!("不支持的 take action: {other}"))),
@@ -366,13 +362,8 @@ pub(super) async fn tool_director_manage_audio_tracks(
             let role = opt_str(args, "role")
                 .filter(|r| matches!(r.as_str(), "sfx" | "voice" | "bgm"))
                 .unwrap_or_else(|| "sfx".to_string());
-            let default_name = match role.as_str() {
-                "voice" => "旁白轨",
-                "bgm" => "配乐轨",
-                _ => "音效轨",
-            };
             let name = opt_str(args, "name")
-                .unwrap_or_else(|| format!("{} {}", default_name, proj.audio_tracks.len() + 1));
+                .unwrap_or_else(|| format!("音效或配乐轨 {}", proj.audio_tracks.len() + 1));
             proj.audio_tracks.push(DirectorAudioTrack {
                 id: format!("atrk_{}", &Uuid::new_v4().simple().to_string()[..8]),
                 name,

@@ -27,6 +27,13 @@ pub(super) fn apply_shot_patch(shot: &mut DirectorShot, patch: &Value, shared: &
         shot.duration_sec =
             ((dur.clamp(0.5, MAX_SHOT_DURATION_SEC)) * 100.0).round() / 100.0;
     }
+    if let Some(seed_val) = patch.get("seed") {
+        if seed_val.is_null() {
+            shot.seed = None;
+        } else if let Some(s) = seed_val.as_i64() {
+            shot.seed = if s >= 0 { Some(s) } else { None };
+        }
+    }
     if let Some(mode) = patch.get("mode").and_then(|v| v.as_str()) {
         let m = mode.trim().to_ascii_lowercase();
         if matches!(m.as_str(), "t2v" | "i2v" | "fl2v" | "r2v" | "v2v" | "rv2v") {

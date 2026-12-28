@@ -569,3 +569,82 @@ fn test_dub_mode_and_extend_audio_guards() {
     let o_ext: Vec<String> = serde_json::from_value(c_ext.body["options"].clone()).unwrap();
     assert!(o_ext.iter().any(|o| o.starts_with("extend=L:/prev.mp4:")));
 }
+
+#[test]
+fn test_per_shot_seed_priority_and_global_plus_shot_mentions() {
+    let paths = mock_paths();
+    let inv = mock_inventory("minimax_h3_ref2va_pruned_int8_convrot.safetensors");
+    std::fs::create_dir_all(paths.projects_dir.join("p_glob/assets")).unwrap();
+    let mut created_files = Vec::new();
+    let mut shared_imgs = Vec::new();
+    for idx in 0..12usize {
+        let rel = format!("projects/p_glob/assets/img_{idx}.png");
+        let abs = paths.root_dir.join(&rel);
+        std::fs::write(&abs, b"fake").unwrap();
+        created_files.push(abs);
+        shared_imgs.push(DirectorAsset {
+            id: format!("g_{idx}"),
+            kind: "image".into(),
+            slot_index: idx,
+            alias: format!("图{}", idx + 1),
+            rel_path: rel,
+            original_name: None,
+            thumb_rel_path: None,
+        });
+    }
+
+    let mut proj = build_default_project(Some("GlobalMentions".into()), Some("blank"), Some("16:9"));
+    proj.shared.common_enabled = true;
+    // 全局引用 Picture 2、Picture 5；分镜引用 Picture 5（重复）与 Picture 10；其余 9 张未引用不应传入
+    proj.shared.common_prompt = "保持 <Picture 2> 与 <Picture 5> 统一电影光影".into();
+    proj.shared.images = shared_imgs;
+    proj.shots[0].mode = "r2v".into();
+    proj.shots[0].prompt = "<Picture 5> 走向 <Picture 10>".into();
+    proj.pipeline.auto_random_seed = false;
+    proj.pipeline.seed = 1001;
+    proj.shots[0].seed = Some(7777);
+
+    let c1 = compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).unwrap();
+    // 1. 本镜独立种子优先于工程全局种子
+    assert_eq!(c1.seed, 7777);
+    assert_eq!(c1.body["seed"], json!(7777));
+    // 2. 仅传入全局+本镜引用的 3 张资产并紧凑重排为 <Picture 1..3>
+    assert_eq!(
+        c1.ref_image_rels,
+        vec![
+            "projects/p_glob/assets/img_1.png",
+            "projects/p_glob/assets/img_4.png",
+            "projects/p_glob/assets/img_9.png",
+        ]
+    );
+    assert_eq!(
+        c1.effective_prompt,
+        "保持 <Picture 1> 与 <Picture 2> 统一电影光影\n<Picture 2> 走向 <Picture 3>"
+    );
+
+    // 3. 停用全局前缀时，仅分镜自身引用的 Picture 5 与 Picture 10 生效
+    proj.shared.common_enabled = false;
+    proj.shots[0].seed = None; // 留空则回落工程全局种子 1001
+    let c2 = compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).unwrap();
+    assert_eq!(c2.seed, 1001);
+    assert_eq!(
+        c2.ref_image_rels,
+        vec![
+            "projects/p_glob/assets/img_4.png",
+            "projects/p_glob/assets/img_9.png",
+        ]
+    );
+    assert_eq!(c2.effective_prompt, "<Picture 1> 走向 <Picture 2>");
+
+    // 4. 全局 + 分镜合计引用超过 9 张时严格截断在模型上限 9 张
+    proj.shared.common_enabled = true;
+    proj.shared.common_prompt = "<Picture 1> <Picture 2> <Picture 3> <Picture 4> <Picture 5>".into();
+    proj.shots[0].prompt =
+        "<Picture 6> <Picture 7> <Picture 8> <Picture 9> <Picture 10> <Picture 11>".into();
+    let c3 = compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).unwrap();
+    assert_eq!(c3.ref_image_rels.len(), 9);
+
+    for f in created_files {
+        let _ = std::fs::remove_file(f);
+    }
+}
