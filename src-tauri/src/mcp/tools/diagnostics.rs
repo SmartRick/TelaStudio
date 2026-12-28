@@ -377,8 +377,17 @@ pub fn build_project_diagnostics(
         let local_vid_slots: BTreeSet<usize> = shot.ref_videos.iter().map(|a| a.slot_index).collect();
         let local_aud_slots: BTreeSet<usize> = shot.ref_audios.iter().map(|a| a.slot_index).collect();
 
+        let combined_prompt =
+            if proj.shared.common_enabled && !proj.shared.common_prompt.trim().is_empty() {
+                format!("{}\n{}", proj.shared.common_prompt.trim(), shot.prompt.trim())
+            } else {
+                shot.prompt.trim().to_string()
+            };
+
         let mut used_img_slots = BTreeSet::new();
-        for cap in tag_re.captures_iter(&shot.prompt) {
+        let mut used_vid_slots = BTreeSet::new();
+        let mut used_aud_slots = BTreeSet::new();
+        for cap in tag_re.captures_iter(&combined_prompt) {
             let kind = cap[1].to_ascii_lowercase();
             let num: usize = cap[2].parse().unwrap_or(0);
             if num == 0 {
@@ -393,11 +402,13 @@ pub fn build_project_diagnostics(
                     }
                 }
                 "video" => {
+                    used_vid_slots.insert(slot_idx);
                     if !shared_vid_slots.contains(&slot_idx) && !local_vid_slots.contains(&slot_idx) {
                         warnings.push(format!("提示词引用了 <Video {num}>，但该槽位不存在对应视频"));
                     }
                 }
                 "audio" => {
+                    used_aud_slots.insert(slot_idx);
                     if !shared_aud_slots.contains(&slot_idx) && !local_aud_slots.contains(&slot_idx) {
                         warnings.push(format!("提示词引用了 <Audio {num}>，但该槽位不存在对应音频"));
                     }
@@ -405,9 +416,39 @@ pub fn build_project_diagnostics(
                 _ => {}
             }
         }
+        let eff_img_cnt = used_img_slots
+            .iter()
+            .filter(|s| shared_img_slots.contains(s))
+            .copied()
+            .chain(local_img_slots.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let eff_vid_cnt = used_vid_slots
+            .iter()
+            .filter(|s| shared_vid_slots.contains(s))
+            .copied()
+            .chain(local_vid_slots.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let eff_aud_cnt = used_aud_slots
+            .iter()
+            .filter(|s| shared_aud_slots.contains(s))
+            .copied()
+            .chain(local_aud_slots.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .len();
+        if eff_img_cnt > 9 {
+            warnings.push(format!("全局 + 本镜合计引用了 {eff_img_cnt} 张图片，超出上限 9 张（多余将被截断）"));
+        }
+        if eff_vid_cnt > 3 {
+            warnings.push(format!("全局 + 本镜合计引用了 {eff_vid_cnt} 段视频，超出上限 3 段（多余将被截断）"));
+        }
+        if eff_aud_cnt > 3 {
+            warnings.push(format!("全局 + 本镜合计引用了 {eff_aud_cnt} 段音频，超出上限 3 段（多余将被截断）"));
+        }
 
         let mut unresolved_ats = Vec::new();
-        for cap in at_re.captures_iter(&shot.prompt) {
+        for cap in at_re.captures_iter(&combined_prompt) {
             let tok = format!("@{}", &cap[2]);
             if !unresolved_ats.contains(&tok) {
                 unresolved_ats.push(tok);
@@ -562,29 +603,6 @@ pub fn build_project_diagnostics(
         }
         if shot.continuity_from_prev && eff_audio == "source" {
             warnings.push("顺延续拍 (--extend) 不兼容保留原声 (--audio forced)，渲染时将自动切换为 AI 配音".to_string());
-        }
-
-        // 检查全局 commonPrompt 角色名泄漏
-        let common_text = proj.shared.common_prompt.trim();
-        if proj.shared.common_enabled && !common_text.is_empty() && shot.mode == "r2v" {
-            let leaked: Vec<&str> = proj
-                .shared
-                .images
-                .iter()
-                .filter(|a| {
-                    let al = a.alias.trim();
-                    al.chars().count() >= 2
-                        && common_text.contains(al)
-                        && !used_img_slots.contains(&a.slot_index)
-                })
-                .map(|a| a.alias.as_str())
-                .collect();
-            if !leaked.is_empty() {
-                warnings.push(format!(
-                    "全局 commonPrompt 包含未在本镜出场的资产名（{}），可能凭空召唤无关角色",
-                    leaked.join("、")
-                ));
-            }
         }
 
         // 检查 <d> 中文对白语速

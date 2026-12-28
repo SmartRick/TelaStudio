@@ -28,6 +28,7 @@ pub(super) async fn handle_upload(
         return unauthorized_response();
     }
     let mut saved_paths: Vec<String> = Vec::new();
+    let mut saved_rel_paths: Vec<String> = Vec::new();
     let _ = tokio::fs::create_dir_all(&state.uploads_dir).await;
 
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -69,9 +70,16 @@ pub(super) async fn handle_upload(
                 .into_response();
         }
         saved_paths.push(dest.to_string_lossy().to_string());
+        if let Some(rel) = state.app.paths.to_rel_path(&dest) {
+            saved_rel_paths.push(rel);
+        }
     }
 
-    (StatusCode::OK, Json(json!({ "paths": saved_paths }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "paths": saved_paths, "relPaths": saved_rel_paths })),
+    )
+        .into_response()
 }
 
 fn sanitize_filename(raw: &str) -> String {

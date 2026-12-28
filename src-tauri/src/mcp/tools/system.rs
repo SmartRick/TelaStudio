@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 
 use crate::commands::{cleanup_temp_caches_impl, compute_storage_diagnostics};
 use crate::error::{AppError, AppResult};
-use crate::mcp::tools::helpers::{opt_str, req_str};
+use crate::mcp::tools::helpers::{
+    download_remote_media_to_uploads, is_http_url, opt_str, req_str,
+};
 use crate::mcp::tools::{McpContext, McpToolOutput};
 use crate::models::{build_model_packs, compute_models_storage};
 use crate::project::store;
@@ -73,6 +75,14 @@ pub(super) async fn tool_get_system_status(ctx: &McpContext) -> AppResult<McpToo
         },
         "projectCount": projects.len(),
         "quickOutputCount": quick_count,
+        "upload": {
+            "endpoint": "/api/upload",
+            "method": "POST",
+            "contentType": "multipart/form-data",
+            "field": "file",
+            "auth": "Authorization: Bearer <mcp_token>",
+            "note": "云端 WebUI 模式下可直接流式上传本地图片/视频/音频，返回 paths[]（可作为 localPath 传入）与 relPaths[]（零 base64 落盘）"
+        },
     })))
 }
 
@@ -297,20 +307,39 @@ pub(super) async fn tool_cancel_render(ctx: &McpContext) -> AppResult<McpToolOut
 
 pub(super) async fn tool_create_refmod(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
     let name = req_str(args, "name")?;
-    let refs: Vec<String> = args
+    let raw_refs: Vec<String> = args
         .get("refRelPaths")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
                 .collect()
         })
         .unwrap_or_default();
+    let mut temp_downloads = Vec::new();
+    let mut refs = Vec::with_capacity(raw_refs.len());
+    for raw in raw_refs {
+        if is_http_url(&raw) {
+            let dl = download_remote_media_to_uploads(&ctx.paths, &raw, "png").await?;
+            let rel = ctx
+                .paths
+                .to_rel_path(&dl)
+                .ok_or_else(|| AppError::msg("无法计算临时参考图相对路径"))?;
+            temp_downloads.push(dl);
+            refs.push(rel);
+        } else {
+            refs.push(raw);
+        }
+    }
     let desc = opt_str(args, "description");
     let cfg = ctx.config.read().await.clone();
-    let safe_name =
+    let res =
         client::create_refmod(&ctx.paths, &ctx.render_ctrl, &cfg, &name, &refs, desc.as_deref())
-            .await?;
+            .await;
+    for dl in temp_downloads {
+        ctx.paths.cleanup_uploaded_temp_file(&dl);
+    }
+    let safe_name = res?;
     let thumb_rel = client::list_refmod_infos(&ctx.paths, &cfg)
         .into_iter()
         .find(|i| i.name == safe_name)

@@ -639,6 +639,31 @@ pub fn get_record(paths: &AppPaths, record_id: &str) -> AppResult<GenerationReco
         .ok_or_else(|| AppError::msg("未找到对应的生成历史记录"))
 }
 
+fn cleanup_record_output_files(paths: &AppPaths, removed: &GenerationRecord) {
+    // 仅允许清理 outputs/quick/ 或 outputs/ 下的独立生成产物；项目分镜成片请通过项目轨道删除避免悬空引用
+    if let Some(rel) = removed.output_rel_path.as_deref() {
+        if rel.starts_with("outputs/") {
+            if let Ok(abs) = paths.resolve_safe_rel_path(rel) {
+                if abs.is_file() {
+                    let _ = fs::remove_file(abs);
+                }
+            }
+        }
+    }
+    if let Some(tr) = removed.thumb_rel_path.as_deref() {
+        if tr.starts_with("outputs/") {
+            if let Ok(abs) = paths.resolve_safe_rel_path(tr) {
+                if abs.is_file() {
+                    let _ = fs::remove_file(abs);
+                }
+            }
+        }
+    }
+    if let Some(qid) = removed.quick_item_id.as_deref() {
+        let _ = quick_lab::delete_history_item(paths, qid);
+    }
+}
+
 pub fn delete_record(
     app: Option<&AppEventSink>,
     paths: &AppPaths,
@@ -652,28 +677,7 @@ pub fn delete_record(
     let removed = all.remove(pos);
 
     if delete_file {
-        // 仅允许清理 outputs/quick/ 或 outputs/ 下的独立生成产物；项目分镜成片请通过项目轨道删除避免悬空引用
-        if let Some(rel) = removed.output_rel_path.as_deref() {
-            if rel.starts_with("outputs/") {
-                if let Ok(abs) = paths.resolve_safe_rel_path(rel) {
-                    if abs.is_file() {
-                        let _ = fs::remove_file(abs);
-                    }
-                }
-            }
-        }
-        if let Some(tr) = removed.thumb_rel_path.as_deref() {
-            if tr.starts_with("outputs/") {
-                if let Ok(abs) = paths.resolve_safe_rel_path(tr) {
-                    if abs.is_file() {
-                        let _ = fs::remove_file(abs);
-                    }
-                }
-            }
-        }
-        if let Some(qid) = removed.quick_item_id.as_deref() {
-            let _ = quick_lab::delete_history_item(paths, qid);
-        }
+        cleanup_record_output_files(paths, &removed);
     }
 
     save_records(paths, &all)?;
@@ -688,6 +692,54 @@ pub fn delete_record(
         );
     }
     Ok(true)
+}
+
+pub fn delete_records(
+    app: Option<&AppEventSink>,
+    paths: &AppPaths,
+    record_ids: &[String],
+    delete_file: bool,
+) -> AppResult<usize> {
+    let id_set: HashSet<&str> = record_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Ok(0);
+    }
+    let mut all = load_or_seed_records(paths)?;
+    let mut kept = Vec::with_capacity(all.len());
+    let mut removed_list = Vec::new();
+    for rec in all.drain(..) {
+        if id_set.contains(rec.id.as_str()) {
+            removed_list.push(rec);
+        } else {
+            kept.push(rec);
+        }
+    }
+    let removed_count = removed_list.len();
+    if removed_count == 0 {
+        return Ok(0);
+    }
+    if delete_file {
+        for rec in &removed_list {
+            cleanup_record_output_files(paths, rec);
+        }
+    }
+    save_records(paths, &kept)?;
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "tela://history-changed",
+            json!({
+                "deletedCount": removed_count,
+                "deleted": true,
+                "ts": now_ms()
+            }),
+        );
+    }
+    Ok(removed_count)
 }
 
 pub fn clear_failed_records(app: Option<&AppEventSink>, paths: &AppPaths) -> AppResult<usize> {
@@ -877,6 +929,31 @@ mod tests {
         let deleted = delete_record(None, &paths, &rec1.id, false).unwrap();
         assert!(deleted);
         assert_eq!(list_history(&paths, None).unwrap().total, 0);
+
+        // 批量多选删除测试
+        let b1 = record_generation(
+            None,
+            &paths,
+            GenerationRecord::new("quick_lab", "image", "t2i", "succeeded", 1000, 500, "p1"),
+        )
+        .unwrap();
+        let b2 = record_generation(
+            None,
+            &paths,
+            GenerationRecord::new("quick_lab", "image", "t2i", "succeeded", 2000, 500, "p2"),
+        )
+        .unwrap();
+        let b3 = record_generation(
+            None,
+            &paths,
+            GenerationRecord::new("quick_lab", "video", "t2v", "succeeded", 3000, 500, "p3"),
+        )
+        .unwrap();
+        let removed = delete_records(None, &paths, &[b1.id.clone(), b3.id.clone()], false).unwrap();
+        assert_eq!(removed, 2);
+        let remain = list_history(&paths, None).unwrap();
+        assert_eq!(remain.total, 1);
+        assert_eq!(remain.items[0].id, b2.id);
 
         let _ = fs::remove_dir_all(&paths.root_dir);
     }

@@ -36,7 +36,11 @@ pub(super) async fn tool_director_validate_project(ctx: &McpContext, args: &Valu
     Ok(McpToolOutput::json(diag))
 }
 
-pub(super) async fn tool_director_render_shot(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+pub(super) async fn tool_director_render_shot(
+    ctx: &McpContext,
+    args: &Value,
+    task_id: Option<&str>,
+) -> AppResult<McpToolOutput> {
     let app = ctx
         .app
         .as_ref()
@@ -76,10 +80,33 @@ pub(super) async fn tool_director_render_shot(ctx: &McpContext, args: &Value) ->
 
     let cfg = ctx.config.read().await.clone();
     let mut rendered_takes = Vec::new();
+    let total_shots = target_ids.len();
 
     for (idx, sid) in target_ids.iter().enumerate() {
         if idx > 0 && ctx.render_ctrl.is_cancelled() {
             break;
+        }
+        let cur_title = proj
+            .shots
+            .iter()
+            .find(|s| s.id == *sid)
+            .map(|s| s.title.as_str())
+            .unwrap_or(sid.as_str());
+        if let Some(tid) = task_id {
+            let pct = ((idx as f64 / total_shots.max(1) as f64) * 100.0).round() as u32;
+            ctx.tasks
+                .update_progress(
+                    tid,
+                    json!({
+                        "completedShots": idx,
+                        "totalShots": total_shots,
+                        "percent": pct,
+                        "currentShotId": sid,
+                        "currentShotTitle": cur_title,
+                        "renderedTakes": rendered_takes,
+                    }),
+                )
+                .await;
         }
         let latest = client::render_director_shot_with_source(
             app,
@@ -101,6 +128,23 @@ pub(super) async fn tool_director_render_shot(ctx: &McpContext, args: &Value) ->
                     "take": take,
                 }));
             }
+        }
+        if let Some(tid) = task_id {
+            let done_cnt = idx + 1;
+            let pct = ((done_cnt as f64 / total_shots.max(1) as f64) * 100.0).round() as u32;
+            ctx.tasks
+                .update_progress(
+                    tid,
+                    json!({
+                        "completedShots": done_cnt,
+                        "totalShots": total_shots,
+                        "percent": pct,
+                        "currentShotId": Value::Null,
+                        "currentShotTitle": Value::Null,
+                        "renderedTakes": rendered_takes,
+                    }),
+                )
+                .await;
         }
     }
     ctx.emit_projects_changed(Some(&project_id));
@@ -286,6 +330,20 @@ pub(super) async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value)
     if let Some(alias) = opt_str(args, "addToSharedAlias") {
         let mut proj = store::get_project(&ctx.paths, &project_id)?;
         let slot_idx = next_slot_index(&proj.shared.images);
+        let mut thumb_rel_path: Option<String> = None;
+        if let Ok(abs) = ctx.paths.resolve_safe_rel_path(&res.media.rel_path) {
+            if let Ok(proj_dir) = store::project_dir(&ctx.paths, &project_id) {
+                let _ = std::fs::create_dir_all(proj_dir.join("thumbs"));
+                let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("workshop");
+                let thumb_abs = proj_dir.join("thumbs").join(format!("{stem}.jpg"));
+                if ffmpeg::generate_image_thumbnail(&ctx.paths, &abs, &thumb_abs)
+                    .await
+                    .is_ok()
+                {
+                    thumb_rel_path = ctx.paths.to_rel_path(&thumb_abs);
+                }
+            }
+        }
         let asset = DirectorAsset {
             id: format!("asset_{}", &Uuid::new_v4().simple().to_string()[..8]),
             kind: "image".to_string(),
@@ -293,7 +351,7 @@ pub(super) async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value)
             alias: alias.clone(),
             rel_path: res.media.rel_path.clone(),
             original_name: res.media.original_name.clone(),
-            thumb_rel_path: None,
+            thumb_rel_path: thumb_rel_path.clone(),
         };
         added_asset = json!({
             "id": asset.id,

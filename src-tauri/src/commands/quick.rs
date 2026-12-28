@@ -45,6 +45,19 @@ pub async fn delete_generation_record(
     )
 }
 
+pub async fn delete_generation_records(
+    state: &AppState,
+    record_ids: Vec<String>,
+    delete_file: Option<bool>,
+) -> AppResult<usize> {
+    history::delete_records(
+        Some(&state.events),
+        &state.paths,
+        &record_ids,
+        delete_file.unwrap_or(false),
+    )
+}
+
 pub async fn clear_failed_generation_records(state: &AppState) -> AppResult<usize> {
     history::clear_failed_records(Some(&state.events), &state.paths)
 }

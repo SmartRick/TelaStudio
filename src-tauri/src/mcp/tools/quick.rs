@@ -239,11 +239,27 @@ pub(super) async fn tool_history_get(ctx: &McpContext, args: &Value) -> AppResul
 }
 
 pub(super) async fn tool_history_delete(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
-    let record_id = req_str(args, "recordId")?;
     let delete_file = args
         .get("deleteFile")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if let Some(arr) = args.get("recordIds").and_then(|v| v.as_array()) {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .collect();
+        if ids.is_empty() {
+            return Err(AppError::msg("recordIds 不能为空"));
+        }
+        let removed_count =
+            history::delete_records(ctx.app.as_ref(), &ctx.paths, &ids, delete_file)?;
+        return Ok(McpToolOutput::json(json!({
+            "ok": true,
+            "removedCount": removed_count,
+            "recordIds": ids,
+        })));
+    }
+    let record_id = req_str(args, "recordId")?;
     let deleted = history::delete_record(ctx.app.as_ref(), &ctx.paths, &record_id, delete_file)?;
     Ok(McpToolOutput::json(json!({
         "ok": true,

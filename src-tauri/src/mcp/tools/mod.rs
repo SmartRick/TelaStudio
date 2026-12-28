@@ -164,7 +164,7 @@ pub async fn dispatch_tool(
         }
         let tid = task_id.clone();
         tokio::spawn(async move {
-            match dispatch_tool_inner(&ctx_bg, &tool_name, &clean_args).await {
+            match dispatch_tool_inner(&ctx_bg, &tool_name, &clean_args, Some(&tid)).await {
                 Ok(out) => ctx_bg.tasks.finish_ok(&tid, out.data).await,
                 Err(err) => ctx_bg.tasks.finish_err(&tid, err.to_string()).await,
             }
@@ -175,11 +175,11 @@ pub async fn dispatch_tool(
             "taskId": task_id,
             "tool": name,
             "status": "running",
-            "message": "任务已提交后台异步执行，请调用 tela_get_task_status 轮询状态与结果"
+            "message": "任务已提交后台异步执行，请调用 tela_get_task_status 轮询（状态枚举：running / succeeded / failed）"
         })));
     }
 
-    dispatch_tool_inner(ctx, name, args)
+    dispatch_tool_inner(ctx, name, args, None)
         .await
         .map_err(|e| e.to_string())
 }
@@ -188,6 +188,7 @@ async fn dispatch_tool_inner(
     ctx: &McpContext,
     name: &str,
     args: &Value,
+    task_id: Option<&str>,
 ) -> AppResult<McpToolOutput> {
     match name {
         "tela_get_system_status" => tool_get_system_status(ctx).await,
@@ -224,7 +225,7 @@ async fn dispatch_tool_inner(
         "tela_director_manage_takes" => tool_director_manage_takes(ctx, args).await,
         "tela_director_manage_audio_tracks" => tool_director_manage_audio_tracks(ctx, args).await,
         "tela_director_validate_project" => tool_director_validate_project(ctx, args).await,
-        "tela_director_render_shot" => tool_director_render_shot(ctx, args).await,
+        "tela_director_render_shot" => tool_director_render_shot(ctx, args, task_id).await,
         "tela_director_upscale_take" => tool_director_upscale_take(ctx, args).await,
         "tela_director_export_movie" => tool_director_export_movie(ctx, args).await,
         "tela_generate_workshop_image" => tool_generate_workshop_image(ctx, args).await,

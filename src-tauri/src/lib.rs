@@ -149,6 +149,7 @@ pub fn run() {
             commands::list_generation_history,
             commands::get_generation_record,
             commands::delete_generation_record,
+            commands::delete_generation_records,
             commands::clear_failed_generation_records,
         ])
         .build(tauri::generate_context!())

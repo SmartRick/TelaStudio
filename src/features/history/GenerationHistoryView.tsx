@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   IconAlertTriangle,
+  IconCheck,
+  IconChecklist,
   IconChevronLeft,
   IconChevronRight,
   IconClock,
   IconHistory,
+  IconInfoCircle,
   IconLoader2,
   IconMovie,
   IconPhoto,
@@ -133,6 +136,10 @@ export const GenerationHistoryView: React.FC = () => {
   const [page, setPage] = useState<GenerationHistoryPage | null>(null)
   const [loading, setLoading] = useState(true)
   const [selected, setSelected] = useState<GenerationRecord | null>(null)
+  const [selectionMode, setSelectionMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [deleteFilesToo, setDeleteFilesToo] = useState(true)
+  const [batchDeleting, setBatchDeleting] = useState(false)
 
   const fetchList = useCallback(async () => {
     setLoading(true)
@@ -196,6 +203,62 @@ export const GenerationHistoryView: React.FC = () => {
     }
   }
 
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const pageItemIds = useMemo(() => (page?.items || []).map((r) => r.id), [page?.items])
+  const allPageSelected =
+    pageItemIds.length > 0 && pageItemIds.every((id) => selectedIds.has(id))
+  const isSelecting = selectionMode || selectedIds.size > 0
+
+  const handleToggleSelectPage = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (allPageSelected) {
+        pageItemIds.forEach((id) => next.delete(id))
+      } else {
+        pageItemIds.forEach((id) => next.add(id))
+      }
+      return next
+    })
+  }
+
+  const handleExitSelection = () => {
+    setSelectionMode(false)
+    setSelectedIds(new Set())
+  }
+
+  const handleBatchDelete = async () => {
+    const ids = Array.from(selectedIds)
+    if (ids.length === 0) return
+    setBatchDeleting(true)
+    try {
+      const removed = await telaApi.deleteGenerationRecords(ids, deleteFilesToo)
+      setSelectedIds(new Set())
+      setSelectionMode(false)
+      if (selected && ids.includes(selected.id)) {
+        setSelected(null)
+      }
+      await fetchList()
+      pushToast(
+        'success',
+        deleteFilesToo
+          ? `已删除 ${removed} 条历史记录（已清理关联独立产物）`
+          : `已删除 ${removed} 条历史记录`
+      )
+    } catch (err) {
+      pushToast('error', `批量删除失败：${String(err)}`)
+    } finally {
+      setBatchDeleting(false)
+    }
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--studio-bg)]">
       {/* 顶部标题与筛选栏 */}
@@ -226,6 +289,19 @@ export const GenerationHistoryView: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
+            {page && page.total > 0 && (
+              <Button
+                variant={isSelecting ? 'default' : 'outline'}
+                size="sm"
+                onClick={() => {
+                  if (isSelecting) handleExitSelection()
+                  else setSelectionMode(true)
+                }}
+              >
+                <IconChecklist />
+                {isSelecting ? '退出多选' : '多选管理'}
+              </Button>
+            )}
             {page && page.failedCount > 0 && (
               <Button variant="outline" size="sm" onClick={() => void handleClearFailed()}>
                 <IconTrash />
@@ -243,6 +319,56 @@ export const GenerationHistoryView: React.FC = () => {
             </Button>
           </div>
         </div>
+
+        {isSelecting && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--studio-accent)]/35 bg-blue-500/8 px-3.5 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="accent" className="font-mono tabular-nums">
+                已选 {selectedIds.size} 项
+              </Badge>
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={pageItemIds.length === 0}
+                onClick={handleToggleSelectPage}
+              >
+                {allPageSelected ? '取消全选本页' : `全选本页 (${pageItemIds.length})`}
+              </Button>
+              {selectedIds.size > 0 && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setSelectedIds(new Set())}
+                >
+                  清空已选
+                </Button>
+              )}
+              <label className="ml-1 inline-flex cursor-pointer select-none items-center gap-1.5 text-muted-foreground hover:text-foreground">
+                <input
+                  type="checkbox"
+                  checked={deleteFilesToo}
+                  onChange={(e) => setDeleteFilesToo(e.target.checked)}
+                  className="size-3.5 accent-[var(--studio-accent)] cursor-pointer"
+                />
+                <span>同时删除独立输出文件</span>
+              </label>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="destructive"
+                size="xs"
+                disabled={selectedIds.size === 0 || batchDeleting}
+                onClick={() => void handleBatchDelete()}
+              >
+                {batchDeleting ? <IconLoader2 className="animate-spin" /> : <IconTrash />}
+                删除选中 ({selectedIds.size})
+              </Button>
+              <Button variant="ghost" size="xs" onClick={handleExitSelection}>
+                取消
+              </Button>
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2.5">
           <Tabs
@@ -349,12 +475,30 @@ export const GenerationHistoryView: React.FC = () => {
                   ? buildMediaUrl(rec.outputRelPath)
                   : ''
 
+              const isChecked = selectedIds.has(rec.id)
+
               return (
-                <button
+                <div
                   key={rec.id}
-                  type="button"
-                  onClick={() => setSelected(rec)}
-                  className="group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] text-left transition hover:border-[var(--studio-accent)]/60 hover:shadow-md"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    if (isSelecting) toggleSelectId(rec.id)
+                    else setSelected(rec)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      if (isSelecting) toggleSelectId(rec.id)
+                      else setSelected(rec)
+                    }
+                  }}
+                  className={cn(
+                    'group relative flex cursor-pointer flex-col overflow-hidden rounded-2xl border bg-[var(--studio-surface)] text-left transition hover:shadow-md',
+                    isChecked
+                      ? 'border-[var(--studio-accent)] ring-2 ring-[var(--studio-accent)]/35'
+                      : 'border-[var(--studio-border)] hover:border-[var(--studio-accent)]/60'
+                  )}
                 >
                   <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--studio-surface-2)]">
                     {rec.status === 'succeeded' && thumbUrl ? (
@@ -384,6 +528,26 @@ export const GenerationHistoryView: React.FC = () => {
                     )}
 
                     <div className="absolute left-2.5 top-2.5 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-label={isChecked ? '取消选中' : '选中此记录'}
+                        title={isChecked ? '取消选中' : '选中用于批量删除'}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setSelectionMode(true)
+                          toggleSelectId(rec.id)
+                        }}
+                        className={cn(
+                          'flex size-6 items-center justify-center rounded-md border transition cursor-pointer backdrop-blur-xs',
+                          isChecked
+                            ? 'border-[var(--studio-accent)] bg-[var(--studio-accent)] text-white opacity-100 shadow-xs'
+                            : isSelecting
+                              ? 'border-white/75 bg-black/55 text-transparent opacity-100 hover:border-white'
+                              : 'border-white/70 bg-black/55 text-transparent opacity-0 group-hover:opacity-100 hover:border-white'
+                        )}
+                      >
+                        <IconCheck className="size-3.5 stroke-[2.6]" />
+                      </button>
                       <span className="inline-flex items-center gap-1 rounded-md bg-black/70 px-2 py-0.5 text-[11px] font-semibold text-white backdrop-blur-xs">
                         {rec.mediaKind === 'video' ? (
                           <IconMovie className="size-3" />
@@ -395,6 +559,20 @@ export const GenerationHistoryView: React.FC = () => {
                     </div>
 
                     <div className="absolute right-2.5 top-2.5 flex items-center gap-1.5">
+                      {isSelecting && (
+                        <button
+                          type="button"
+                          title="查看生成详情"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setSelected(rec)
+                          }}
+                          className="inline-flex items-center gap-0.5 rounded-md bg-black/75 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs transition hover:bg-[var(--studio-accent)] cursor-pointer"
+                        >
+                          <IconInfoCircle className="size-3" />
+                          详情
+                        </button>
+                      )}
                       {rec.status !== 'succeeded' ? (
                         <Badge variant={sm.variant}>{sm.label}</Badge>
                       ) : rec.durationMs > 0 ? (
@@ -405,7 +583,7 @@ export const GenerationHistoryView: React.FC = () => {
                       ) : null}
                     </div>
 
-                    {rec.mediaKind === 'video' && rec.status === 'succeeded' && (
+                    {rec.mediaKind === 'video' && rec.status === 'succeeded' && !isSelecting && (
                       <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100">
                         <div className="flex size-11 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-xs">
                           <IconPlayerPlay className="size-5 translate-x-0.5" />
@@ -444,7 +622,7 @@ export const GenerationHistoryView: React.FC = () => {
                       </div>
                     </div>
                   </div>
-                </button>
+                </div>
               )
             })}
           </div>

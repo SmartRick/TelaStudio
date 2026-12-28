@@ -772,5 +772,7 @@ export const telaApi = {
     rpcInvoke<GenerationRecord>('get_generation_record', { recordId }),
   deleteGenerationRecord: (recordId: string, deleteFile = false) =>
     rpcInvoke<boolean>('delete_generation_record', { recordId, deleteFile }),
+  deleteGenerationRecords: (recordIds: string[], deleteFile = false) =>
+    rpcInvoke<number>('delete_generation_records', { recordIds, deleteFile }),
   clearFailedGenerationRecords: () => rpcInvoke<number>('clear_failed_generation_records')
 }

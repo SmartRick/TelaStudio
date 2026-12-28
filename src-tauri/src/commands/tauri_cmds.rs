@@ -429,6 +429,15 @@ pub async fn delete_generation_record(
 ) -> AppResult<bool> {
     ops::delete_generation_record(&state, record_id, delete_file).await
 }
+
+#[tauri::command]
+pub async fn delete_generation_records(
+    state: State<'_, AppState>,
+    record_ids: Vec<String>,
+    delete_file: Option<bool>,
+) -> AppResult<usize> {
+    ops::delete_generation_records(&state, record_ids, delete_file).await
+}
 #[tauri::command]
 pub async fn clear_failed_generation_records(state: State<'_, AppState>) -> AppResult<usize> {
     ops::clear_failed_generation_records(&state).await

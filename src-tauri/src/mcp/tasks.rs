@@ -22,6 +22,8 @@ pub struct McpTaskRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -48,6 +50,7 @@ impl McpTaskRegistry {
             created_at: now_ms(),
             finished_at: None,
             duration_ms: None,
+            progress: None,
             result: None,
             error: None,
         };
@@ -57,6 +60,15 @@ impl McpTaskRegistry {
             guard.truncate(MAX_RETAINED_TASKS);
         }
         task_id
+    }
+
+    pub async fn update_progress(&self, task_id: &str, progress: Value) {
+        let mut guard = self.tasks.write().await;
+        if let Some(rec) = guard.iter_mut().find(|t| t.task_id == task_id) {
+            if rec.status == "running" {
+                rec.progress = Some(progress);
+            }
+        }
     }
 
     pub async fn finish_ok(&self, task_id: &str, result: Value) {
@@ -118,6 +130,11 @@ mod tests {
         let t1 = reg.create("tela_quick_run_video").await;
         let t2 = reg.create("tela_quick_run_image").await;
         assert_eq!(reg.running_count().await, 2);
+
+        reg.update_progress(&t1, json!({ "completedShots": 1, "totalShots": 3, "percent": 33 }))
+            .await;
+        let mid = reg.get(&t1).await.unwrap();
+        assert_eq!(mid.progress.unwrap()["completedShots"], 1);
 
         reg.finish_ok(&t1, json!({ "id": "qk_1" })).await;
         reg.finish_err(&t2, "simulated error".into()).await;

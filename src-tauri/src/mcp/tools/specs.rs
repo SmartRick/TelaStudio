@@ -151,7 +151,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
         McpToolSpec {
             name: "tela_get_task_status",
             title: "查询后台异步 MCP 任务状态",
-            description: "查询通过 async=true 提交的后台 MCP 渲染/生图/超清/导出任务进度与结果；省略 taskId 时列出最近异步任务及当前 GPU 占用状态。",
+            description: "查询通过 async=true 提交的后台 MCP 渲染/生图/超清/导出任务进度与结果；task.status 枚举值为 running / succeeded / failed，批量多镜渲染期间会持续返回 task.progress（completedShots/totalShots/percent/currentShotId/renderedTakes）；省略 taskId 时列出最近异步任务及当前 GPU 占用状态。",
             risk: ToolRisk::Read,
             input_schema: json!({
                 "type": "object",
@@ -267,7 +267,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 "required": ["name", "refRelPaths"],
                 "properties": {
                     "name": { "type": "string", "description": "角色卡名称（建议使用字母数字下划线）" },
-                    "refRelPaths": { "type": "array", "items": { "type": "string" }, "description": "参考图相对路径数组" },
+                    "refRelPaths": { "type": "array", "items": { "type": "string" }, "description": "参考图相对路径数组（也支持 http/https URL，服务端自动流式落盘）" },
                     "description": { "type": "string", "description": "可选角色外貌描述" },
                     "async": { "type": "boolean", "description": "设为 true 时立即返回 taskId 在后台执行，默认 false" }
                 }
@@ -320,14 +320,14 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
         },
         McpToolSpec {
             name: "tela_history_delete",
-            title: "删除生成历史记录",
-            description: "删除单条生成历史记录；传 deleteFile=true 时可同时清理独立快速创作产物文件（项目分镜受保护）。",
+            title: "删除生成历史记录（支持单条与批量）",
+            description: "删除单条（recordId）或批量（recordIds）生成历史记录；传 deleteFile=true 时可同时清理独立快速创作产物文件（项目分镜受保护）。",
             risk: ToolRisk::Write,
             input_schema: json!({
                 "type": "object",
-                "required": ["recordId"],
                 "properties": {
-                    "recordId": { "type": "string" },
+                    "recordId": { "type": "string", "description": "单条历史记录 ID" },
+                    "recordIds": { "type": "array", "items": { "type": "string" }, "description": "批量删除的历史记录 ID 数组" },
                     "deleteFile": { "type": "boolean", "description": "默认 false" }
                 }
             }),

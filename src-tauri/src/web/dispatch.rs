@@ -325,6 +325,10 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
             record_id: String,
             #[serde(default)] delete_file: Option<bool>,
         }),
+        "delete_generation_records" => invoke_ret!(state, args, ops::delete_generation_records, {
+            record_ids: Vec<String>,
+            #[serde(default)] delete_file: Option<bool>,
+        }),
         "clear_failed_generation_records" => to_val(ops::clear_failed_generation_records(state).await?),
 
         other => Err(AppError::msg(format!("未知 WebUI 命令: {other}"))),

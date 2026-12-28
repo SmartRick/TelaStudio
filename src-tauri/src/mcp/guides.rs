@@ -18,8 +18,9 @@ TELA Studio 全功能 MCP 服务端（支持本地桌面端与云端 WebUI 同�
 
 导演分镜核心准则（编写分镜前请优先读取资源 tela://director/prompt-guide 与 tela://director/guide）：
 - 用影视导演思维写分镜：明确机位视角、景别阶梯、段内时间切镜（5 秒推荐 2 子镜）与声画卡点；中文对白使用 MiniMax H3 原生 <d>[中文] 台词。</d> 配合说话人 (S1)/(S2)。
-- commonPrompt 仅放全片通用影像美学、焦段景深与声画基调，禁止出现具体角色名、场景名或 @别名/<Picture N>。
+- commonPrompt 可放全片通用影像美学、焦段景深、声画基调，并支持通过 @别名 / <Picture/Video/Audio N> 引用全局资产（未引用的全局资产不会传入，全局 + 当前分镜合并计数受单镜 9 图 / 3 视频 / 3 音频上限约束）。
 - 单镜提示词可直接写 @别名（如 @女主）或 <Picture N>，服务端自动归一化并在渲染时紧凑重排槽位。
+- 远程 HTTP MCP 客户端上传本地文件请使用同端口 `POST /api/upload`（`multipart/form-data`，携带相同 `Authorization: Bearer <mcp_token>`），将返回的 `paths[0]` 作为 `localPath` 传入资产导入或快捷创作工具。
 - 编排完成后先调用 tela_director_validate_project 零成本预检，再提交渲染，渲染完成后可用 tela_inspect_media 抽帧审片。";
 
 pub const DIRECTOR_GUIDE_MARKDOWN: &str = r#"# TELA Studio 视频导演台 AI 编排实操手册

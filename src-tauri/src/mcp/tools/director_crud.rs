@@ -125,6 +125,54 @@ pub(super) async fn tool_director_update_project(ctx: &McpContext, args: &Value)
                 "turbo_draft" | "standard" | "spectral_fast" | "master_vsr" | "custom"
             ) {
                 proj.pipeline.preset = preset.to_string();
+                // 按预设自动展开校准后的推荐采样参数，后续字段仍可显式覆盖
+                match preset {
+                    "turbo_draft" => {
+                        proj.pipeline.steps = 6;
+                        proj.pipeline.cfg = 1.0;
+                        proj.pipeline.sampler = "lcm".to_string();
+                        proj.pipeline.use_turbo_lora = true;
+                        proj.pipeline.turbo_strength = 1.0;
+                        proj.pipeline.spectral_mode = "off".to_string();
+                        proj.pipeline.step_cache = "off".to_string();
+                        proj.pipeline.upscaler = "none".to_string();
+                        proj.pipeline.latent_upscaler = "none".to_string();
+                    }
+                    "spectral_fast" => {
+                        proj.pipeline.steps = 20;
+                        proj.pipeline.cfg = 1.0;
+                        proj.pipeline.sampler = "res_multistep".to_string();
+                        proj.pipeline.use_turbo_lora = false;
+                        proj.pipeline.turbo_strength = 0.0;
+                        proj.pipeline.spectral_mode = "off".to_string();
+                        proj.pipeline.step_cache = "liteca".to_string();
+                        proj.pipeline.upscaler = "none".to_string();
+                        proj.pipeline.latent_upscaler = "none".to_string();
+                    }
+                    "standard" => {
+                        proj.pipeline.steps = 22;
+                        proj.pipeline.cfg = 3.5;
+                        proj.pipeline.sampler = "euler".to_string();
+                        proj.pipeline.use_turbo_lora = false;
+                        proj.pipeline.turbo_strength = 0.0;
+                        proj.pipeline.spectral_mode = "off".to_string();
+                        proj.pipeline.step_cache = "off".to_string();
+                        proj.pipeline.upscaler = "none".to_string();
+                        proj.pipeline.latent_upscaler = "none".to_string();
+                    }
+                    "master_vsr" => {
+                        proj.pipeline.steps = 20;
+                        proj.pipeline.cfg = 3.0;
+                        proj.pipeline.sampler = "euler".to_string();
+                        proj.pipeline.use_turbo_lora = false;
+                        proj.pipeline.turbo_strength = 0.0;
+                        proj.pipeline.spectral_mode = "off".to_string();
+                        proj.pipeline.step_cache = "off".to_string();
+                        proj.pipeline.upscaler = "relayvsr".to_string();
+                        proj.pipeline.latent_upscaler = "none".to_string();
+                    }
+                    _ => {}
+                }
             }
         }
         if let Some(steps) = pipe.get("steps").and_then(|v| v.as_u64()) {
