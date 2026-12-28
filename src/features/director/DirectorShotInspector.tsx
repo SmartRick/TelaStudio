@@ -3,9 +3,11 @@ import {
   IconAdjustmentsHorizontal,
   IconArrowRightCircle,
   IconArrowsLeftRight,
+  IconBrush,
   IconChevronDown,
   IconClock,
   IconDownload,
+  IconEye,
   IconFileDescription,
   IconFolderOpen,
   IconHistory,
@@ -22,11 +24,19 @@ import {
   IconSparkles,
   IconTrash,
   IconUpload,
+  IconUserCheck,
   IconUsers,
+  IconVideo,
+  IconVolume,
   IconWand,
   IconX
 } from '@tabler/icons-react'
-import { ShotReferenceSection, StudioImage, type SharedRefAssetItem } from '@pixlab-studio/studio'
+import {
+  openMediaLightbox,
+  ShotReferenceSection,
+  StudioImage,
+  type SharedRefAssetItem
+} from '@pixlab-studio/studio'
 import { HistoryAssetPickerModal } from '@/components/studio/HistoryAssetPickerModal'
 import {
   directorTakeToFallbackRecord,
@@ -58,6 +68,7 @@ import {
   getNextSlotIndexForProject,
   getShotActiveRefUsage,
   getShotActiveSlotNumbers,
+  getShotTrimBounds,
   getTakeTypeBadge,
   isProjectRelPathReferenced,
   MAX_SHOT_DURATION_SEC,
@@ -80,6 +91,7 @@ import { cn } from '@/lib/utils'
 interface Props {
   width: number
   onOpenWorkshop: (target: 'sharedCast' | 'startFrame' | 'endFrame') => void
+  onOpenMaskEditor: (imageUrl: string) => void
 }
 
 type WorkflowTab = 'keyframe' | 'ref' | 'video'
@@ -116,7 +128,11 @@ const WORKFLOW_TABS: Array<{ key: WorkflowTab; label: string; icon: React.ReactN
   }
 ]
 
-export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }) => {
+export const DirectorShotInspector: React.FC<Props> = ({
+  width,
+  onOpenWorkshop,
+  onOpenMaskEditor
+}) => {
   const project = useStudioStore((s) => s.activeProject)
   const activeShotId = useStudioStore((s) => s.activeShotId)
   const doctor = useStudioStore((s) => s.doctor)
@@ -435,7 +451,8 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
     if (prevActive) {
       setRelaying(true)
       try {
-        const at = Math.max(0, (prevActive.durationSec || prevShot.durationSec || 5) - 0.08)
+        const prevBounds = getShotTrimBounds(prevShot)
+        const at = Math.max(0, prevBounds.trimStart + prevBounds.visibleDur - 0.08)
         const res = await telaApi.captureVideoFrame(project.id, prevActive.relPath, at)
         updateActiveShot((s) => {
           const patch = { startFrame: res.media }
@@ -617,6 +634,52 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
     }
   }
 
+  const handleOpenMaskFromInspector = async () => {
+    if (shot.startFrame?.relPath) {
+      onOpenMaskEditor(buildMediaUrl(shot.startFrame.relPath))
+      return
+    }
+    if (activeTake) {
+      try {
+        const res = await telaApi.captureVideoFrame(project.id, activeTake.relPath, 0)
+        onOpenMaskEditor(res.url)
+        return
+      } catch (err) {
+        pushToast('error', String(err))
+        return
+      }
+    }
+    if (sourceClip) {
+      try {
+        const at = Math.max(0, Number(shot.sourceStartSec ?? 0))
+        const res = await telaApi.captureVideoFrame(project.id, sourceClip.relPath, at)
+        onOpenMaskEditor(res.url)
+        return
+      } catch (err) {
+        pushToast('error', String(err))
+        return
+      }
+    }
+    pushToast('info', '请先设置首帧、导入源视频或生成样片后再绘制局部蒙版')
+  }
+
+  const handleClearSourceVideo = async () => {
+    const old = sourceClip?.relPath
+    updateProject(
+      (p) => ({
+        ...p,
+        sourceTimeline: { clips: [] }
+      }),
+      true
+    )
+    if (old) {
+      const latest = useStudioStore.getState().activeProject
+      if (!latest || !isProjectRelPathReferenced(latest, old)) {
+        await telaApi.removeProjectFile(project.id, old).catch(() => {})
+      }
+    }
+  }
+
   const handleOpenTakeDetail = async (take: DirectorShotTake) => {
     const fallback = directorTakeToFallbackRecord(project, shot, take)
     setDetailTake(take)
@@ -662,7 +725,11 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
   const handleRelayTailFrame = async (take: DirectorShotTake) => {
     setRelaying(true)
     try {
-      const captureAt = Math.max(0, (take.durationSec || shot.durationSec || 5) - 0.08)
+      const isCurActive = take.id === activeTake?.id
+      const bounds = isCurActive ? getShotTrimBounds(shot) : null
+      const captureAt = bounds
+        ? Math.max(0, bounds.trimStart + bounds.visibleDur - 0.08)
+        : Math.max(0, (take.durationSec || shot.durationSec || 5) - 0.08)
       const res = await telaApi.captureVideoFrame(project.id, take.relPath, captureAt)
       const nextShot = project.shots[shotIndex + 1]
       if (nextShot) {
@@ -923,125 +990,241 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
 
         {/* 模式 3：源视频与片段区间裁剪（视频重绘 / 无损配音） */}
         {(isVideoEditTab || shot.dubMode) && (
-          <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 p-3">
+          <div className="flex flex-col gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
             <div className="flex items-center justify-between gap-2 text-[13px]">
               <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
-                <IconScissors className="size-4 text-[var(--studio-accent)]" />
-                源视频片段
+                <IconVideo className="size-4 text-[var(--studio-accent)]" />
+                源视频底片
               </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={importingSource}
-                  onClick={() =>
-                    setHistoryPicker({
-                      target: 'sourceVideo',
-                      allowedTypes: ['video'],
-                      defaultType: 'video',
-                      multiple: false,
-                      maxSelect: 1,
-                      title: '从历史素材选择源视频'
-                    })
-                  }
-                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
-                >
-                  <IconHistory className="size-3.5" />
-                  历史选
-                </button>
-                <button
-                  type="button"
-                  disabled={importingSource}
-                  onClick={() => void handleImportSourceVideo()}
-                  className="inline-flex items-center gap-1 rounded-full bg-blue-500/12 px-2.5 py-0.5 text-xs font-medium text-[var(--studio-accent)] hover:bg-blue-500/20 cursor-pointer"
-                >
-                  <IconUpload className="size-3.5" />
-                  {importingSource ? '载入中…' : sourceClip ? '更换' : '导入'}
-                </button>
-              </div>
+              {sourceClip && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={importingSource}
+                    onClick={() =>
+                      setHistoryPicker({
+                        target: 'sourceVideo',
+                        allowedTypes: ['video'],
+                        defaultType: 'video',
+                        multiple: false,
+                        maxSelect: 1,
+                        title: '从历史素材选择源视频'
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition hover:bg-[var(--studio-surface)] hover:text-[var(--studio-accent)] cursor-pointer"
+                  >
+                    <IconHistory className="size-3.5" />
+                    历史选
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importingSource}
+                    onClick={() => void handleImportSourceVideo()}
+                    className="inline-flex items-center gap-1 rounded-md bg-blue-500/12 px-2 py-0.5 text-xs font-medium text-[var(--studio-accent)] transition hover:bg-blue-500/20 cursor-pointer"
+                  >
+                    <IconUpload className="size-3.5" />
+                    {importingSource ? '载入中…' : '更换'}
+                  </button>
+                  <button
+                    type="button"
+                    title="移除源视频"
+                    onClick={() => void handleClearSourceVideo()}
+                    className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-rose-500/12 hover:text-rose-500 cursor-pointer"
+                  >
+                    <IconX className="size-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
 
             {sourceClip ? (
               <>
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5 py-1.5 text-xs">
-                  <span className="truncate font-medium text-foreground">
-                    {sourceClip.originalName || '源视频'}
-                  </span>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateActiveShot((s) => ({ ...s, sourceStartSec: null, sourceEndSec: null }))
-                      }
-                      className="font-mono text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
-                    >
-                      全段 {sourceClip.durationSec.toFixed(1)}s
-                    </button>
-                    <button
-                      type="button"
-                      disabled={detectingScenes}
-                      onClick={() => void handleAutoDetectScenes()}
-                      className="inline-flex items-center gap-1 rounded-md bg-[var(--studio-surface-2)] px-1.5 py-0.5 font-medium text-foreground hover:bg-blue-500/12 hover:text-[var(--studio-accent)] disabled:opacity-50 cursor-pointer"
-                    >
-                      <IconWand className={cn('size-3', detectingScenes && 'animate-spin')} />
-                      {detectingScenes ? '拆镜中…' : '智能拆镜'}
-                    </button>
+                <div className="group relative flex items-center gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-2">
+                  <button
+                    type="button"
+                    title="点击预览源视频"
+                    onClick={() =>
+                      openMediaLightbox(
+                        [
+                          {
+                            id: sourceClip.id,
+                            url: buildMediaUrl(sourceClip.relPath),
+                            kind: 'video',
+                            title: sourceClip.originalName || '源视频',
+                            badge: `${sourceClip.width}×${sourceClip.height} · ${sourceClip.durationSec.toFixed(1)}s`
+                          }
+                        ],
+                        0
+                      )
+                    }
+                    className="relative aspect-video w-24 shrink-0 overflow-hidden rounded-lg border border-[var(--studio-border)] bg-black cursor-pointer"
+                  >
+                    <video
+                      src={buildMediaUrl(sourceClip.relPath)}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      className="size-full object-cover"
+                    />
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/35 text-white opacity-0 transition group-hover:opacity-100">
+                      <IconEye className="size-4.5" />
+                    </span>
+                  </button>
+
+                  <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                    <div className="truncate text-[13px] font-semibold text-foreground" title={sourceClip.originalName || sourceClip.relPath}>
+                      {sourceClip.originalName || sourceClip.relPath.split('/').pop() || '源视频'}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                      <span className="rounded bg-[var(--studio-surface-2)] px-1.5 py-0.5 tabular-nums">
+                        {sourceClip.width}×{sourceClip.height}
+                      </span>
+                      <span className="rounded bg-[var(--studio-surface-2)] px-1.5 py-0.5 tabular-nums">
+                        {sourceClip.durationSec.toFixed(1)}s
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={detectingScenes}
+                        onClick={() => void handleAutoDetectScenes()}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/70 px-2 py-0.5 text-[11.5px] font-medium text-foreground transition hover:border-[var(--studio-accent)]/60 hover:text-[var(--studio-accent)] disabled:opacity-50 cursor-pointer"
+                      >
+                        <IconWand className={cn('size-3', detectingScenes && 'animate-spin')} />
+                        {detectingScenes ? '拆镜中…' : '智能拆镜'}
+                      </button>
+                      {(shot.sourceStartSec != null || shot.sourceEndSec != null) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateActiveShot((s) => ({ ...s, sourceStartSec: null, sourceEndSec: null }))
+                          }
+                          className="rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-muted-foreground hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
+                        >
+                          恢复全段
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <label className="flex flex-col gap-1">
-                    <span className="text-xs text-muted-foreground">起始时间 (秒)</span>
-                    <Input
-                      type="number"
-                      step={0.1}
-                      min={0}
-                      max={Math.max(0, sourceClip.durationSec - 0.3)}
-                      value={shot.sourceStartSec ?? 0}
-                      onChange={(e) => {
-                        const v = Math.max(
-                          0,
-                          Math.min(sourceClip.durationSec - 0.2, Number(e.target.value) || 0)
-                        )
-                        updateActiveShot((s) => ({
-                          ...s,
-                          sourceStartSec: Number(v.toFixed(2)),
-                          sourceEndSec: s.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))
-                        }))
-                      }}
-                      className="h-8.5 tabular-nums"
-                    />
-                  </label>
-                  <label className="flex flex-col gap-1">
-                    <span className="text-xs text-muted-foreground">结束时间 (秒)</span>
-                    <Input
-                      type="number"
-                      step={0.1}
-                      min={0.3}
-                      max={sourceClip.durationSec}
-                      value={shot.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))}
-                      onChange={(e) => {
-                        const st = shot.sourceStartSec ?? 0
-                        const v = Math.max(
-                          st + 0.3,
-                          Math.min(
-                            sourceClip.durationSec,
-                            Number(e.target.value) || sourceClip.durationSec
-                          )
-                        )
-                        updateActiveShot((s) => ({
-                          ...s,
-                          sourceStartSec: s.sourceStartSec ?? 0,
-                          sourceEndSec: Number(v.toFixed(2))
-                        }))
-                      }}
-                      className="h-8.5 tabular-nums"
-                    />
-                  </label>
-                </div>
+
+                {/* 可视化截取区间条 + 精准起止时间输入 */}
+                {(() => {
+                  const total = Math.max(0.1, sourceClip.durationSec)
+                  const st = Math.max(0, Math.min(total, shot.sourceStartSec ?? 0))
+                  const ed = Math.max(st, Math.min(total, shot.sourceEndSec ?? total))
+                  const leftPct = (st / total) * 100
+                  const widthPct = Math.max(2, ((ed - st) / total) * 100)
+                  return (
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between text-[11.5px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1">
+                          <IconScissors className="size-3.5 text-[var(--studio-accent)]" />
+                          重绘截取区间
+                        </span>
+                        <span className="font-mono tabular-nums text-foreground">
+                          {st.toFixed(1)}s – {ed.toFixed(1)}s（{(ed - st).toFixed(1)}s）
+                        </span>
+                      </div>
+                      <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-[var(--studio-surface)]">
+                        <div
+                          style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                          className="absolute inset-y-0 rounded-full bg-[var(--studio-accent)]"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="flex items-center justify-between gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5 py-1">
+                          <span className="text-xs text-muted-foreground shrink-0">起点</span>
+                          <Input
+                            type="number"
+                            step={0.1}
+                            min={0}
+                            max={Math.max(0, sourceClip.durationSec - 0.3)}
+                            value={shot.sourceStartSec ?? 0}
+                            onChange={(e) => {
+                              const v = Math.max(
+                                0,
+                                Math.min(sourceClip.durationSec - 0.2, Number(e.target.value) || 0)
+                              )
+                              updateActiveShot((s) => ({
+                                ...s,
+                                sourceStartSec: Number(v.toFixed(2)),
+                                sourceEndSec: s.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))
+                              }))
+                            }}
+                            className="h-6.5 border-0 bg-transparent p-0 text-right font-mono text-xs tabular-nums focus-visible:ring-0"
+                          />
+                          <span className="text-[11px] text-muted-foreground">s</span>
+                        </label>
+                        <label className="flex items-center justify-between gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5 py-1">
+                          <span className="text-xs text-muted-foreground shrink-0">终点</span>
+                          <Input
+                            type="number"
+                            step={0.1}
+                            min={0.3}
+                            max={sourceClip.durationSec}
+                            value={shot.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))}
+                            onChange={(e) => {
+                              const s0 = shot.sourceStartSec ?? 0
+                              const v = Math.max(
+                                s0 + 0.3,
+                                Math.min(
+                                  sourceClip.durationSec,
+                                  Number(e.target.value) || sourceClip.durationSec
+                                )
+                              )
+                              updateActiveShot((s) => ({
+                                ...s,
+                                sourceStartSec: s.sourceStartSec ?? 0,
+                                sourceEndSec: Number(v.toFixed(2))
+                              }))
+                            }}
+                            className="h-6.5 border-0 bg-transparent p-0 text-right font-mono text-xs tabular-nums focus-visible:ring-0"
+                          />
+                          <span className="text-[11px] text-muted-foreground">s</span>
+                        </label>
+                      </div>
+                    </div>
+                  )
+                })()}
               </>
             ) : (
-              <p className="text-xs text-amber-600 dark:text-amber-300">
-                请先导入或从历史选择一段源视频作为重绘底片
-              </p>
+              <div className="flex flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/55 px-3 py-4 text-center">
+                <div className="flex size-9 items-center justify-center rounded-xl bg-blue-500/12 text-[var(--studio-accent)]">
+                  <IconVideo className="size-5" />
+                </div>
+                <div className="text-xs text-muted-foreground">上传或选择源视频作为重绘底片</div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="xs"
+                    disabled={importingSource}
+                    onClick={() => void handleImportSourceVideo()}
+                    className="rounded-full px-3"
+                  >
+                    <IconUpload className="size-3.5" />
+                    {importingSource ? '载入中…' : '上传视频'}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={importingSource}
+                    onClick={() =>
+                      setHistoryPicker({
+                        target: 'sourceVideo',
+                        allowedTypes: ['video'],
+                        defaultType: 'video',
+                        multiple: false,
+                        maxSelect: 1,
+                        title: '从历史素材选择源视频'
+                      })
+                    }
+                    className="rounded-full px-3"
+                  >
+                    <IconHistory className="size-3.5" />
+                    历史素材
+                  </Button>
+                </div>
+              </div>
             )}
           </div>
         )}
@@ -1171,16 +1354,16 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
           </button>
 
           {showMoreOptions && (
-            <div className="mt-3 flex flex-col gap-3.5 text-sm">
+            <div className="mt-3 flex flex-col gap-3 text-sm">
               {/* 本镜随机种子（留空则跟随全局设置，默认始终随机） */}
-              <label className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
                 <div className="flex items-center justify-between text-[13px]">
-                  <span className="text-muted-foreground">随机种子（选填）</span>
+                  <span className="font-medium text-foreground">随机种子</span>
                   {shot.seed != null && shot.seed >= 0 ? (
                     <button
                       type="button"
                       onClick={() => updateActiveShot((s) => ({ ...s, seed: null }))}
-                      className="text-xs text-[var(--studio-accent)] hover:underline cursor-pointer"
+                      className="text-xs font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
                     >
                       清空（恢复随机）
                     </button>
@@ -1195,7 +1378,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                   placeholder={
                     !project.pipeline.autoRandomSeed && project.pipeline.seed >= 0
                       ? `留空跟随全局种子 (${project.pipeline.seed})`
-                      : '留空则每次始终随机'
+                      : '选填，留空则每次始终随机'
                   }
                   onChange={(e) => {
                     const raw = e.target.value.trim()
@@ -1208,13 +1391,16 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                       updateActiveShot((s) => ({ ...s, seed: n }))
                     }
                   }}
-                  className="h-9 tabular-nums"
+                  className="h-8.5 bg-[var(--studio-surface)] tabular-nums"
                 />
-              </label>
+              </div>
 
               {/* 本镜生成声音（仅视频重绘模式展示「保留源片原声」） */}
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[13px] text-muted-foreground">本镜生成声音</span>
+              <div className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
+                <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+                  <IconVolume className="size-4 text-[var(--studio-accent)]" />
+                  本镜生成声音
+                </span>
                 {(() => {
                   const showSourceOption =
                     isVideoEditTab || (shot.audioOverride && shot.audioMode === 'source')
@@ -1233,7 +1419,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                   return (
                     <div
                       className={cn(
-                        'grid gap-1 rounded-xl bg-[var(--studio-surface-2)] p-1 text-xs font-medium',
+                        'grid gap-1 rounded-lg bg-[var(--studio-surface)] p-1 text-xs font-medium border border-[var(--studio-border)]/70',
                         showSourceOption ? 'grid-cols-4' : 'grid-cols-3'
                       )}
                     >
@@ -1254,9 +1440,9 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                               )
                             }
                             className={cn(
-                              'rounded-lg py-1.5 transition cursor-pointer',
+                              'rounded-md py-1.5 transition cursor-pointer',
                               active
-                                ? 'bg-[var(--studio-surface)] text-foreground shadow-xs'
+                                ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)] shadow-xs'
                                 : 'text-muted-foreground hover:text-foreground'
                             )}
                           >
@@ -1271,11 +1457,11 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
 
               {/* 承接上一镜续拍 */}
               {shotIndex > 0 && (
-                <div className="flex flex-col gap-3 rounded-xl bg-[var(--studio-surface-2)]/55 px-3.5 py-3">
+                <div className="flex flex-col gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
                   <div className="flex items-center justify-between">
                     <div>
-                      <div className="text-[13.5px] font-medium text-foreground">承接上一镜续拍</div>
-                      <div className="text-xs text-muted-foreground mt-0.5">
+                      <div className="text-[13px] font-medium text-foreground">承接上一镜续拍</div>
+                      <div className="mt-0.5 text-[11.5px] text-muted-foreground">
                         {hasPrevTake ? '基于上镜尾部自然衔接续写' : '需先生成上一镜成片'}
                       </div>
                     </div>
@@ -1287,7 +1473,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                     />
                   </div>
                   {shot.continuityFromPrev && (
-                    <div className="flex flex-col gap-2.5 pt-1">
+                    <div className="flex flex-col gap-2.5 border-t border-[var(--studio-border)] pt-2.5">
                       <div className="flex flex-col gap-1">
                         <div className="flex justify-between text-xs text-muted-foreground">
                           <span>衔接重叠帧</span>
@@ -1325,9 +1511,9 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
 
               {/* 视频重绘专属选项与关键帧换装定锚 */}
               {isVideoEditTab && (
-                <div className="flex flex-col gap-3 rounded-xl bg-[var(--studio-surface-2)]/55 px-3.5 py-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[13.5px] font-medium text-foreground">保留原画面，仅生成配音</span>
+                <div className="flex flex-col gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-medium text-foreground">保留原画面，仅生成配音</span>
                     <Switch
                       checked={shot.dubMode}
                       onCheckedChange={(checked) =>
@@ -1339,8 +1525,8 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                       }
                     />
                   </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-[13.5px] font-medium text-foreground">人物换装 / 视频编辑重制</span>
+                  <div className="flex items-center justify-between gap-2 border-t border-[var(--studio-border)]/70 pt-2.5">
+                    <span className="text-[13px] font-medium text-foreground">人物换装 / 视频编辑重制</span>
                     <Switch
                       checked={shot.remakeEnabled}
                       onCheckedChange={(checked) =>
@@ -1356,7 +1542,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
 
                   {shot.remakeEnabled && (
                     <div className="flex flex-col gap-2.5 border-t border-[var(--studio-border)] pt-2.5">
-                      <div className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--studio-surface)] p-1 text-xs font-medium">
+                      <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--studio-border)]/70 bg-[var(--studio-surface)] p-1 text-xs font-medium">
                         {(
                           [
                             { key: 'swap' as const, label: '人物替换 (Swap)' },
@@ -1370,9 +1556,9 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                               type="button"
                               onClick={() => updateActiveShot((s) => ({ ...s, remakeMode: opt.key }))}
                               className={cn(
-                                'rounded-md py-1 transition cursor-pointer',
+                                'rounded-md py-1.5 transition cursor-pointer',
                                 active
-                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
+                                  ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)] shadow-xs'
                                   : 'text-muted-foreground hover:text-foreground'
                               )}
                             >
@@ -1384,10 +1570,10 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
 
                       <div className="flex items-center justify-between text-xs">
                         <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                          <IconPin className="size-4 text-[var(--studio-accent)]" />
+                          <IconPin className="size-3.5 text-[var(--studio-accent)]" />
                           关键帧定锚 ({shot.remakePins.length})
                         </span>
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() =>
@@ -1400,7 +1586,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                                 title: '从历史素材选择定锚图'
                               })
                             }
-                            className="inline-flex items-center gap-1 font-medium text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium text-muted-foreground transition hover:bg-[var(--studio-surface)] hover:text-[var(--studio-accent)] cursor-pointer"
                           >
                             <IconHistory className="size-3.5" />
                             历史选
@@ -1408,19 +1594,36 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           <button
                             type="button"
                             onClick={() => void handleAddRemakePin()}
-                            className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-md bg-blue-500/12 px-2 py-0.5 font-medium text-[var(--studio-accent)] transition hover:bg-blue-500/20 cursor-pointer"
                           >
                             <IconPlus className="size-3.5" />
-                            添加定锚图
+                            定锚图
                           </button>
                         </div>
                       </div>
                       {shot.remakePins.map((pin) => (
                         <div
                           key={pin.id}
-                          className="flex items-center gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] p-1.5"
+                          className="group flex items-center gap-2.5 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] p-1.5"
                         >
-                          <div className="size-10 shrink-0 overflow-hidden rounded-md bg-[var(--studio-surface-2)]">
+                          <button
+                            type="button"
+                            title="点击放大查看定锚图"
+                            onClick={() =>
+                              openMediaLightbox(
+                                [
+                                  {
+                                    id: pin.id,
+                                    url: buildMediaUrl(pin.relPath),
+                                    kind: 'image',
+                                    title: `第 ${pin.frame} 帧定锚图`
+                                  }
+                                ],
+                                0
+                              )
+                            }
+                            className="relative size-11 shrink-0 overflow-hidden rounded-md border border-[var(--studio-border)] bg-[var(--studio-surface-2)] cursor-zoom-in"
+                          >
                             <StudioImage
                               src={buildThumbUrl(pin.relPath, null, 160)}
                               fallbackSrc={buildMediaUrl(pin.relPath)}
@@ -1430,9 +1633,9 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                               alt=""
                               className="size-full object-cover"
                             />
-                          </div>
+                          </button>
                           <div className="flex flex-1 items-center gap-1.5 text-xs">
-                            <span className="text-muted-foreground shrink-0">第</span>
+                            <span className="shrink-0 text-muted-foreground">第</span>
                             <Input
                               type="number"
                               min={0}
@@ -1446,9 +1649,9 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                                   )
                                 }))
                               }
-                              className="h-7.5 w-18 text-center tabular-nums"
+                              className="h-7.5 w-18 text-center font-mono tabular-nums"
                             />
-                            <span className="text-muted-foreground shrink-0">帧</span>
+                            <span className="shrink-0 text-muted-foreground">帧</span>
                           </div>
                           <Button
                             variant="ghost"
@@ -1464,17 +1667,412 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                 </div>
               )}
 
+              {/* 局部重绘蒙版与人脸精修（支持预览缩略图 + 直接重新编辑回显） */}
+              <div
+                className={cn(
+                  'flex flex-col gap-2.5 rounded-xl border p-3',
+                  shot.maskRelPath
+                    ? 'border-rose-500/35 bg-rose-500/8'
+                    : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40'
+                )}
+              >
+                <div className="flex items-center justify-between gap-2 text-[13px]">
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1.5 font-medium',
+                      shot.maskRelPath ? 'text-rose-600 dark:text-rose-300' : 'text-foreground'
+                    )}
+                  >
+                    <IconBrush className="size-4" />
+                    局部重绘蒙版
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenMaskFromInspector()}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium transition cursor-pointer',
+                        shot.maskRelPath
+                          ? 'bg-rose-500/15 text-rose-600 hover:bg-rose-500/25 dark:text-rose-200'
+                          : 'bg-blue-500/12 text-[var(--studio-accent)] hover:bg-blue-500/20'
+                      )}
+                    >
+                      <IconBrush className="size-3" />
+                      {shot.maskRelPath ? '编辑蒙版' : '绘制蒙版'}
+                    </button>
+                    {shot.maskRelPath && (
+                      <button
+                        type="button"
+                        title="清除蒙版"
+                        onClick={() => void handleClearMask()}
+                        className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-rose-500/15 hover:text-rose-500 cursor-pointer"
+                      >
+                        <IconX className="size-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {shot.maskRelPath && (
+                  <>
+                    <div className="flex items-center gap-3 rounded-lg border border-rose-500/25 bg-[var(--studio-surface)] p-2">
+                      <button
+                        type="button"
+                        title="点击放大查看黑白蒙版"
+                        onClick={() =>
+                          openMediaLightbox(
+                            [
+                              {
+                                id: `mask_${shot.id}`,
+                                url: buildMediaUrl(shot.maskRelPath!),
+                                kind: 'image',
+                                title: `${shot.title} · 局部重绘蒙版`,
+                                badge: `羽化 ${shot.maskFeather} · 外扩 ${shot.maskGrow} · 幅度 ${shot.maskDenoise.toFixed(2)}`
+                              }
+                            ],
+                            0
+                          )
+                        }
+                        className="group relative aspect-video w-20 shrink-0 overflow-hidden rounded-md border border-[var(--studio-border)] bg-black cursor-zoom-in"
+                      >
+                        <StudioImage
+                          src={buildMediaUrl(shot.maskRelPath)}
+                          compact
+                          draggable={false}
+                          alt="局部蒙版"
+                          className="size-full object-contain"
+                        />
+                        <span className="absolute inset-0 flex items-center justify-center bg-black/35 text-white opacity-0 transition group-hover:opacity-100">
+                          <IconEye className="size-4" />
+                        </span>
+                      </button>
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                        <span className="rounded bg-[var(--studio-surface-2)] px-1.5 py-0.5 tabular-nums">
+                          羽化 {shot.maskFeather}
+                        </span>
+                        <span className="rounded bg-[var(--studio-surface-2)] px-1.5 py-0.5 tabular-nums">
+                          外扩 {shot.maskGrow}
+                        </span>
+                        <span className="rounded bg-[var(--studio-surface-2)] px-1.5 py-0.5 tabular-nums">
+                          幅度 {shot.maskDenoise.toFixed(2)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-0.5 text-[13px]">
+                      <span className="text-foreground">人脸精修增强</span>
+                      <Switch
+                        checked={shot.facefix}
+                        onCheckedChange={(checked) => updateActiveShot((s) => ({ ...s, facefix: checked }))}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* ControlNet-Union v2 结构控制（深度 / 线稿 / 姿态图或视频，≤15s INT8/BF16） */}
+              {doctor?.inventory.hasControlnet && (
+                <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
+                  <div className="flex items-center justify-between gap-2 text-[13px]">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                      <IconSparkles className="size-4 text-[var(--studio-accent)]" />
+                      结构控制 (ControlNet)
+                    </span>
+                    {shot.controlRelPath && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setHistoryPicker({
+                              target: 'control',
+                              allowedTypes: ['image', 'video'],
+                              defaultType: 'all',
+                              multiple: false,
+                              maxSelect: 1,
+                              title: '从历史素材更换结构控制参考'
+                            })
+                          }
+                          className="rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition hover:bg-[var(--studio-surface)] hover:text-[var(--studio-accent)] cursor-pointer"
+                        >
+                          历史换
+                        </button>
+                        <button
+                          type="button"
+                          title="清除结构控制参考"
+                          onClick={() => void handleClearControl()}
+                          className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-rose-500/12 hover:text-rose-500 cursor-pointer"
+                        >
+                          <IconX className="size-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {shot.controlRelPath ? (
+                    (() => {
+                      const isCtrlVideo = /\.(mp4|mov|webm|mkv|avi)$/i.test(shot.controlRelPath)
+                      const ctrlUrl = buildMediaUrl(shot.controlRelPath)
+                      const ctrlName = shot.controlRelPath.split('/').pop() || '控制素材'
+                      const cStart = shot.controlStart ?? 0
+                      const cEnd = shot.controlEnd ?? 1
+                      return (
+                        <>
+                          <div className="group flex items-center gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-2">
+                            <button
+                              type="button"
+                              title="点击放大预览控制素材"
+                              onClick={() =>
+                                openMediaLightbox(
+                                  [
+                                    {
+                                      id: `ctrl_${shot.id}`,
+                                      url: ctrlUrl,
+                                      kind: isCtrlVideo ? 'video' : 'image',
+                                      title: ctrlName,
+                                      badge: isCtrlVideo ? 'ControlNet 视频' : 'ControlNet 图片'
+                                    }
+                                  ],
+                                  0
+                                )
+                              }
+                              className="relative aspect-video w-22 shrink-0 overflow-hidden rounded-lg border border-[var(--studio-border)] bg-black cursor-pointer"
+                            >
+                              {isCtrlVideo ? (
+                                <video
+                                  src={ctrlUrl}
+                                  muted
+                                  playsInline
+                                  preload="metadata"
+                                  className="size-full object-cover"
+                                />
+                              ) : (
+                                <StudioImage
+                                  src={buildThumbUrl(shot.controlRelPath, null, 240)}
+                                  fallbackSrc={ctrlUrl}
+                                  compact
+                                  draggable={false}
+                                  alt={ctrlName}
+                                  className="size-full object-cover"
+                                />
+                              )}
+                              <span className="absolute inset-0 flex items-center justify-center bg-black/35 text-white opacity-0 transition group-hover:opacity-100">
+                                <IconEye className="size-4" />
+                              </span>
+                            </button>
+
+                            <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                              <div className="flex items-center gap-1.5">
+                                <Badge variant="secondary" className="px-1.5 py-0 text-[10.5px]">
+                                  {isCtrlVideo ? '控制视频' : '控制图'}
+                                </Badge>
+                                <span className="truncate text-xs font-medium text-foreground" title={ctrlName}>
+                                  {ctrlName}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const files = await telaApi.pickMediaFiles('image', false)
+                                    if (!files[0]) return
+                                    try {
+                                      const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
+                                      updateActiveShot((s) => ({
+                                        ...s,
+                                        controlRelPath: res.media.relPath,
+                                        controlStrength: s.controlStrength ?? 0.85
+                                      }))
+                                    } catch (err) {
+                                      pushToast('error', String(err))
+                                    }
+                                  }}
+                                  className="rounded-md border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/70 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition hover:text-foreground cursor-pointer"
+                                >
+                                  换图
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const files = await telaApi.pickMediaFiles('video', false)
+                                    if (!files[0]) return
+                                    try {
+                                      const res = await telaApi.importProjectMedia(project.id, files[0], 'video')
+                                      updateActiveShot((s) => ({
+                                        ...s,
+                                        controlRelPath: res.media.relPath,
+                                        controlStrength: s.controlStrength ?? 0.85
+                                      }))
+                                    } catch (err) {
+                                      pushToast('error', String(err))
+                                    }
+                                  }}
+                                  className="rounded-md border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/70 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition hover:text-foreground cursor-pointer"
+                                >
+                                  换视频
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col gap-1">
+                            <div className="flex justify-between text-xs text-muted-foreground">
+                              <span>控制强度</span>
+                              <span className="font-mono font-semibold tabular-nums text-foreground">
+                                {(shot.controlStrength ?? 0.85).toFixed(2)}
+                              </span>
+                            </div>
+                            <Slider
+                              min={0.1}
+                              max={1.5}
+                              step={0.05}
+                              value={[shot.controlStrength ?? 0.85]}
+                              onValueChange={([v]) => updateActiveShot((s) => ({ ...s, controlStrength: v }))}
+                            />
+                          </div>
+
+                          <div className="flex flex-col gap-1.5 pt-0.5">
+                            <div className="flex items-center justify-between text-[11.5px] text-muted-foreground">
+                              <span>生效区间</span>
+                              <span className="font-mono tabular-nums text-foreground">
+                                {Math.round(cStart * 100)}% – {Math.round(cEnd * 100)}%
+                              </span>
+                            </div>
+                            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-[var(--studio-surface)]">
+                              <div
+                                style={{
+                                  left: `${cStart * 100}%`,
+                                  width: `${Math.max(4, (cEnd - cStart) * 100)}%`
+                                }}
+                                className="absolute inset-y-0 rounded-full bg-[var(--studio-accent)]"
+                              />
+                            </div>
+                            <div className="grid grid-cols-2 gap-2.5 pt-0.5">
+                              <div className="flex flex-col gap-1">
+                                <div className="flex justify-between text-[11px] text-muted-foreground">
+                                  <span>起点</span>
+                                  <span className="font-mono tabular-nums text-foreground">
+                                    {cStart.toFixed(2)}
+                                  </span>
+                                </div>
+                                <Slider
+                                  min={0}
+                                  max={0.95}
+                                  step={0.05}
+                                  value={[cStart]}
+                                  onValueChange={([v]) =>
+                                    updateActiveShot((s) => ({
+                                      ...s,
+                                      controlStart: v,
+                                      controlEnd: Math.max(v, s.controlEnd ?? 1)
+                                    }))
+                                  }
+                                />
+                              </div>
+                              <div className="flex flex-col gap-1">
+                                <div className="flex justify-between text-[11px] text-muted-foreground">
+                                  <span>终点</span>
+                                  <span className="font-mono tabular-nums text-foreground">
+                                    {cEnd.toFixed(2)}
+                                  </span>
+                                </div>
+                                <Slider
+                                  min={0.05}
+                                  max={1}
+                                  step={0.05}
+                                  value={[cEnd]}
+                                  onValueChange={([v]) =>
+                                    updateActiveShot((s) => ({
+                                      ...s,
+                                      controlEnd: Math.max(s.controlStart ?? 0, v)
+                                    }))
+                                  }
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        </>
+                      )
+                    })()
+                  ) : (
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const files = await telaApi.pickMediaFiles('image', false)
+                          if (!files[0]) return
+                          try {
+                            const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
+                            updateActiveShot((s) => ({
+                              ...s,
+                              controlRelPath: res.media.relPath,
+                              controlStrength: s.controlStrength ?? 0.85
+                            }))
+                          } catch (err) {
+                            pushToast('error', String(err))
+                          }
+                        }}
+                        className="flex flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/60 py-2.5 text-xs font-medium text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-[var(--studio-accent)] cursor-pointer"
+                      >
+                        <IconPhoto className="size-4" />
+                        <span>控制图</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const files = await telaApi.pickMediaFiles('video', false)
+                          if (!files[0]) return
+                          try {
+                            const res = await telaApi.importProjectMedia(project.id, files[0], 'video')
+                            updateActiveShot((s) => ({
+                              ...s,
+                              controlRelPath: res.media.relPath,
+                              controlStrength: s.controlStrength ?? 0.85
+                            }))
+                          } catch (err) {
+                            pushToast('error', String(err))
+                          }
+                        }}
+                        className="flex flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/60 py-2.5 text-xs font-medium text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-[var(--studio-accent)] cursor-pointer"
+                      >
+                        <IconVideo className="size-4" />
+                        <span>控制视频</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setHistoryPicker({
+                            target: 'control',
+                            allowedTypes: ['image', 'video'],
+                            defaultType: 'all',
+                            multiple: false,
+                            maxSelect: 1,
+                            title: '从历史素材选择结构控制参考'
+                          })
+                        }
+                        className="flex flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/60 py-2.5 text-xs font-medium text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-[var(--studio-accent)] cursor-pointer"
+                      >
+                        <IconHistory className="size-4" />
+                        <span>历史选</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* 角色固定卡与强度（严格限定 0.1~1.0） */}
               {refmods.length > 0 && (
-                <div className="flex flex-col gap-2">
-                  <span className="text-[13px] text-muted-foreground">角色固定卡</span>
+                <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
+                  <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+                    <IconUserCheck className="size-4 text-[var(--studio-accent)]" />
+                    角色固定卡
+                  </span>
                   <Select
                     value={shot.refmodId || '__none__'}
                     onValueChange={(v) =>
                       updateActiveShot((s) => ({ ...s, refmodId: v === '__none__' ? null : v }))
                     }
                   >
-                    <SelectTrigger>
+                    <SelectTrigger className="bg-[var(--studio-surface)]">
                       <SelectValue placeholder="不使用" />
                     </SelectTrigger>
                     <SelectContent>
@@ -1502,10 +2100,10 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                   </Select>
 
                   {shot.refmodId && (
-                    <div className="flex flex-col gap-1 px-1">
+                    <div className="flex flex-col gap-1 pt-0.5">
                       <div className="flex justify-between text-xs text-muted-foreground">
                         <span>角色卡约束强度</span>
-                        <span className="font-mono tabular-nums text-foreground">
+                        <span className="font-mono font-semibold tabular-nums text-foreground">
                           {Math.min(1, shot.refmodStrength).toFixed(2)}
                         </span>
                       </div>
@@ -1521,177 +2119,10 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                 </div>
               )}
 
-              {/* 局部蒙版与人脸精修 */}
-              {shot.maskRelPath && (
-                <div className="flex flex-col gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/8 p-3">
-                  <div className="flex items-center justify-between text-[13px]">
-                    <span className="font-semibold text-rose-600 dark:text-rose-300">已启用局部重绘蒙版</span>
-                    <button
-                      type="button"
-                      onClick={handleClearMask}
-                      className="text-muted-foreground hover:text-foreground cursor-pointer"
-                    >
-                      清除
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between text-[13px]">
-                    <span className="text-foreground">人脸精修增强</span>
-                    <Switch
-                      checked={shot.facefix}
-                      onCheckedChange={(checked) => updateActiveShot((s) => ({ ...s, facefix: checked }))}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* ControlNet-Union v2 结构控制（深度 / 线稿 / 姿态图或视频，≤15s INT8/BF16） */}
-              {doctor?.inventory.hasControlnet && (
-                <div className="flex flex-col gap-2.5 rounded-xl bg-[var(--studio-surface-2)]/55 px-3.5 py-3">
-                  <div className="flex items-center justify-between text-[13px]">
-                    <span className="font-medium text-foreground">结构控制 (ControlNet)</span>
-                    <div className="flex items-center gap-2">
-                      {shot.controlRelPath ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleClearControl()}
-                          className="text-xs text-muted-foreground hover:text-rose-500 cursor-pointer"
-                        >
-                          清除
-                        </button>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setHistoryPicker({
-                                target: 'control',
-                                allowedTypes: ['image', 'video'],
-                                defaultType: 'all',
-                                multiple: false,
-                                maxSelect: 1,
-                                title: '从历史素材选择结构控制参考'
-                              })
-                            }
-                            className="text-xs font-medium text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
-                          >
-                            历史选
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const files = await telaApi.pickMediaFiles('image', false)
-                              if (!files[0]) return
-                              try {
-                                const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
-                                updateActiveShot((s) => ({
-                                  ...s,
-                                  controlRelPath: res.media.relPath,
-                                  controlStrength: s.controlStrength ?? 0.85
-                                }))
-                              } catch (err) {
-                                pushToast('error', String(err))
-                              }
-                            }}
-                            className="text-xs font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
-                          >
-                            选控制图
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const files = await telaApi.pickMediaFiles('video', false)
-                              if (!files[0]) return
-                              try {
-                                const res = await telaApi.importProjectMedia(project.id, files[0], 'video')
-                                updateActiveShot((s) => ({
-                                  ...s,
-                                  controlRelPath: res.media.relPath,
-                                  controlStrength: s.controlStrength ?? 0.85
-                                }))
-                              } catch (err) {
-                                pushToast('error', String(err))
-                              }
-                            }}
-                            className="text-xs font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
-                          >
-                            选控制视频
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  {shot.controlRelPath && (
-                    <>
-                      <div className="truncate rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
-                        {shot.controlRelPath.split('/').pop()}
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <div className="flex justify-between text-xs text-muted-foreground">
-                          <span>控制强度</span>
-                          <span className="font-mono tabular-nums text-foreground">
-                            {(shot.controlStrength ?? 0.85).toFixed(2)}
-                          </span>
-                        </div>
-                        <Slider
-                          min={0.1}
-                          max={1.5}
-                          step={0.05}
-                          value={[shot.controlStrength ?? 0.85]}
-                          onValueChange={([v]) => updateActiveShot((s) => ({ ...s, controlStrength: v }))}
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <div className="flex flex-col gap-1">
-                          <div className="flex justify-between text-xs text-muted-foreground">
-                            <span>生效起点</span>
-                            <span className="font-mono tabular-nums text-foreground">
-                              {(shot.controlStart ?? 0).toFixed(2)}
-                            </span>
-                          </div>
-                          <Slider
-                            min={0}
-                            max={0.95}
-                            step={0.05}
-                            value={[shot.controlStart ?? 0]}
-                            onValueChange={([v]) =>
-                              updateActiveShot((s) => ({
-                                ...s,
-                                controlStart: v,
-                                controlEnd: Math.max(v, s.controlEnd ?? 1)
-                              }))
-                            }
-                          />
-                        </div>
-                        <div className="flex flex-col gap-1">
-                          <div className="flex justify-between text-xs text-muted-foreground">
-                            <span>生效终点</span>
-                            <span className="font-mono tabular-nums text-foreground">
-                              {(shot.controlEnd ?? 1).toFixed(2)}
-                            </span>
-                          </div>
-                          <Slider
-                            min={0.05}
-                            max={1}
-                            step={0.05}
-                            value={[shot.controlEnd ?? 1]}
-                            onValueChange={([v]) =>
-                              updateActiveShot((s) => ({
-                                ...s,
-                                controlEnd: Math.max(s.controlStart ?? 0, v)
-                              }))
-                            }
-                          />
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-
               {/* 参考图编码尺寸（仅参考主体/参考改视频模式显示） */}
               {(shot.mode === 'r2v' || shot.mode === 'rv2v') && (
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-[13px] text-muted-foreground">参考图编码尺寸</span>
+                <div className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
+                  <span className="text-[13px] font-medium text-foreground">参考图编码尺寸</span>
                   <Select
                     value={shot.refImageSize || 'match'}
                     onValueChange={(v) =>
@@ -1701,7 +2132,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                       }))
                     }
                   >
-                    <SelectTrigger>
+                    <SelectTrigger className="bg-[var(--studio-surface)]">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -1730,10 +2161,10 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                 })
                 if (styleLoras.length === 0) return null
                 return (
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between text-[13px] text-muted-foreground">
-                    <span className="inline-flex items-center gap-1.5">
-                      <IconLayersSubtract className="size-4" />
+                <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
+                  <div className="flex items-center justify-between text-[13px]">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                      <IconLayersSubtract className="size-4 text-[var(--studio-accent)]" />
                       本镜风格 LoRA ({shot.loras.length})
                     </span>
                     <button
@@ -1747,7 +2178,7 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           ]
                         }))
                       }
-                      className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-full bg-blue-500/12 px-2.5 py-0.5 text-xs font-medium text-[var(--studio-accent)] transition hover:bg-blue-500/20 cursor-pointer"
                     >
                       <IconPlus className="size-3.5" />
                       添加
@@ -1757,58 +2188,65 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                   {shot.loras.map((lora, idx) => (
                     <div
                       key={idx}
-                      className="flex items-center gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 p-2"
+                      className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-2.5"
                     >
-                      <Select
-                        value={lora.name}
-                        onValueChange={(v) =>
-                          updateActiveShot((s) => ({
-                            ...s,
-                            loras: s.loras.map((x, i) => (i === idx ? { ...x, name: v } : x))
-                          }))
-                        }
-                      >
-                        <SelectTrigger className="h-8.5 flex-1 text-[13px]">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectGroup>
-                            {styleLoras.map((name) => (
-                              <SelectItem key={name} value={name}>
-                                {name}
-                              </SelectItem>
-                            ))}
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
-                      <Input
-                        type="number"
-                        step={0.1}
-                        min={-2}
-                        max={2}
-                        value={lora.strength}
-                        onChange={(e) =>
-                          updateActiveShot((s) => ({
-                            ...s,
-                            loras: s.loras.map((x, i) =>
-                              i === idx ? { ...x, strength: Number(e.target.value) } : x
-                            )
-                          }))
-                        }
-                        className="h-8.5 w-16 text-center tabular-nums"
-                      />
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        onClick={() =>
-                          updateActiveShot((s) => ({
-                            ...s,
-                            loras: s.loras.filter((_, i) => i !== idx)
-                          }))
-                        }
-                      >
-                        <IconTrash className="text-muted-foreground hover:text-rose-500" />
-                      </Button>
+                      <div className="flex items-center gap-1.5">
+                        <Select
+                          value={lora.name}
+                          onValueChange={(v) =>
+                            updateActiveShot((s) => ({
+                              ...s,
+                              loras: s.loras.map((x, i) => (i === idx ? { ...x, name: v } : x))
+                            }))
+                          }
+                        >
+                          <SelectTrigger className="h-8 flex-1 text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectGroup>
+                              {styleLoras.map((name) => (
+                                <SelectItem key={name} value={name}>
+                                  {name}
+                                </SelectItem>
+                              ))}
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          onClick={() =>
+                            updateActiveShot((s) => ({
+                              ...s,
+                              loras: s.loras.filter((_, i) => i !== idx)
+                            }))
+                          }
+                        >
+                          <IconTrash className="size-3.5 text-muted-foreground hover:text-rose-500" />
+                        </Button>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-[11px] text-muted-foreground shrink-0">权重</span>
+                        <Slider
+                          min={-2}
+                          max={2}
+                          step={0.05}
+                          value={[lora.strength]}
+                          onValueChange={([v]) =>
+                            updateActiveShot((s) => ({
+                              ...s,
+                              loras: s.loras.map((x, i) =>
+                                i === idx ? { ...x, strength: Number(v.toFixed(2)) } : x
+                              )
+                            }))
+                          }
+                          className="flex-1"
+                        />
+                        <span className="w-10 text-right font-mono text-xs font-semibold tabular-nums text-foreground">
+                          {lora.strength.toFixed(2)}
+                        </span>
+                      </div>
                     </div>
                   ))}
                 </div>

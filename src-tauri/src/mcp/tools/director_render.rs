@@ -216,18 +216,32 @@ pub(super) async fn tool_director_upscale_take(ctx: &McpContext, args: &Value) -
 pub(super) async fn tool_director_export_movie(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
     let project_id = req_str(args, "projectId")?;
     let scale_mode = opt_str(args, "scaleMode");
+    let upscaler = opt_str(args, "upscaler");
     let mute_audio = args
         .get("muteAudio")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let out_path = opt_str(args, "outPath");
 
+    let cfg = ctx.config.read().await.clone();
+    let upscale_env = ctx
+        .media_server
+        .as_ref()
+        .map(|ms| crate::project::export::ExportUpscaleEnv {
+            media_server: ms,
+            supervisor: &ctx.supervisor,
+            controller: &ctx.render_ctrl,
+            cfg: &cfg,
+        });
+
     let res = crate::project::export::export_project_movie(
         ctx.app.as_ref(),
         &ctx.paths,
+        upscale_env,
         &project_id,
         out_path,
         scale_mode,
+        upscaler,
         mute_audio,
         "mcp",
     )
@@ -241,6 +255,7 @@ pub(super) async fn tool_director_export_movie(ctx: &McpContext, args: &Value) -
         "height": res.height,
         "clipCount": res.clip_count,
         "mixedAudioClipCount": res.mixed_audio_clip_count,
+        "upscaler": res.upscaler,
     })))
 }
 

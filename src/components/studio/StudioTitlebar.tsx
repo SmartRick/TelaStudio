@@ -44,6 +44,7 @@ import {
   ASPECT_RATIO_OPTIONS,
   computeCanvasDimensions,
   detectMatchingPreset,
+  getActiveShotTake,
   QUALITY_PRESETS
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
@@ -71,11 +72,14 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
   const updateProject = useStudioStore((s) => s.updateProject)
   const duplicateProject = useStudioStore((s) => s.duplicateProject)
   const runBatch = useStudioStore((s) => s.runBatch)
+  const upscaleBatch = useStudioStore((s) => s.upscaleBatch)
   const cancelRender = useStudioStore((s) => s.cancelRender)
   const pushToast = useStudioStore((s) => s.pushToast)
 
   const [canvasOpen, setCanvasOpen] = useState(false)
   const [presetOpen, setPresetOpen] = useState(false)
+  const [batchUpscaleOpen, setBatchUpscaleOpen] = useState(false)
+  const [batchUpscaler, setBatchUpscaler] = useState<string>('relayvsr')
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
@@ -96,6 +100,42 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
   const unrenderedIds = project.shots.filter((s) => s.takes.length === 0).map((s) => s.id)
   const selectedIds = project.shots.filter((s) => s.selectedForRun).map((s) => s.id)
   const defaultBatchTargets = selectedIds.length > 0 ? selectedIds : project.shots.map((s) => s.id)
+
+  const inv = doctor?.inventory
+  const availableUpscalers: Array<{ key: string; label: string; tag: string }> = [
+    ...(inv?.hasRelayvsr ? [{ key: 'relayvsr', label: 'RelayVSR 极速', tag: '2x' }] : []),
+    ...(inv?.hasRelayvsrX4 ? [{ key: 'relayvsr-x4', label: 'RelayVSR 极速', tag: '4x' }] : []),
+    ...(inv?.hasSeedvr23b || inv?.hasSeedvr2 ? [{ key: 'seedvr2', label: 'SeedVR2 3B 质感', tag: '2x' }] : []),
+    ...(inv?.hasSeedvr27b ? [{ key: 'seedvr2-7b', label: 'SeedVR2 7B Sharp', tag: '2x' }] : [])
+  ]
+  const effectiveBatchUpscaler = availableUpscalers.some((u) => u.key === batchUpscaler)
+    ? batchUpscaler
+    : availableUpscalers[0]?.key || 'relayvsr'
+
+  const allRenderedItems = project.shots
+    .map((s) => {
+      const t = getActiveShotTake(s)
+      return t ? { shotId: s.id, takeId: t.id, take: t, selected: s.selectedForRun } : null
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+  const unupscaledItems = allRenderedItems.filter(
+    (x) => x.take.compareKind !== 'upscale' && !x.take.preset?.startsWith('upscale:')
+  )
+  const selectedRenderedItems = allRenderedItems.filter((x) => x.selected)
+
+  const handleBatchUpscale = async (items: Array<{ shotId: string; takeId: string }>) => {
+    if (!items.length) {
+      pushToast('info', '没有可超清放大的已出片分镜')
+      return
+    }
+    setBatchUpscaleOpen(false)
+    setBatchSubmitting(true)
+    try {
+      await upscaleBatch(items, effectiveBatchUpscaler)
+    } finally {
+      setBatchSubmitting(false)
+    }
+  }
 
   const dims = computeCanvasDimensions(
     project.canvas.aspectRatio,
@@ -565,9 +605,101 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
       {/* 右侧弹性拖拽区 */}
       <div data-tauri-drag-region className="h-full flex-1 min-w-3" />
 
-      {/* 右侧：GPU/VRAM 仪表 + 导出 + 批量生成主按钮 + 窗口按钮 */}
+      {/* 右侧：GPU/VRAM 仪表 + 批量超清 + 导出 + 批量生成主按钮 + 窗口按钮 */}
       <div className="flex items-center gap-2 shrink-0">
         <VramGaugePill />
+
+        {availableUpscalers.length > 0 && (
+          <Popover open={batchUpscaleOpen} onOpenChange={setBatchUpscaleOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                disabled={!hasRenderedShots || isBusy}
+                title="批量对多个分镜执行超清放大"
+                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--studio-border)] bg-[var(--studio-surface-2)] px-3.5 text-[13px] font-semibold text-foreground transition-colors hover:bg-[var(--studio-surface-3)] disabled:opacity-40 cursor-pointer"
+              >
+                <Sparkles className="size-4 text-[var(--studio-accent)]" />
+                <span className="hidden lg:inline">批量超清</span>
+                <ChevronDown className="size-3.5 opacity-60" />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-72 p-3 flex flex-col gap-3">
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs font-semibold text-muted-foreground">选择放大算法</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {availableUpscalers.map((u) => {
+                    const active = effectiveBatchUpscaler === u.key
+                    return (
+                      <button
+                        key={u.key}
+                        type="button"
+                        onClick={() => setBatchUpscaler(u.key)}
+                        className={cn(
+                          'flex items-center justify-between gap-1 rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium transition cursor-pointer',
+                          active
+                            ? 'border-[var(--studio-accent)] bg-blue-500/10 text-foreground font-semibold'
+                            : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)]/60 text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        <span className="truncate">{u.label}</span>
+                        <span className="shrink-0 font-mono text-[10.5px] opacity-80">{u.tag}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <Separator />
+
+              <div className="flex flex-col gap-1.5">
+                <Button
+                  size="sm"
+                  variant="default"
+                  disabled={unupscaledItems.length === 0}
+                  onClick={() =>
+                    void handleBatchUpscale(
+                      unupscaledItems.map(({ shotId, takeId }) => ({ shotId, takeId }))
+                    )
+                  }
+                  className="w-full justify-between"
+                >
+                  <span>仅超清未放大分镜</span>
+                  <span className="font-mono text-xs opacity-85">{unupscaledItems.length} 镜</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={selectedRenderedItems.length === 0}
+                  onClick={() =>
+                    void handleBatchUpscale(
+                      selectedRenderedItems.map(({ shotId, takeId }) => ({ shotId, takeId }))
+                    )
+                  }
+                  className="w-full justify-between"
+                >
+                  <span>超清已勾选已出片分镜</span>
+                  <span className="font-mono text-xs opacity-80">
+                    {selectedRenderedItems.length} 镜
+                  </span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={allRenderedItems.length === 0}
+                  onClick={() =>
+                    void handleBatchUpscale(
+                      allRenderedItems.map(({ shotId, takeId }) => ({ shotId, takeId }))
+                    )
+                  }
+                  className="w-full justify-between"
+                >
+                  <span>全部已出片分镜重新超清</span>
+                  <span className="font-mono text-xs opacity-75">{allRenderedItems.length} 镜</span>
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+        )}
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>

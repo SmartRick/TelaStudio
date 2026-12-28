@@ -304,13 +304,22 @@ pub async fn export_project_movie(
     out_path: Option<String>,
     scale_mode: Option<String>,
     mute_audio: Option<bool>,
+    upscaler: Option<String>,
 ) -> AppResult<String> {
+    let cfg = state.config.read().await.clone();
     let res = crate::project::export::export_project_movie(
         Some(&state.events),
         &state.paths,
+        Some(crate::project::export::ExportUpscaleEnv {
+            media_server: &state.media_server,
+            supervisor: &state.supervisor,
+            controller: &state.render_ctrl,
+            cfg: &cfg,
+        }),
         &project_id,
         out_path,
         scale_mode,
+        upscaler,
         mute_audio.unwrap_or(false),
         "director_export",
     )

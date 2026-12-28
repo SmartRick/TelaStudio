@@ -49,6 +49,8 @@ pub fn make_default_shot(index: usize, mode: &str, prompt: &str) -> DirectorShot
         mode: mode.to_string(),
         prompt: prompt.to_string(),
         duration_sec: 5.0,
+        trim_start_sec: 0.0,
+        trim_end_sec: 0.0,
         seed: None,
         start_frame: None,
         end_frame: None,
@@ -450,6 +452,16 @@ pub fn register_take(
         .find(|s| s.id == shot_id)
         .ok_or_else(|| AppError::msg("找不到目标分镜"))?;
     let tid = take.id.clone();
+    let is_upscale = take.compare_kind.as_deref() == Some("upscale")
+        || take
+            .preset
+            .as_deref()
+            .map(|p| p.starts_with("upscale:"))
+            .unwrap_or(false);
+    if !is_upscale {
+        shot.trim_start_sec = 0.0;
+        shot.trim_end_sec = 0.0;
+    }
     shot.takes.insert(0, take);
     shot.active_take_id = Some(tid);
     save_project(paths, proj)
@@ -462,20 +474,51 @@ pub fn delete_take(
     take_id: &str,
 ) -> AppResult<DirectorProject> {
     let mut proj = get_project(paths, project_id)?;
-    let shot = proj
-        .shots
-        .iter_mut()
-        .find(|s| s.id == shot_id)
-        .ok_or_else(|| AppError::msg("找不到目标分镜"))?;
+    let removed = {
+        let shot = proj
+            .shots
+            .iter_mut()
+            .find(|s| s.id == shot_id)
+            .ok_or_else(|| AppError::msg("找不到目标分镜"))?;
 
-    if let Some(pos) = shot.takes.iter().position(|t| t.id == take_id) {
-        let removed = shot.takes.remove(pos);
-        remove_project_rel_file(paths, project_id, &removed.rel_path);
-        if let Some(th) = removed.thumb_rel_path {
-            remove_project_rel_file(paths, project_id, &th);
+        if let Some(pos) = shot.takes.iter().position(|t| t.id == take_id) {
+            let r = shot.takes.remove(pos);
+            if shot.active_take_id.as_deref() == Some(take_id) {
+                shot.active_take_id = shot.takes.first().map(|t| t.id.clone());
+            }
+            Some(r)
+        } else {
+            None
         }
-        if shot.active_take_id.as_deref() == Some(take_id) {
-            shot.active_take_id = shot.takes.first().map(|t| t.id.clone());
+    };
+
+    if let Some(removed) = removed {
+        let norm_rel = removed.rel_path.trim().replace('\\', "/");
+        let rel_still_used = proj.shots.iter().any(|s| {
+            s.takes.iter().any(|t| {
+                t.rel_path.trim().replace('\\', "/") == norm_rel
+                    || t.source_rel_path
+                        .as_deref()
+                        .map(|p| p.trim().replace('\\', "/") == norm_rel)
+                        .unwrap_or(false)
+            })
+        });
+        if !rel_still_used {
+            remove_project_rel_file(paths, project_id, &removed.rel_path);
+        }
+        if let Some(th) = removed.thumb_rel_path {
+            let norm_th = th.trim().replace('\\', "/");
+            let th_still_used = proj.shots.iter().any(|s| {
+                s.takes.iter().any(|t| {
+                    t.thumb_rel_path
+                        .as_deref()
+                        .map(|p| p.trim().replace('\\', "/") == norm_th)
+                        .unwrap_or(false)
+                })
+            });
+            if !th_still_used {
+                remove_project_rel_file(paths, project_id, &th);
+            }
         }
         // 仅当 source_rel_path 是为该 Take 单独保存的源片裁切拷贝（takes/src_*.mp4）且不再被其他地方引用时删盘
         if let Some(src_rel) = removed.source_rel_path {

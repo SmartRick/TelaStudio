@@ -204,6 +204,12 @@ pub(super) fn apply_shot_patch(shot: &mut DirectorShot, patch: &Value, shared: &
     if let Some(se) = patch.get("sourceEndSec") {
         shot.source_end_sec = se.as_f64().map(|v| v.max(0.0));
     }
+    if let Some(ts) = patch.get("trimStartSec").and_then(|v| v.as_f64()) {
+        shot.trim_start_sec = ts.max(0.0);
+    }
+    if let Some(te) = patch.get("trimEndSec").and_then(|v| v.as_f64()) {
+        shot.trim_end_sec = te.max(0.0);
+    }
     if let Some(dm) = patch.get("dubMode").and_then(|v| v.as_bool()) {
         shot.dub_mode = dm;
         if dm {

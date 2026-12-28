@@ -45,6 +45,17 @@ export interface MentionPromptEditorProps {
 
 const HOVER_CARD_WIDTH = 224
 const HOVER_CARD_EST_HEIGHT = 220
+const MAX_EDITOR_HISTORY = 150
+
+interface EditorHistoryEntry {
+  value: string
+  caret: number
+}
+
+function countMentionTags(text: string): number {
+  const matches = text.match(/<(Picture|Video|Audio)\s+\d+\s*>/gi)
+  return matches ? matches.length : 0
+}
 
 const ICON_SVG: Record<SharedAssetKind, string> = {
   image:
@@ -275,6 +286,12 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
     const lastCompEndTsRef = useRef(0)
     const pendingExternalValueRef = useRef<string | null>(null)
     const chipPointerDownRef = useRef<{ chip: HTMLSpanElement; x: number; y: number } | null>(null)
+    const undoStackRef = useRef<EditorHistoryEntry[]>([
+      { value: value || '', caret: (value || '').length }
+    ])
+    const redoStackRef = useRef<EditorHistoryEntry[]>([])
+    const lastHistoryKindRef = useRef<'init' | 'typing' | 'structural'>('init')
+    const lastHistoryTsRef = useRef<number>(0)
 
     const computedMinHeight =
       minHeightProp ?? (compact ? Math.max(76, rows * 22 + 16) : Math.max(116, rows * 26 + 24))
@@ -511,6 +528,9 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         return
       }
       lastEmittedRef.current = normalized
+      undoStackRef.current = [{ value: normalized, caret: normalized.length }]
+      redoStackRef.current = []
+      lastHistoryKindRef.current = 'init'
       const hadFocus = Boolean(el && document.activeElement === el)
       const prevCaret = hadFocus && el ? getLogicalCaretOffset(el) : null
       rebuildDomFromValue(normalized)
@@ -624,21 +644,101 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       }
     }, [clearHoverPreview])
 
-    const emitChange = useCallback(() => {
-      const el = editorRef.current
-      if (!el) return
-      const hasText = Boolean((el.textContent || '').replace(/\u200B/g, '').length)
-      const hasChip = Boolean(el.querySelector('span[data-mention-tag]'))
-      const realBrs = Array.from(el.querySelectorAll('br')).filter((br) => br.getAttribute('data-sentinel') !== '1')
-      const hasContent = hasText || hasChip || realBrs.length >= 2
+    const recordHistory = useCallback((nextVal: string, nextCaret: number, structural: boolean) => {
+      const stack = undoStackRef.current
+      const top = stack[stack.length - 1]
+      const now = Date.now()
 
-      let next = serializeNode(el, true)
-      if (next === '\n' && !hasContent) next = ''
-      if (next !== lastEmittedRef.current) {
-        lastEmittedRef.current = next
-        onChange(next)
+      if (top && top.value === nextVal) {
+        top.caret = nextCaret
+        return
       }
-    }, [onChange])
+
+      redoStackRef.current = []
+
+      const tagCountChanged = !top || countMentionTags(top.value) !== countMentionTags(nextVal)
+      const isStructural = structural || tagCountChanged
+      const canCoalesce =
+        !isStructural &&
+        lastHistoryKindRef.current === 'typing' &&
+        stack.length >= 2 &&
+        now - lastHistoryTsRef.current < 650 &&
+        top != null &&
+        Math.abs(nextVal.length - top.value.length) <= 4 &&
+        !nextVal.endsWith('\n') &&
+        !top.value.endsWith('\n')
+
+      if (canCoalesce && top) {
+        top.value = nextVal
+        top.caret = nextCaret
+      } else {
+        stack.push({ value: nextVal, caret: nextCaret })
+        if (stack.length > MAX_EDITOR_HISTORY) stack.shift()
+      }
+
+      lastHistoryKindRef.current = isStructural ? 'structural' : 'typing'
+      lastHistoryTsRef.current = now
+    }, [])
+
+    const applyHistoryEntry = useCallback(
+      (entry: EditorHistoryEntry) => {
+        const el = editorRef.current
+        if (!el) return
+        clearHoverPreview()
+        setMenuOpen(false)
+        triggerRef.current = null
+        lastEmittedRef.current = entry.value
+        rebuildDomFromValue(entry.value)
+        el.focus()
+        const restored = restoreLogicalCaretOffset(
+          el,
+          Math.max(0, Math.min(entry.caret, entry.value.length))
+        )
+        if (restored) savedRangeRef.current = restored.cloneRange()
+        syncSelectedChips()
+        lastHistoryKindRef.current = 'structural'
+        onChange(entry.value)
+      },
+      [clearHoverPreview, rebuildDomFromValue, syncSelectedChips, onChange]
+    )
+
+    const performUndo = useCallback(() => {
+      const stack = undoStackRef.current
+      if (stack.length <= 1) return
+      const current = stack.pop()!
+      redoStackRef.current.push(current)
+      const prev = stack[stack.length - 1]
+      applyHistoryEntry(prev)
+    }, [applyHistoryEntry])
+
+    const performRedo = useCallback(() => {
+      const redo = redoStackRef.current
+      if (redo.length === 0) return
+      const next = redo.pop()!
+      undoStackRef.current.push(next)
+      applyHistoryEntry(next)
+    }, [applyHistoryEntry])
+
+    const emitChange = useCallback(
+      (structural = false) => {
+        const el = editorRef.current
+        if (!el) return
+        const hasText = Boolean((el.textContent || '').replace(/\u200B/g, '').length)
+        const hasChip = Boolean(el.querySelector('span[data-mention-tag]'))
+        const realBrs = Array.from(el.querySelectorAll('br')).filter((br) => br.getAttribute('data-sentinel') !== '1')
+        const hasContent = hasText || hasChip || realBrs.length >= 2
+
+        let next = serializeNode(el, true)
+        if (next === '\n' && !hasContent) next = ''
+        const caret = getLogicalCaretOffset(el) ?? next.length
+        recordHistory(next, caret, structural)
+        if (next !== lastEmittedRef.current) {
+          lastEmittedRef.current = next
+          onChange(next)
+        }
+      },
+      [onChange, recordHistory]
+    )
 
     const saveSelection = () => {
       const el = editorRef.current
@@ -732,10 +832,31 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         const el = editorRef.current
         if (!el) return
         el.focus()
+        const hadTrigger = Boolean(triggerRef.current && el.contains(triggerRef.current.node))
         const range = getInsertRange()
         if (!range) return
 
         range.deleteContents()
+        // 若通过输入 @关键词 触发菜单并替换为芯片，将撤回基线对齐到输入 @ 前，避免 Ctrl+Z 残留半截 @
+        if (hadTrigger) {
+          const preClean = serializeNode(el, true)
+          let preCaret = preClean.length
+          try {
+            const prefix = document.createRange()
+            prefix.setStart(el, 0)
+            prefix.setEnd(range.startContainer, range.startOffset)
+            preCaret = serializeNode(prefix.cloneContents(), false).length
+          } catch {
+            // ignore
+          }
+          const stack = undoStackRef.current
+          if (stack.length >= 2 && stack[stack.length - 2].value === preClean) {
+            stack.pop()
+            stack[stack.length - 1].caret = preCaret
+          } else if (stack.length >= 1) {
+            stack[stack.length - 1] = { value: preClean, caret: preCaret }
+          }
+        }
         const chip = document.createElement('span')
         styleChip(chip, tag)
         range.insertNode(chip)
@@ -762,7 +883,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         ensureTrailingSentinelBr(el)
         setMenuOpen(false)
         setMenuFilter('')
-        emitChange()
+        emitChange(true)
 
         const found = findMentionForTag(tag).item
         if (found) onSelectMention?.(found)
@@ -797,7 +918,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         if (lastInserted) placeCaretAfterNode(lastInserted)
         ensureTrailingSentinelBr(el)
         setMenuOpen(false)
-        emitChange()
+        emitChange(true)
       },
       [checkTextTagsAllowed, onBlocked, insertTagAtCaret, buildFragmentFromText, emitChange]
     )
@@ -949,6 +1070,23 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         return
       }
 
+      // 统一接管 Ctrl/Cmd+Z 撤回与 Ctrl+Y / Ctrl+Shift+Z 重做（同时覆盖文本与 @ 引用块）
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lower = e.key.toLowerCase()
+        if (lower === 'z' && !e.shiftKey) {
+          e.preventDefault()
+          e.stopPropagation()
+          performUndo()
+          return
+        }
+        if (lower === 'y' || (lower === 'z' && e.shiftKey)) {
+          e.preventDefault()
+          e.stopPropagation()
+          performRedo()
+          return
+        }
+      }
+
       if (menuOpen) {
         if (e.key === 'ArrowDown') {
           e.preventDefault()
@@ -990,7 +1128,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         range.insertNode(br)
         ensureTrailingSentinelBr(el)
         placeCaretAfterNode(br)
-        emitChange()
+        emitChange(true)
         setMenuOpen(false)
         return
       }
@@ -1012,7 +1150,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
               sel.addRange(r)
               savedRangeRef.current = r.cloneRange()
               ensureTrailingSentinelBr(el)
-              emitChange()
+              emitChange(true)
               syncSelectedChips()
               setMenuOpen(false)
               return
@@ -1039,7 +1177,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             }
           }
           if (editorRef.current) ensureTrailingSentinelBr(editorRef.current)
-          emitChange()
+          emitChange(true)
           syncSelectedChips()
           setMenuOpen(false)
           return
@@ -1061,7 +1199,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
               sel.addRange(r)
               savedRangeRef.current = r.cloneRange()
               ensureTrailingSentinelBr(el)
-              emitChange()
+              emitChange(true)
               syncSelectedChips()
               setMenuOpen(false)
               return
@@ -1074,7 +1212,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
           if (adj.cleanNode) adj.cleanNode.data = adj.cleanNode.data.replace(/\u200B+$/, '')
           adj.chip.remove()
           if (editorRef.current) ensureTrailingSentinelBr(editorRef.current)
-          emitChange()
+          emitChange(true)
           syncSelectedChips()
           setMenuOpen(false)
           return
@@ -1205,7 +1343,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         }
       }
       ensureTrailingSentinelBr(el)
-      emitChange()
+      emitChange(true)
       checkAtTrigger()
     }
 
@@ -1221,7 +1359,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       if (isCut) {
         range.deleteContents()
         ensureTrailingSentinelBr(el)
-        emitChange()
+        emitChange(true)
         saveSelection()
         setMenuOpen(false)
       }
@@ -1406,6 +1544,16 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
                   ? { height: `${editorHeight}px` }
                   : { minHeight: computedMinHeight }
             }
+            onBeforeInput={(e) => {
+              const inputType = (e.nativeEvent as InputEvent).inputType
+              if (inputType === 'historyUndo') {
+                e.preventDefault()
+                performUndo()
+              } else if (inputType === 'historyRedo') {
+                e.preventDefault()
+                performRedo()
+              }
+            }}
             onInput={(e) => {
               clearHoverPreview()
               if (isComposingRef.current || (e.nativeEvent as InputEvent).isComposing) {

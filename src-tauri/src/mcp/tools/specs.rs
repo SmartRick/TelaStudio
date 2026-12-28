@@ -635,7 +635,8 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 "required": ["projectId"],
                 "properties": {
                     "projectId": { "type": "string" },
-                    "scaleMode": { "type": "string", "enum": ["native", "canvas", "1080p", "2x"], "description": "输出分辨率档位，默认 native" },
+                    "scaleMode": { "type": "string", "enum": ["native", "canvas", "1080p", "2x", "upscale"], "description": "输出分辨率档位，默认 native" },
+                    "upscaler": { "type": "string", "enum": ["none", "relayvsr", "relayvsr-x4", "seedvr2", "seedvr2-7b"], "description": "可选：导出后调用 AI 超清放大算法（如 relayvsr / relayvsr-x4 / seedvr2 / seedvr2-7b）" },
                     "muteAudio": { "type": "boolean", "description": "是否导出纯无声视频，默认 false" },
                     "outPath": { "type": "string", "description": "可选自定义输出 MP4 绝对路径，省略则保存到 outputs/" },
                     "async": { "type": "boolean", "description": "设为 true 立即返回 taskId 后台执行，默认 false" }

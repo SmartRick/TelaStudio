@@ -256,6 +256,7 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
             #[serde(default)] out_path: Option<String>,
             #[serde(default)] scale_mode: Option<String>,
             #[serde(default)] mute_audio: Option<bool>,
+            #[serde(default)] upscaler: Option<String>,
         }),
         "export_project_pack" => invoke_ret!(state, args, ops::export_project_pack, {
             project_id: String,

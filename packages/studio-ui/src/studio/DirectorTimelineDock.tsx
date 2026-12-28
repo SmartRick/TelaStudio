@@ -97,6 +97,12 @@ export interface SharedTimelineShot {
   isMediaLoading?: boolean
   /** 是否允许在时间轴右边缘直接拖拽改时长（未出片默认允许，已出片默认锁定实际成片长度） */
   durationResizable?: boolean
+  /** 已出片镜头的原视频完整时长（用于首尾非破坏性裁剪边界，绝不超过原视频） */
+  sourceDurationSec?: number
+  /** 已出片镜头开头裁掉的秒数 */
+  trimStartSec?: number
+  /** 已出片镜头结尾裁掉的秒数 */
+  trimEndSec?: number
   canDownloadTake?: boolean
 }
 
@@ -176,6 +182,7 @@ export interface SharedDirectorTimelineDockProps {
   onSplitShot: (shotId?: string, playheadSec?: number) => void
   onReorderShots: (fromIndex: number, toIndex: number) => void
   onResizeShotDuration: (shotId: string, nextDurationSec: number) => void
+  onTrimShot?: (shotId: string, trimStartSec: number, trimEndSec: number) => void
   getMaxShotDuration?: (shotId: string) => number
   onToggleShotRunSelect: (shotId: string, checked: boolean) => void
   onRunSingleShot: (shotId: string) => void
@@ -400,6 +407,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
   onSplitShot,
   onReorderShots,
   onResizeShotDuration,
+  onTrimShot,
   getMaxShotDuration,
   onToggleShotRunSelect,
   onRunSingleShot,
@@ -464,6 +472,15 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
   const [snapGuideSec, setSnapGuideSec] = useState<number | null>(null)
 
   const [resizingDur, setResizingDur] = useState<{ shotId: string; dur: number } | null>(null)
+  const [trimmingShot, setTrimmingShot] = useState<{
+    shotId: string
+    edge: 'left' | 'right'
+    trimStartSec: number
+    trimEndSec: number
+    sourceDur: number
+    origVisibleDur: number
+    visibleDur: number
+  } | null>(null)
   const [selectedAudio, setSelectedAudio] = useState<{ trackId: string; clipId: string } | null>(null)
   const [dragAudioPreview, setDragAudioPreview] = useState<{
     trackId: string
@@ -515,11 +532,13 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       const durSec =
         resizingDur?.shotId === s.id
           ? resizingDur.dur
-          : Math.max(0.4, Number(s.durationSec) || 5)
+          : trimmingShot?.shotId === s.id && trimmingShot.edge === 'right'
+            ? trimmingShot.visibleDur
+            : Math.max(0.2, Number(s.durationSec) || 5)
       accSec += durSec
     })
     return Math.max(0.5, accSec)
-  }, [shots, resizingDur])
+  }, [shots, resizingDur, trimmingShot])
 
   const audioMaxEndSec = useMemo(() => {
     let maxEnd = 0
@@ -822,10 +841,13 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
     }> = []
     let accSec = 0
     shots.forEach((s, index) => {
+      // 拖右边缘时实时波纹更新右侧片段位置；拖左边缘时保持槽位锚定，待松手后一次性波纹对齐
       const durSec =
         resizingDur?.shotId === s.id
           ? resizingDur.dur
-          : Math.max(0.4, Number(s.durationSec) || 5)
+          : trimmingShot?.shotId === s.id && trimmingShot.edge === 'right'
+            ? trimmingShot.visibleDur
+            : Math.max(0.2, Number(s.durationSec) || 5)
       items.push({
         shot: s,
         index,
@@ -837,7 +859,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       accSec += durSec
     })
     return { items, totalSec: Math.max(0.5, accSec) }
-  }, [shots, pxPerSec, resizingDur])
+  }, [shots, pxPerSec, resizingDur, trimmingShot])
 
   const timelineLaneWidthPx = useMemo(() => {
     const padSec = Math.max(8, 260 / Math.max(1, pxPerSec))
@@ -1175,6 +1197,120 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
     window.addEventListener('pointercancel', onUp)
   }
 
+  // 已出片镜头首尾非破坏性双向裁剪（向内裁切，向外拉回，严格不超过原视频总时长）
+  const startShotTrim = (
+    e: React.PointerEvent,
+    shot: SharedTimelineShot,
+    segStartSec: number,
+    edge: 'left' | 'right'
+  ) => {
+    if (e.button !== 0 || !onTrimShot) return
+    e.stopPropagation()
+    e.preventDefault()
+    stopPanAnim()
+
+    const sourceDur = Math.max(0.2, Number(shot.sourceDurationSec) || Number(shot.durationSec) || 5)
+    const minVisible = Math.min(0.2, sourceDur)
+    const origTrimStart = Math.max(0, Math.min(sourceDur - minVisible, Number(shot.trimStartSec) || 0))
+    const origTrimEnd = Math.max(
+      0,
+      Math.min(sourceDur - origTrimStart - minVisible, Number(shot.trimEndSec) || 0)
+    )
+    const origVisibleDur = Math.max(minVisible, sourceDur - origTrimStart - origTrimEnd)
+
+    const startX = e.clientX
+    let rafId = 0
+    let latestSnap: number | null = null
+    let latest = {
+      shotId: shot.id,
+      edge,
+      trimStartSec: origTrimStart,
+      trimEndSec: origTrimEnd,
+      sourceDur,
+      origVisibleDur,
+      visibleDur: origVisibleDur
+    }
+    setTrimmingShot(latest)
+
+    const onMove = (ev: PointerEvent) => {
+      const deltaSec = (ev.clientX - startX) / Math.max(1, ppsRef.current)
+      let nextTrimStart = origTrimStart
+      let nextTrimEnd = origTrimEnd
+      let snappedTo: number | null = null
+
+      if (edge === 'left') {
+        const maxTrimStart = Math.max(0, sourceDur - origTrimEnd - minVisible)
+        let rawTrimStart = Math.max(0, Math.min(maxTrimStart, origTrimStart + deltaSec))
+        if (!ev.altKey) {
+          const visualLeftSec = segStartSec + (rawTrimStart - origTrimStart)
+          const snapped = snapTimeSec(visualLeftSec)
+          if (snapped.snappedTo !== null) {
+            const candidate = origTrimStart + (snapped.sec - segStartSec)
+            if (candidate >= 0 && candidate <= maxTrimStart) {
+              rawTrimStart = candidate
+              snappedTo = snapped.snappedTo
+            }
+          }
+        }
+        if (rawTrimStart < 0.03) rawTrimStart = 0
+        nextTrimStart = Number(Math.max(0, Math.min(maxTrimStart, rawTrimStart)).toFixed(2))
+      } else {
+        const maxTrimEnd = Math.max(0, sourceDur - origTrimStart - minVisible)
+        let rawTrimEnd = Math.max(0, Math.min(maxTrimEnd, origTrimEnd - deltaSec))
+        if (!ev.altKey) {
+          const visualRightSec = segStartSec + (sourceDur - origTrimStart - rawTrimEnd)
+          const snapped = snapTimeSec(visualRightSec)
+          if (snapped.snappedTo !== null) {
+            const candidate = sourceDur - origTrimStart - (snapped.sec - segStartSec)
+            if (candidate >= 0 && candidate <= maxTrimEnd) {
+              rawTrimEnd = candidate
+              snappedTo = snapped.snappedTo
+            }
+          }
+        }
+        if (rawTrimEnd < 0.03) rawTrimEnd = 0
+        nextTrimEnd = Number(Math.max(0, Math.min(maxTrimEnd, rawTrimEnd)).toFixed(2))
+      }
+
+      const visibleDur = Number(
+        Math.max(minVisible, sourceDur - nextTrimStart - nextTrimEnd).toFixed(2)
+      )
+      latest = {
+        ...latest,
+        trimStartSec: nextTrimStart,
+        trimEndSec: nextTrimEnd,
+        visibleDur
+      }
+      latestSnap = snappedTo
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0
+          setSnapGuideSec(latestSnap)
+          setTrimmingShot({ ...latest })
+        })
+      }
+    }
+
+    const onUp = () => {
+      if (rafId) cancelAnimationFrame(rafId)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      setSnapGuideSec(null)
+      setTrimmingShot(null)
+      if (
+        Math.abs(latest.trimStartSec - origTrimStart) >= 0.01 ||
+        Math.abs(latest.trimEndSec - origTrimEnd) >= 0.01
+      ) {
+        onTrimShot(shot.id, latest.trimStartSec, latest.trimEndSec)
+      }
+    }
+
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
+
   // 分镜拖拽排序（精确支持左/右半区插入）
   const handleDropReorderShot = (fromId: string, toId: string, side: 'left' | 'right') => {
     if (fromId === toId) return
@@ -1335,10 +1471,18 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       window.removeEventListener('pointercancel', onUp)
       setSnapGuideSec(null)
       setDragAudioPreview(null)
+      const nextFadeIn = Math.min(clip.fadeInSec || 0, latest.durationSec)
+      const nextFadeOut = Math.min(clip.fadeOutSec || 0, Math.max(0, latest.durationSec - nextFadeIn))
       onPatchAudioClip(trackId, clip.id, {
         startSec: latest.startSec,
         trimStartSec: latest.trimStartSec,
-        durationSec: latest.durationSec
+        durationSec: latest.durationSec,
+        ...(Math.abs(nextFadeIn - (clip.fadeInSec || 0)) > 0.005
+          ? { fadeInSec: Number(nextFadeIn.toFixed(2)) }
+          : {}),
+        ...(Math.abs(nextFadeOut - (clip.fadeOutSec || 0)) > 0.005
+          ? { fadeOutSec: Number(nextFadeOut.toFixed(2)) }
+          : {})
       })
     }
 
@@ -1425,6 +1569,14 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
         <span className="flex-1">剃刀拆分为两镜</span>
         <kbd className="font-mono text-[10px] opacity-60">Ctrl+B</kbd>
       </ContextMenuItem>
+      {shot.hasTake &&
+        onTrimShot &&
+        ((shot.trimStartSec || 0) > 0.01 || (shot.trimEndSec || 0) > 0.01) && (
+          <ContextMenuItem onClick={() => onTrimShot(shot.id, 0, 0)}>
+            <IconArrowsMaximize className="text-amber-500" />
+            <span>恢复原片完整时长</span>
+          </ContextMenuItem>
+        )}
       <ContextMenuItem onClick={() => onDuplicateShot(shot.id, idx)}>
         <IconCopy className="text-muted-foreground" />
         <span className="flex-1">复制此镜头</span>
@@ -2236,16 +2388,53 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                       className="relative flex-1 cursor-grab bg-[var(--studio-surface-2)]/18 active:cursor-grabbing"
                     >
                       {videoLayout.items.map((seg) => {
-                        const { shot, index: idx, leftPx, widthPx, durSec } = seg
+                        const { shot, index: idx, startSec, leftPx, widthPx, durSec } = seg
                         const isActive = shot.id === activeShotId
+                        const isTrimmingThis = trimmingShot?.shotId === shot.id
+                        const effTrimStart = isTrimmingThis
+                          ? trimmingShot.trimStartSec
+                          : Number(shot.trimStartSec) || 0
+                        const effTrimEnd = isTrimmingThis
+                          ? trimmingShot.trimEndSec
+                          : Number(shot.trimEndSec) || 0
+                        const effVisibleDur = isTrimmingThis ? trimmingShot.visibleDur : durSec
+                        const effSourceDur = isTrimmingThis
+                          ? trimmingShot.sourceDur
+                          : Number(shot.sourceDurationSec) || durSec
+                        const isLeftTrimDrag = isTrimmingThis && trimmingShot.edge === 'left'
+                        const visualLeftPx = isLeftTrimDrag
+                          ? leftPx + (trimmingShot.origVisibleDur - trimmingShot.visibleDur) * pxPerSec
+                          : leftPx
+                        const visualWidthPx = isLeftTrimDrag
+                          ? Math.max(16, trimmingShot.visibleDur * pxPerSec)
+                          : widthPx
+                        const canTrimTake = Boolean(shot.hasTake && onTrimShot)
+                        const hasTrimmedStart = canTrimTake && effTrimStart > 0.01
+                        const hasTrimmedEnd = canTrimTake && effTrimEnd > 0.01
 
                         return (
                           <React.Fragment key={shot.id}>
+                            {/* 向内裁左边缘时显示原槽位淡色虚线残影，直观表达可拉回区域 */}
+                            {isLeftTrimDrag && trimmingShot.visibleDur < trimmingShot.origVisibleDur && (
+                              <div
+                                style={{
+                                  left: leftPx + 1,
+                                  width: Math.max(
+                                    0,
+                                    (trimmingShot.origVisibleDur - trimmingShot.visibleDur) * pxPerSec - 2
+                                  )
+                                }}
+                                className="pointer-events-none absolute bottom-2 top-2 z-5 rounded-l-xl border border-dashed border-amber-400/60 bg-amber-500/10"
+                              />
+                            )}
                             <ContextMenu>
                               <ContextMenuTrigger asChild>
                                 <div
-                                  style={{ left: leftPx + 1, width: Math.max(14, widthPx - 2) }}
-                                  draggable={!resizingDur}
+                                  style={{
+                                    left: visualLeftPx + 1,
+                                    width: Math.max(14, visualWidthPx - 2)
+                                  }}
+                                  draggable={!resizingDur && !trimmingShot}
                                   onDragStart={() => setDraggingShotId(shot.id)}
                                   onDragOver={(e) => {
                                     if (!draggingShotId) return
@@ -2283,10 +2472,12 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                                     onJumpAndPlayShot?.(shot.id)
                                   }}
                                   className={cn(
-                                    'group absolute bottom-2 top-2 z-10 cursor-pointer overflow-hidden rounded-xl border bg-[#141518] transition-shadow',
-                                    isActive
-                                      ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/25 shadow-md'
-                                      : 'border-[var(--studio-border-strong)] hover:border-[var(--studio-accent)]/60',
+                                    'group absolute bottom-2 top-2 cursor-pointer overflow-hidden rounded-xl border bg-[#141518] transition-shadow',
+                                    isTrimmingThis ? 'z-30 border-amber-400 ring-2 ring-amber-400/45 shadow-lg' : 'z-10',
+                                    !isTrimmingThis &&
+                                      (isActive
+                                        ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/25 shadow-md'
+                                        : 'border-[var(--studio-border-strong)] hover:border-[var(--studio-accent)]/60'),
                                     draggingShotId === shot.id && 'opacity-45'
                                   )}
                                 >
@@ -2427,20 +2618,99 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                                           </span>
                                         )}
                                       </span>
-                                      <span className="shrink-0 font-mono font-semibold tabular-nums">
-                                        {durSec.toFixed(1)}s
+                                      <span className="inline-flex shrink-0 items-center gap-1 font-mono font-semibold tabular-nums">
+                                        {(hasTrimmedStart || hasTrimmedEnd) && visualWidthPx >= 95 && (
+                                          <span
+                                            title={`已裁剪：入点 ${effTrimStart.toFixed(2)}s · 出点 ${(effSourceDur - effTrimEnd).toFixed(2)}s / 原片 ${effSourceDur.toFixed(1)}s`}
+                                            className="rounded bg-amber-500/85 px-1 py-0.2 text-[9.5px] font-bold text-zinc-950"
+                                          >
+                                            裁
+                                          </span>
+                                        )}
+                                        <span>{effVisibleDur.toFixed(1)}s</span>
                                       </span>
                                     </div>
                                   )}
 
-                                  {/* 右边缘拖拽改时长（仅未出片镜头支持拖拽调整，已出片锁定实际成片长度） */}
-                                  {(shot.durationResizable ?? !shot.hasTake) && (
+                                  {/* 已出片镜头：首尾双向非破坏性裁剪手柄（向内裁剪，向外可拉回至原片长度） */}
+                                  {canTrimTake && (
+                                    <>
+                                      <div
+                                        onPointerDown={(e) => startShotTrim(e, shot, startSec, 'left')}
+                                        onDoubleClick={(e) => {
+                                          e.stopPropagation()
+                                          if (effTrimStart > 0.01) {
+                                            onTrimShot?.(shot.id, 0, effTrimEnd)
+                                          }
+                                        }}
+                                        title={
+                                          hasTrimmedStart
+                                            ? `向左拉回开头 / 向右继续裁剪（已裁开头 ${effTrimStart.toFixed(2)}s，双击复原开头）`
+                                            : '向右拖动裁剪视频开头（可随时拉回，按住 Alt 关闭吸附）'
+                                        }
+                                        className={cn(
+                                          'absolute inset-y-0 left-0 z-25 flex w-3 cursor-ew-resize items-center justify-center transition-colors hover:bg-amber-400/45',
+                                          hasTrimmedStart && 'border-l-2 border-amber-400'
+                                        )}
+                                      >
+                                        <span
+                                          className={cn(
+                                            'h-8 w-[3px] rounded-full shadow transition',
+                                            hasTrimmedStart
+                                              ? 'bg-amber-300 opacity-85 group-hover:opacity-100'
+                                              : 'bg-white/80 opacity-0 group-hover:opacity-100'
+                                          )}
+                                        />
+                                      </div>
+
+                                      <div
+                                        onPointerDown={(e) => startShotTrim(e, shot, startSec, 'right')}
+                                        onDoubleClick={(e) => {
+                                          e.stopPropagation()
+                                          if (effTrimEnd > 0.01) {
+                                            onTrimShot?.(shot.id, effTrimStart, 0)
+                                          }
+                                        }}
+                                        title={
+                                          hasTrimmedEnd
+                                            ? `向右拉回结尾 / 向左继续裁剪（已裁结尾 ${effTrimEnd.toFixed(2)}s，双击复原结尾）`
+                                            : '向左拖动裁剪视频结尾（可随时拉回，按住 Alt 关闭吸附）'
+                                        }
+                                        className={cn(
+                                          'absolute inset-y-0 right-0 z-25 flex w-3 cursor-ew-resize items-center justify-center transition-colors hover:bg-amber-400/45',
+                                          hasTrimmedEnd && 'border-r-2 border-amber-400'
+                                        )}
+                                      >
+                                        <span
+                                          className={cn(
+                                            'h-8 w-[3px] rounded-full shadow transition',
+                                            hasTrimmedEnd
+                                              ? 'bg-amber-300 opacity-85 group-hover:opacity-100'
+                                              : 'bg-white/80 opacity-0 group-hover:opacity-100'
+                                          )}
+                                        />
+                                      </div>
+                                    </>
+                                  )}
+
+                                  {/* 未出片镜头：右边缘拖拽改计划时长 */}
+                                  {!canTrimTake && (shot.durationResizable ?? !shot.hasTake) && (
                                     <div
                                       onPointerDown={(e) => startShotEdgeResize(e, shot)}
                                       title="左右拖动调整镜头时长（按住 Shift 支持 0.1s 精调）"
                                       className="absolute inset-y-0 right-0 z-20 flex w-2.5 cursor-ew-resize items-center justify-center hover:bg-blue-500/45"
                                     >
                                       <span className="h-7 w-[3px] rounded-full bg-white/55 opacity-0 transition group-hover:opacity-100" />
+                                    </div>
+                                  )}
+
+                                  {isTrimmingThis && (
+                                    <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-black/58 px-1">
+                                      <span className="truncate rounded-full border border-amber-400/50 bg-zinc-950/92 px-2.5 py-1 font-mono text-[11px] font-bold text-amber-200 shadow-lg">
+                                        {trimmingShot.edge === 'left'
+                                          ? `入点 ${effTrimStart.toFixed(2)}s · ${effVisibleDur.toFixed(2)}s / ${effSourceDur.toFixed(1)}s`
+                                          : `出点 ${(effSourceDur - effTrimEnd).toFixed(2)}s · ${effVisibleDur.toFixed(2)}s / ${effSourceDur.toFixed(1)}s`}
+                                      </span>
                                     </div>
                                   )}
 

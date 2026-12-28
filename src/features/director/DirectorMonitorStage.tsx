@@ -64,6 +64,7 @@ import {
   getActiveShotTake,
   getNextSlotIndex,
   getShotTimelineDuration,
+  getShotTrimBounds,
   MAX_SHOT_DURATION_SEC,
   resolveTakeCompareInfo
 } from '@/shared/lib/directorHelpers'
@@ -90,6 +91,7 @@ export interface DirectorMonitorHandle {
   endScrub: () => void
   stepFrame: (delta: number) => void
   jumpShot: (delta: -1 | 1) => void
+  jumpAndPlayShot: (shotId: string) => void
   cycleSpeed: () => void
   toggleLoop: () => void
   toggleMute: () => void
@@ -260,6 +262,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     )
     const shot = shotIndex >= 0 && project ? project.shots[shotIndex] : project?.shots[0] || null
     const activeTake = useMemo(() => getActiveShotTake(shot), [shot])
+    const activeTrim = useMemo(() => getShotTrimBounds(shot), [shot])
     const compareInfo = useMemo(
       () => resolveTakeCompareInfo(project, shot, activeTake),
       [project, shot, activeTake]
@@ -287,7 +290,15 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     )
     const programVideoUrl =
       activeVideoUrl || (isSourceFallback && sourceClip ? buildMediaUrl(sourceClip.relPath) : '')
-    const programBaseOffset = isSourceFallback ? Math.max(0, Number(shot?.sourceStartSec ?? 0)) : 0
+    const programBaseOffset = isSourceFallback
+      ? Math.max(0, Number(shot?.sourceStartSec ?? 0))
+      : activeTake
+        ? activeTrim.trimStart
+        : 0
+    const hasOutPointCutoff =
+      isSourceFallback || (Boolean(activeTake) && activeTrim.trimEnd > 0.01)
+    const outPointCutoffGuardRef = useRef<string | null>(null)
+    const handleProgramEndedRef = useRef<() => void>(() => {})
 
     // 预加载下一镜 URL 至后台备槽（全片连播零黑闪切换）
     const nextShotPreloadUrl = useMemo(() => {
@@ -520,14 +531,17 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       const otherSlot: 0 | 1 = curSlot === 0 ? 1 : 0
       const urls = slotUrlsRef.current
 
-      // 情况 1：当前激活槽正好已是目标 URL
+      // 情况 1：当前激活槽正好已是目标 URL（如无损切分后相邻两镜共享原片，或调整当前镜入点）
       if (urls[curSlot] === programVideoUrl) {
         pendingSwapSlotRef.current = null
+        outPointCutoffGuardRef.current = null
         const el = getSlotVideoEl(curSlot)
         if (el) {
           setIsVideoLoading(el.readyState < 2)
           const apply = () => {
-            el.currentTime = wantTime
+            if (!isPlayingRef.current || Math.abs((el.currentTime || 0) - wantTime) > 0.08) {
+              el.currentTime = wantTime
+            }
             if (wantAutoPlayNextRef.current) {
               wantAutoPlayNextRef.current = false
               void el.play().catch(() => setIsPlaying(false))
@@ -629,9 +643,18 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         } else if (mode === 'program') {
           const v = getActiveVideoEl()
           if (v && programVideoUrl && !v.paused) {
-            const local = Math.max(0, (v.currentTime || 0) - programBaseOffset)
+            const rawLocal = (v.currentTime || 0) - programBaseOffset
+            const local = Math.max(0, Math.min(activeShotDur, rawLocal))
             currentShotTimeRef.current = local
             emitPlayhead(local, sourceTimeSecRef.current)
+            if (
+              hasOutPointCutoff &&
+              rawLocal >= activeShotDur - 0.025 &&
+              outPointCutoffGuardRef.current !== `${shot?.id}:${activeShotDur}`
+            ) {
+              outPointCutoffGuardRef.current = `${shot?.id}:${activeShotDur}`
+              handleProgramEndedRef.current()
+            }
           } else if (!programVideoUrl) {
             const next = currentShotTimeRef.current + dt * playbackRate
             if (next >= activeShotDur) {
@@ -673,6 +696,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       mode,
       programVideoUrl,
       programBaseOffset,
+      hasOutPointCutoff,
       playbackRate,
       activeShotDur,
       loopEnabled,
@@ -808,6 +832,44 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       [project, shotIndex, isPlaying, shotOffsets.map, setActiveShotId, emitPlayhead]
     )
 
+    const jumpAndPlayShot = useCallback(
+      (targetShotId: string) => {
+        if (!project) return
+        const target = project.shots.find((s) => s.id === targetShotId)
+        if (!target) return
+        if (mode !== 'program') setMode('program')
+        outPointCutoffGuardRef.current = null
+        const targetStart = shotOffsets.map[target.id]?.start ?? 0
+        currentShotTimeRef.current = 0
+        emitPlayhead(0, sourceTimeSecRef.current, targetStart)
+        if (target.id !== shot?.id) {
+          pendingSeekLocalRef.current = 0
+          wantAutoPlayNextRef.current = true
+          setActiveShotId(target.id)
+          setIsPlaying(true)
+        } else {
+          const el = getActiveVideoEl()
+          if (el && programVideoUrl) {
+            el.currentTime = programBaseOffset
+            void el.play().catch(() => {})
+          } else {
+            setIsPlaying(true)
+          }
+        }
+      },
+      [
+        project,
+        mode,
+        shot?.id,
+        shotOffsets.map,
+        programVideoUrl,
+        programBaseOffset,
+        setActiveShotId,
+        emitPlayhead,
+        getActiveVideoEl
+      ]
+    )
+
     const cycleSpeed = useCallback(() => {
       setPlaybackRate((cur) => {
         const idx = SPEED_STEPS.indexOf(cur)
@@ -833,6 +895,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         endScrub,
         stepFrame,
         jumpShot,
+        jumpAndPlayShot,
         cycleSpeed,
         toggleLoop: () => setLoopEnabled((v) => !v),
         toggleMute: () => setMuted((v) => !v),
@@ -843,7 +906,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         toggleFullscreen,
         getCurrentShotTime: () => currentShotTimeRef.current
       }),
-      [togglePlay, seekGlobal, endScrub, stepFrame, jumpShot, cycleSpeed, toggleFullscreen, muted]
+      [togglePlay, seekGlobal, endScrub, stepFrame, jumpShot, jumpAndPlayShot, cycleSpeed, toggleFullscreen, muted]
     )
 
     if (!project || !shot) return null
@@ -908,6 +971,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     }
 
     const handleProgramEnded = () => {
+      outPointCutoffGuardRef.current = null
       const activeEl = getActiveVideoEl()
       const nextPlayable = project.shots
         .slice(shotIndex + 1)
@@ -929,9 +993,11 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           void activeEl.play().catch(() => {})
         }
       } else {
+        activeEl?.pause()
         setIsPlaying(false)
       }
     }
+    handleProgramEndedRef.current = handleProgramEnded
 
     const handleSlotLoadedMetadata = (slot: 0 | 1) => {
       const el = getSlotVideoEl(slot)
@@ -976,10 +1042,17 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       if (slot !== activeSlotRef.current) return
       const el = getSlotVideoEl(slot)
       if (!el) return
-      const local = Math.max(0, (el.currentTime || 0) - programBaseOffset)
+      const rawLocal = (el.currentTime || 0) - programBaseOffset
+      const local = Math.max(0, Math.min(activeShotDur, rawLocal))
       currentShotTimeRef.current = local
       emitPlayhead(local, sourceTimeSecRef.current)
-      if (isSourceFallback && local >= activeShotDur) {
+      if (
+        hasOutPointCutoff &&
+        !el.paused &&
+        rawLocal >= activeShotDur - 0.025 &&
+        outPointCutoffGuardRef.current !== `${shot.id}:${activeShotDur}`
+      ) {
+        outPointCutoffGuardRef.current = `${shot.id}:${activeShotDur}`
         handleProgramEnded()
       }
     }
@@ -1095,7 +1168,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           const res = await telaApi.captureVideoFrame(
             project.id,
             activeTake.relPath,
-            currentShotTimeRef.current
+            programBaseOffset + currentShotTimeRef.current
           )
           onOpenMaskEditor(res.url)
           return
@@ -1104,8 +1177,19 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           return
         }
       }
+      if (sourceClip) {
+        try {
+          const at = Math.max(0, Number(shot.sourceStartSec ?? 0))
+          const res = await telaApi.captureVideoFrame(project.id, sourceClip.relPath, at)
+          onOpenMaskEditor(res.url)
+          return
+        } catch (err) {
+          pushToast('error', String(err))
+          return
+        }
+      }
       if (posterUrl) onOpenMaskEditor(posterUrl)
-      else pushToast('info', '请先设置首帧或生成样片后再绘制局部蒙版')
+      else pushToast('info', '请先设置首帧、导入源视频或生成样片后再绘制局部蒙版')
     }
 
     const handleEqualSplitSource = () => {

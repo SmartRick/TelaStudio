@@ -20,6 +20,8 @@ export interface MaskEditorSavePayload {
 export interface MaskEditorModalProps {
   open: boolean
   imageUrl: string
+  /** 已有黑白蒙版图片 URL（再次打开蒙版编辑器时自动回显上次涂抹区域，支持继续修改或擦除） */
+  existingMaskUrl?: string | null
   title?: string
   showParams?: boolean
   initialFeather?: number
@@ -32,6 +34,7 @@ export interface MaskEditorModalProps {
 export const MaskEditorModal: React.FC<MaskEditorModalProps> = ({
   open,
   imageUrl,
+  existingMaskUrl = null,
   title = '局部重绘蒙版',
   showParams = true,
   initialFeather = 12,
@@ -80,6 +83,7 @@ export const MaskEditorModal: React.FC<MaskEditorModalProps> = ({
 
   useEffect(() => {
     if (!open || !imageUrl) return
+    let cancelled = false
     setFeather(initialFeather)
     setGrow(initialGrow)
     setDenoise(initialDenoise)
@@ -88,6 +92,7 @@ export const MaskEditorModal: React.FC<MaskEditorModalProps> = ({
     const img = new Image()
     img.crossOrigin = 'anonymous'
     img.onload = () => {
+      if (cancelled) return
       const w = img.naturalWidth
       const h = img.naturalHeight
       setImgSize({ w, h })
@@ -109,9 +114,68 @@ export const MaskEditorModal: React.FC<MaskEditorModalProps> = ({
         disp.height = h
       }
       compositePreview()
+
+      // 若该分镜已有已保存的黑白蒙版 PNG，自动解码回显到画布（白区还原为可编辑涂抹层，黑区置透明）
+      if (existingMaskUrl) {
+        const mImg = new Image()
+        mImg.crossOrigin = 'anonymous'
+        mImg.onload = () => {
+          if (cancelled || maskCanvasRef.current !== mask) return
+          const tmp = document.createElement('canvas')
+          tmp.width = w
+          tmp.height = h
+          const tCtx = tmp.getContext('2d', { willReadFrequently: true })
+          const mCtx = mask.getContext('2d', { willReadFrequently: true })
+          if (!tCtx || !mCtx) return
+          tCtx.drawImage(mImg, 0, 0, w, h)
+          const srcData = tCtx.getImageData(0, 0, w, h)
+          const px = srcData.data
+          for (let i = 0; i < px.length; i += 4) {
+            const lum = Math.round((px[i] + px[i + 1] + px[i + 2]) / 3)
+            const effAlpha = Math.round((lum * px[i + 3]) / 255)
+            if (effAlpha > 12) {
+              px[i] = 255
+              px[i + 1] = 255
+              px[i + 2] = 255
+              px[i + 3] = effAlpha
+            } else {
+              px[i] = 0
+              px[i + 1] = 0
+              px[i + 2] = 0
+              px[i + 3] = 0
+            }
+          }
+          mCtx.putImageData(srcData, 0, 0)
+          compositePreview()
+        }
+        mImg.src = existingMaskUrl
+      }
     }
     img.src = imageUrl
-  }, [open, imageUrl, initialFeather, initialGrow, initialDenoise])
+
+    return () => {
+      cancelled = true
+    }
+  }, [open, imageUrl, existingMaskUrl, initialFeather, initialGrow, initialDenoise])
+
+  // 支持在蒙版弹窗内直接按 Ctrl/Cmd+Z 撤回上一笔涂抹
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+        const snap = historyRef.current.pop()
+        const ctx = maskCanvasRef.current?.getContext('2d')
+        if (snap && ctx) {
+          e.preventDefault()
+          e.stopPropagation()
+          ctx.putImageData(snap, 0, 0)
+          compositePreview()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [open])
 
   const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const disp = displayCanvasRef.current

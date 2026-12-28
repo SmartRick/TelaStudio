@@ -285,6 +285,8 @@ export interface DirectorShot {
   mode: DirectorShotMode
   prompt: string
   durationSec: number
+  trimStartSec?: number
+  trimEndSec?: number
   seed?: number | null
   startFrame: DirectorMediaRef | null
   endFrame: DirectorMediaRef | null

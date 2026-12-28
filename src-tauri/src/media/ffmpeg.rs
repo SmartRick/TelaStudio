@@ -456,6 +456,13 @@ pub async fn extract_audio_peaks(
 }
 
 #[derive(Debug, Clone)]
+pub struct VideoExportClip {
+    pub path: PathBuf,
+    pub trim_start_sec: f64,
+    pub trim_end_sec: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct AudioMixClip {
     pub path: PathBuf,
     pub start_sec: f64,
@@ -466,9 +473,11 @@ pub struct AudioMixClip {
     pub fade_out_sec: f64,
 }
 
-/// 构造多轨音画合并的 FFmpeg filter_complex（纯函数，便于单元测试校验）
+/// 构造多轨音画合并的 FFmpeg filter_complex（纯函数，支持视频片段无损首尾裁剪与多轨音频混音）
+#[allow(clippy::too_many_arguments)]
 pub fn build_export_filter_complex(
     video_infos: &[ProbedVideoInfo],
+    video_trims: &[(f64, f64)],
     target_w: u32,
     target_h: u32,
     fps: u32,
@@ -487,26 +496,43 @@ pub fn build_export_filter_complex(
     let mut concat_inputs = String::new();
 
     for (i, info) in video_infos.iter().enumerate() {
-        filters.push(format!(
-            "[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={rate},format=yuv420p,setsar=1[v{i}]"
-        ));
+        let raw_dur = info.duration_sec.max(0.2);
+        let (raw_t_start, raw_t_end) = video_trims.get(i).copied().unwrap_or((0.0, 0.0));
+        let trim_start = raw_t_start.clamp(0.0, (raw_dur - 0.1).max(0.0));
+        let trim_end = raw_t_end.clamp(0.0, (raw_dur - trim_start - 0.1).max(0.0));
+        let eff_dur = (raw_dur - trim_start - trim_end).max(0.1);
+        let has_trim = trim_start > 0.005 || trim_end > 0.005;
+
+        if has_trim {
+            filters.push(format!(
+                "[{i}:v]trim=start={trim_start:.3}:duration={eff_dur:.3},setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={rate},format=yuv420p,setsar=1[v{i}]"
+            ));
+        } else {
+            filters.push(format!(
+                "[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={rate},format=yuv420p,setsar=1[v{i}]"
+            ));
+        }
         if mute_audio {
             concat_inputs.push_str(&format!("[v{i}]"));
         } else {
             if info.has_audio && !video_track_muted && v_vol > 0.001 {
-                if (v_vol - 1.0).abs() > 0.005 {
-                    filters.push(format!(
-                        "[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={v_vol:.3}[a{i}]"
-                    ));
+                let mut achain = if has_trim {
+                    format!(
+                        "[{i}:a]atrim=start={trim_start:.3}:duration={eff_dur:.3},asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+                    )
                 } else {
-                    filters.push(format!(
-                        "[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]"
-                    ));
+                    format!(
+                        "[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+                    )
+                };
+                if (v_vol - 1.0).abs() > 0.005 {
+                    achain.push_str(&format!(",volume={v_vol:.3}"));
                 }
+                achain.push_str(&format!("[a{i}]"));
+                filters.push(achain);
             } else {
-                let dur = info.duration_sec.max(0.2);
                 filters.push(format!(
-                    "anullsrc=channel_layout=stereo:sample_rate=44100:duration={dur:.3}[a{i}]"
+                    "anullsrc=channel_layout=stereo:sample_rate=44100:duration={eff_dur:.3}[a{i}]"
                 ));
             }
             concat_inputs.push_str(&format!("[v{i}][a{i}]"));
@@ -573,11 +599,11 @@ pub fn build_export_filter_complex(
     filters.join(";")
 }
 
-/// 将多段分镜视频与独立音频轨（音效 / 旁白 / 背景音乐）混音合并为最终成片 MP4
+/// 将多段分镜视频（支持无损首尾裁剪）与独立音频轨（音效 / 旁白 / 背景音乐）混音合并为最终成片 MP4
 #[allow(clippy::too_many_arguments)]
 pub async fn export_movie(
     paths: &AppPaths,
-    clips: &[&Path],
+    clips: &[VideoExportClip],
     target_w: u32,
     target_h: u32,
     fps: u32,
@@ -595,14 +621,16 @@ pub async fn export_movie(
     }
 
     let mut infos = Vec::with_capacity(clips.len());
-    for p in clips {
-        infos.push(probe_video(paths, p).await?);
+    let mut trims = Vec::with_capacity(clips.len());
+    for c in clips {
+        infos.push(probe_video(paths, &c.path).await?);
+        trims.push((c.trim_start_sec, c.trim_end_sec));
     }
 
     let mut cmd = silent_cmd(&paths.ffmpeg_bin);
     cmd.arg("-y");
-    for p in clips {
-        cmd.arg("-i").arg(p);
+    for c in clips {
+        cmd.arg("-i").arg(&c.path);
     }
     if !mute_audio {
         for ac in audio_clips {
@@ -612,6 +640,7 @@ pub async fn export_movie(
 
     let filter_complex = build_export_filter_complex(
         &infos,
+        &trims,
         target_w,
         target_h,
         fps,
@@ -647,6 +676,47 @@ pub async fn export_movie(
     if !out.status.success() || !out_mp4.exists() {
         return Err(AppError::msg(format!(
             "合并导出成片失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// 将超清放大后的无损视频流与原混音成片的立体声音轨零损耗快速合流（-c copy）
+pub async fn mux_video_with_audio_from(
+    paths: &AppPaths,
+    video_src: &Path,
+    audio_src: &Path,
+    out_mp4: &Path,
+) -> AppResult<()> {
+    if let Some(parent) = out_mp4.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let out = silent_cmd(&paths.ffmpeg_bin)
+        .args(["-y", "-v", "error", "-i"])
+        .arg(video_src)
+        .arg("-i")
+        .arg(audio_src)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out_mp4)
+        .output()
+        .await?;
+
+    if !out.status.success() || !out_mp4.exists() {
+        return Err(AppError::msg(format!(
+            "超清音画合流失败: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
@@ -693,12 +763,23 @@ mod tests {
             },
         ];
 
-        let fc = build_export_filter_complex(&vids, 1280, 720, 24, false, false, 1.0, &extra);
+        let fc = build_export_filter_complex(&vids, &[], 1280, 720, 24, false, false, 1.0, &extra);
         assert!(fc.contains("concat=n=2:v=1:a=1[vout][vaudio]"));
         assert!(fc.contains("[2:a]atrim=start=0.200:duration=2.000"));
         assert!(fc.contains("adelay=1500:all=1[ex0]"));
         assert!(fc.contains("afade=t=in:st=0:d=0.500,afade=t=out:st=8.000:d=1.000[ex1]"));
         assert!(fc.contains("[vaudio][ex0][ex1]amix=inputs=3:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.98[aout]"));
+    }
+
+    #[test]
+    fn test_export_filter_trimmed_video_clips() {
+        let vids = vec![sample_video_info(5.0, true), sample_video_info(6.0, false)];
+        let trims = vec![(0.8, 1.2), (1.5, 0.5)];
+        let fc = build_export_filter_complex(&vids, &trims, 1280, 720, 24, false, false, 1.0, &[]);
+        assert!(fc.contains("[0:v]trim=start=0.800:duration=3.000,setpts=PTS-STARTPTS,scale=1280:720"));
+        assert!(fc.contains("[0:a]atrim=start=0.800:duration=3.000,asetpts=PTS-STARTPTS,aresample=44100"));
+        assert!(fc.contains("[1:v]trim=start=1.500:duration=4.000,setpts=PTS-STARTPTS,scale=1280:720"));
+        assert!(fc.contains("anullsrc=channel_layout=stereo:sample_rate=44100:duration=4.000[a1]"));
     }
 
     #[test]
@@ -713,7 +794,7 @@ mod tests {
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
         }];
-        let fc = build_export_filter_complex(&vids, 1920, 1080, 24, false, true, 1.0, &extra);
+        let fc = build_export_filter_complex(&vids, &[], 1920, 1080, 24, false, true, 1.0, &extra);
         assert!(fc.contains("anullsrc=channel_layout=stereo:sample_rate=44100:duration=6.000[a0]"));
         assert!(fc.contains("[1:a]atrim=start=0.000:duration=5.000"));
         assert!(fc.contains("volume=1.200,adelay=500:all=1[ex0]"));

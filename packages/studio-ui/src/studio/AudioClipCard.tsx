@@ -407,7 +407,7 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
 
   const maxFadeInSlider = Math.max(0, Number((effectiveDuration - effectiveFadeOut).toFixed(2)))
   const maxFadeOutSlider = Math.max(0, Number((effectiveDuration - effectiveFadeIn).toFixed(2)))
-  const showInteractiveHandles = !locked && cardWidth >= 38
+  const showInteractiveHandles = !locked && cardWidth >= 46
 
   return (
     <ContextMenu>
@@ -801,8 +801,8 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
               {showInteractiveHandles && (
                 <div
                   style={{
-                    left: Math.max(8, fadeInPx + 4),
-                    right: Math.max(8, fadeOutPx + 4),
+                    left: Math.max(12, fadeInPx + 6),
+                    right: Math.max(12, fadeOutPx + 6),
                     top: Math.max(0, volYPx - 5)
                   }}
                   onPointerDown={startDragVolume}
@@ -815,12 +815,12 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
                 />
               )}
 
-              {/* 左上缓入拖拽手柄圆点（剪映交互） */}
+              {/* 左上缓入拖拽手柄圆点（略微内缩避开左裁切手柄） */}
               {showInteractiveHandles && (
                 <button
                   type="button"
                   style={{
-                    left: Math.max(5, Math.min(waveSize.w - 14, fadeInPx)),
+                    left: Math.max(14, Math.min(waveSize.w - 18, fadeInPx)),
                     top: Math.max(4, Math.min(waveSize.h - 8, volYPx))
                   }}
                   onPointerDown={(e) => startDragFade(e, 'fadeIn')}
@@ -830,7 +830,7 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
                   }}
                   title={`左右拖动调节缓入（当前 ${effectiveFadeIn.toFixed(2)}s，双击归零）`}
                   className={cn(
-                    'absolute z-30 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-teal-600 bg-white shadow-sm transition hover:scale-125 dark:border-teal-900 cursor-ew-resize',
+                    'absolute z-25 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-teal-600 bg-white shadow-sm transition hover:scale-125 dark:border-teal-900 cursor-ew-resize',
                     dragState?.kind === 'fadeIn' || selected || effectiveFadeIn > 0.01
                       ? 'opacity-100'
                       : 'opacity-0 group-hover:opacity-100'
@@ -838,12 +838,12 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
                 />
               )}
 
-              {/* 右上缓出拖拽手柄圆点（剪映交互） */}
+              {/* 右上缓出拖拽手柄圆点（略微内缩避开右裁切手柄） */}
               {showInteractiveHandles && (
                 <button
                   type="button"
                   style={{
-                    left: Math.max(14, Math.min(waveSize.w - 5, waveSize.w - fadeOutPx)),
+                    left: Math.max(18, Math.min(waveSize.w - 14, waveSize.w - fadeOutPx)),
                     top: Math.max(4, Math.min(waveSize.h - 8, volYPx))
                   }}
                   onPointerDown={(e) => startDragFade(e, 'fadeOut')}
@@ -853,7 +853,7 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
                   }}
                   title={`左右拖动调节缓出（当前 ${effectiveFadeOut.toFixed(2)}s，双击归零）`}
                   className={cn(
-                    'absolute z-30 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-teal-600 bg-white shadow-sm transition hover:scale-125 dark:border-teal-900 cursor-ew-resize',
+                    'absolute z-25 flex size-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-teal-600 bg-white shadow-sm transition hover:scale-125 dark:border-teal-900 cursor-ew-resize',
                     dragState?.kind === 'fadeOut' || selected || effectiveFadeOut > 0.01
                       ? 'opacity-100'
                       : 'opacity-0 group-hover:opacity-100'
@@ -862,7 +862,7 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
               )}
             </div>
 
-            {/* 左右边缘裁切手柄 */}
+            {/* 左右边缘裁切手柄（独立外缘热区，与缓入缓出互不冲突） */}
             {!locked && (
               <>
                 <div
@@ -871,10 +871,10 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
                     onSelect()
                     onStartTrim(e, 'left')
                   }}
-                  title="拖动裁切音频起点"
-                  className="absolute inset-y-0 left-0 z-20 flex w-2 cursor-ew-resize items-center justify-center hover:bg-teal-400/30"
+                  title="向内拖动裁剪音频开头，向外可拉回（不超过原音频）"
+                  className="absolute inset-y-0 left-0 z-30 flex w-2.5 cursor-ew-resize items-center justify-center hover:bg-teal-400/35"
                 >
-                  <span className="h-5 w-[2px] rounded-full bg-teal-600 opacity-0 transition group-hover:opacity-80 dark:bg-teal-200" />
+                  <span className="h-6 w-[2.5px] rounded-full bg-teal-600 opacity-0 transition group-hover:opacity-90 dark:bg-teal-200" />
                 </div>
                 <div
                   onPointerDown={(e) => {
@@ -882,10 +882,10 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
                     onSelect()
                     onStartTrim(e, 'right')
                   }}
-                  title="拖动裁切音频终点"
-                  className="absolute inset-y-0 right-0 z-20 flex w-2 cursor-ew-resize items-center justify-center hover:bg-teal-400/30"
+                  title="向内拖动裁剪音频结尾，向外可拉回（不超过原音频）"
+                  className="absolute inset-y-0 right-0 z-30 flex w-2.5 cursor-ew-resize items-center justify-center hover:bg-teal-400/35"
                 >
-                  <span className="h-5 w-[2px] rounded-full bg-teal-600 opacity-0 transition group-hover:opacity-80 dark:bg-teal-200" />
+                  <span className="h-6 w-[2.5px] rounded-full bg-teal-600 opacity-0 transition group-hover:opacity-90 dark:bg-teal-200" />
                 </div>
               </>
             )}

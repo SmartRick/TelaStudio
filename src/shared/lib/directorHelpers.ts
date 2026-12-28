@@ -373,6 +373,8 @@ export function createEmptyShot(index: number, mode: DirectorShotMode = 'r2v', p
     mode,
     prompt,
     durationSec: 5.0,
+    trimStartSec: 0,
+    trimEndSec: 0,
     seed: null,
     startFrame: null,
     endFrame: null,
@@ -418,18 +420,55 @@ export function getActiveShotTake(shot: DirectorShot | null | undefined): Direct
   return shot.takes[0] || null
 }
 
+export interface ShotTrimBounds {
+  /** 原始媒体完整时长（已出片时为当前激活成片总时长，未出片时为计划时长） */
+  sourceDur: number
+  /** 开头已裁剪秒数（>= 0） */
+  trimStart: number
+  /** 结尾已裁剪秒数（>= 0） */
+  trimEnd: number
+  /** 时间轴上实际生效的可见/播放/导出时长（>= 0.2，且严格不超过原片） */
+  visibleDur: number
+  /** 是否存在有效首尾裁剪 */
+  isTrimmed: boolean
+}
+
+export function getShotTrimBounds(shot: DirectorShot | null | undefined): ShotTrimBounds {
+  if (!shot) {
+    return { sourceDur: 5, trimStart: 0, trimEnd: 0, visibleDur: 5, isTrimmed: false }
+  }
+  const activeTake = getActiveShotTake(shot)
+  const hasTakeDur = Boolean(
+    activeTake && Number.isFinite(activeTake.durationSec) && (activeTake.durationSec as number) >= 0.2
+  )
+  const sourceDur = hasTakeDur
+    ? Number(activeTake!.durationSec)
+    : Math.max(0.4, Number(shot.durationSec) || 5)
+  if (!hasTakeDur) {
+    return { sourceDur, trimStart: 0, trimEnd: 0, visibleDur: sourceDur, isTrimmed: false }
+  }
+  const minVisible = Math.min(0.2, sourceDur)
+  const rawStart = Math.max(0, Number(shot.trimStartSec) || 0)
+  const trimStart = Math.min(rawStart, Math.max(0, sourceDur - minVisible))
+  const rawEnd = Math.max(0, Number(shot.trimEndSec) || 0)
+  const trimEnd = Math.min(rawEnd, Math.max(0, sourceDur - trimStart - minVisible))
+  const visibleDur = Math.max(minVisible, Number((sourceDur - trimStart - trimEnd).toFixed(3)))
+  return {
+    sourceDur,
+    trimStart: Number(trimStart.toFixed(3)),
+    trimEnd: Number(trimEnd.toFixed(3)),
+    visibleDur,
+    isTrimmed: trimStart > 0.01 || trimEnd > 0.01
+  }
+}
+
 /**
  * 计算分镜在时间轴上的实际占位时长：
  * - 尚未生成过成片（无 activeTake）：跟随右侧预期时长 shot.durationSec 实时变化；
- * - 已经生成过成片（有 activeTake）：按当前激活成片的实际长度展示。
+ * - 已经生成过成片（有 activeTake）：按当前激活成片的实际长度扣除首尾非破坏性裁剪后展示。
  */
 export function getShotTimelineDuration(shot: DirectorShot | null | undefined): number {
-  if (!shot) return 5
-  const activeTake = getActiveShotTake(shot)
-  if (activeTake && Number.isFinite(activeTake.durationSec) && (activeTake.durationSec as number) >= 0.4) {
-    return Number(activeTake.durationSec)
-  }
-  return Math.max(0.4, Number(shot.durationSec) || 5)
+  return getShotTrimBounds(shot).visibleDur
 }
 
 export function officialTagForAsset(kind: DirectorAssetKind, slotNumber: number): string {

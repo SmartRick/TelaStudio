@@ -14,7 +14,7 @@ import { DirectorQuickWorkshopModal } from '@/features/director/DirectorQuickWor
 import { MaskEditorModal } from '@/features/director/MaskEditorModal'
 import { DirectorAdvancedSheet } from '@/features/director/DirectorAdvancedSheet'
 import { ResizerHandle } from '@/components/studio/ResizerHandle'
-import { isTauriRuntime, telaApi, uploadBrowserFiles } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, isTauriRuntime, telaApi, uploadBrowserFiles } from '@/shared/lib/telaBridge'
 import { readLocalJson, writeLocalJson } from '@/shared/lib/studioStorage'
 import { useStudioStore } from '@/stores/useStudioStore'
 
@@ -360,7 +360,11 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
             onResize={setRightWidth}
             onReset={() => setRightWidth(DEFAULT_RIGHT)}
           />
-          <DirectorShotInspector width={rightWidth} onOpenWorkshop={handleOpenWorkshop} />
+          <DirectorShotInspector
+            width={rightWidth}
+            onOpenWorkshop={handleOpenWorkshop}
+            onOpenMaskEditor={handleOpenMaskEditor}
+          />
         </>
       )}
 
@@ -392,6 +396,7 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
       <MaskEditorModal
         open={maskModalOpen}
         imageUrl={maskImageUrl}
+        existingMaskUrl={activeShot?.maskRelPath ? buildMediaUrl(activeShot.maskRelPath) : null}
         initialFeather={activeShot?.maskFeather ?? 12}
         initialGrow={activeShot?.maskGrow ?? 0}
         initialDenoise={activeShot?.maskDenoise ?? 0.85}

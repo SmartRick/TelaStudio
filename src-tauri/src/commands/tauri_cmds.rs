@@ -236,8 +236,9 @@ pub async fn export_project_movie(
     out_path: Option<String>,
     scale_mode: Option<String>,
     mute_audio: Option<bool>,
+    upscaler: Option<String>,
 ) -> AppResult<String> {
-    ops::export_project_movie(&state, project_id, out_path, scale_mode, mute_audio).await
+    ops::export_project_movie(&state, project_id, out_path, scale_mode, mute_audio, upscaler).await
 }
 #[tauri::command]
 pub async fn export_project_pack(

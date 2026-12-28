@@ -551,14 +551,16 @@ export const telaApi = {
   exportProjectMovie: async (
     projectId: string,
     outPath?: string,
-    scaleMode?: 'native' | 'canvas' | '1080p' | '2x',
-    muteAudio?: boolean
+    scaleMode?: 'native' | 'canvas' | '1080p' | '2x' | 'upscale',
+    muteAudio?: boolean,
+    upscaler?: string | null
   ) => {
     const saved = await rpcInvoke<string>('export_project_movie', {
       projectId,
       outPath: outPath || null,
       scaleMode: scaleMode || null,
-      muteAudio: muteAudio ?? false
+      muteAudio: muteAudio ?? false,
+      upscaler: upscaler || null
     })
     if (!isTauriRuntime() && saved) {
       triggerBrowserDownload(saved)

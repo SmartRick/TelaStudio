@@ -124,6 +124,7 @@ interface StudioState {
   runBatch: (shotIds: string[]) => Promise<void>
   cancelRender: () => Promise<void>
   upscaleTake: (shotId: string, takeId: string, upscaler?: string) => Promise<void>
+  upscaleBatch: (items: Array<{ shotId: string; takeId: string }>, upscaler?: string) => Promise<void>
   clearJobError: (shotId: string) => void
   downloadPack: (packId: string) => Promise<void>
   downloadPackFile: (packId: string, fileId: string) => Promise<void>
@@ -1002,6 +1003,48 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (!msg.includes('已取消')) {
         get().pushToast('error', msg)
       }
+    }
+  },
+
+  upscaleBatch: async (items, upscaler = 'relayvsr') => {
+    const proj = get().activeProject
+    if (!proj || items.length === 0) return
+    await get().flushSave()
+    let completed = 0
+    for (const item of items) {
+      const latestProj = get().activeProject
+      if (!latestProj || latestProj.id !== proj.id) break
+      try {
+        const updated = await telaApi.upscaleShotTake(
+          proj.id,
+          item.shotId,
+          item.takeId,
+          upscaler
+        )
+        completed += 1
+        set({
+          activeProject: get().activeProject?.id === updated.id ? updated : get().activeProject,
+          dirty: false
+        })
+      } catch (err) {
+        const msg = String(err)
+        if (msg.includes('已取消')) {
+          break
+        }
+        get().pushToast('error', `批量超清中断：${msg}`)
+        break
+      }
+    }
+    try {
+      const projects = await telaApi.listProjects()
+      set({ projects })
+      await get().refreshEngineStatus()
+    } catch {
+      // ignore
+    }
+    if (completed > 0) {
+      const tag = upscaler === 'relayvsr-x4' ? '4x' : '2x'
+      get().pushToast('success', `批量 ${tag} 超清已完成 ${completed}/${items.length} 个分镜`)
     }
   },
 

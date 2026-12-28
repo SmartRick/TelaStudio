@@ -13,6 +13,7 @@ import {
   createShotId,
   getActiveShotTake,
   getShotTimelineDuration,
+  getShotTrimBounds,
   isProjectRelPathReferenced,
   MAX_SHOT_DURATION_SEC,
   parseScriptToShots,
@@ -70,11 +71,15 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       const effAudio = shot.audioOverride ? shot.audioMode : project.canvas.audioMode
 
       const hasTake = Boolean(take)
+      const trimBounds = getShotTrimBounds(shot)
       return {
         id: shot.id,
         title: shot.title,
         prompt: shot.prompt,
-        durationSec: getShotTimelineDuration(shot),
+        durationSec: trimBounds.visibleDur,
+        sourceDurationSec: trimBounds.sourceDur,
+        trimStartSec: trimBounds.trimStart,
+        trimEndSec: trimBounds.trimEnd,
         modeLabel,
         thumbUrl,
         selectedForRun: shot.selectedForRun,
@@ -154,38 +159,100 @@ export const DirectorTimelineDock: React.FC<Props> = ({
   }
 
   const handleSplitShot = (shotId?: string, playheadSec?: number) => {
-    const targetId = shotId || activeShotId || project.shots[0]?.id
+    // 若未指定具体分镜（如工具栏剃刀或 Ctrl+B），按当前播放头位置精确锁定命中的分镜
+    let targetId = shotId
+    if (!targetId && playheadSec !== undefined) {
+      let acc = 0
+      for (const s of project.shots) {
+        const dur = getShotTimelineDuration(s)
+        if (playheadSec >= acc - 0.001 && playheadSec < acc + dur - 0.001) {
+          targetId = s.id
+          break
+        }
+        acc += dur
+      }
+    }
+    targetId = targetId || activeShotId || project.shots[0]?.id
     const idx = project.shots.findIndex((s) => s.id === targetId)
     if (idx < 0) return
+
     const shot = project.shots[idx]
-    const totalDur = getShotTimelineDuration(shot)
-    if (totalDur < 2) {
-      pushToast('info', '当前分镜时长过短，无法继续拆分')
+    const bounds = getShotTrimBounds(shot)
+    const totalDur = bounds.visibleDur
+    if (totalDur < 0.6) {
+      pushToast('info', '当前分镜有效时长过短（< 0.6s），无法继续切分')
       return
     }
-    let localCur = monitorRef.current?.getCurrentShotTime() || 0
+
+    let shotStartSec = 0
+    for (let i = 0; i < idx; i++) {
+      shotStartSec += getShotTimelineDuration(project.shots[i])
+    }
+
+    let localCur = shot.id === activeShotId ? monitorRef.current?.getCurrentShotTime() || 0 : 0
     if (playheadSec !== undefined) {
-      let acc = 0
-      for (let i = 0; i < idx; i++) {
-        acc += getShotTimelineDuration(project.shots[i])
-      }
-      const derived = playheadSec - acc
-      if (derived >= 0.5 && derived <= totalDur - 0.5) {
+      const derived = playheadSec - shotStartSec
+      if (derived >= 0.25 && derived <= totalDur - 0.25) {
         localCur = derived
       }
     }
-    const splitAt =
-      localCur >= 1 && localCur <= totalDur - 1
-        ? Math.round(localCur * 2) / 2
-        : Math.round((totalDur / 2) * 2) / 2
-    const durA = Math.max(1, splitAt)
-    const durB = Math.max(1, Number((totalDur - durA).toFixed(1)))
+
+    const activeTake = getActiveShotTake(shot)
+    const minSeg = activeTake ? 0.25 : 0.5
+    const rawSplit =
+      localCur >= minSeg && localCur <= totalDur - minSeg
+        ? localCur
+        : totalDur / 2
+    const durA = activeTake
+      ? Number(rawSplit.toFixed(2))
+      : Math.max(0.5, Number((Math.round(rawSplit * 2) / 2).toFixed(1)))
+    const durB = Number(Math.max(0.2, totalDur - durA).toFixed(2))
+
+    if (activeTake) {
+      // 已出片分镜：无损共享原片并自动切分首尾入出点，不丢失已生成视频，且两端仍可向外拉回
+      const splitPointInSource = Number((bounds.trimStart + durA).toFixed(3))
+      const firstTrimEnd = Number(Math.max(0, bounds.sourceDur - splitPointInSource).toFixed(3))
+      const firstHalf: DirectorShot = {
+        ...shot,
+        durationSec: durA,
+        trimStartSec: bounds.trimStart,
+        trimEndSec: firstTrimEnd,
+        sourceEndSec:
+          shot.sourceStartSec != null
+            ? Number((shot.sourceStartSec + durA).toFixed(2))
+            : shot.sourceEndSec
+      }
+      const secondHalf: DirectorShot = {
+        ...shot,
+        id: createShotId(),
+        title: `${shot.title}-2`,
+        durationSec: durB,
+        trimStartSec: splitPointInSource,
+        trimEndSec: bounds.trimEnd,
+        sourceStartSec:
+          shot.sourceStartSec != null ? Number((shot.sourceStartSec + durA).toFixed(2)) : null,
+        continuityFromPrev: false,
+        takes: shot.takes.map((t) => ({ ...t })),
+        activeTakeId: activeTake.id
+      }
+      updateProject((p) => {
+        const next = [...p.shots]
+        next[idx] = firstHalf
+        next.splice(idx + 1, 0, secondHalf)
+        return { ...p, shots: next }
+      })
+      setActiveShotId(secondHalf.id)
+      pushToast('success', `已将「${shot.title}」无损切分为 ${durA.toFixed(1)}s + ${durB.toFixed(1)}s 两段`)
+      return
+    }
 
     const second: DirectorShot = {
       ...shot,
       id: createShotId(),
       title: `${shot.title}-2`,
       durationSec: durB,
+      trimStartSec: 0,
+      trimEndSec: 0,
       sourceStartSec:
         shot.sourceStartSec != null ? Number((shot.sourceStartSec + durA).toFixed(2)) : null,
       continuityFromPrev: true,
@@ -197,6 +264,8 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       next[idx] = {
         ...shot,
         durationSec: durA,
+        trimStartSec: 0,
+        trimEndSec: 0,
         sourceEndSec:
           shot.sourceStartSec != null
             ? Number((shot.sourceStartSec + durA).toFixed(2))
@@ -446,6 +515,7 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       onSetVolume={(v) => monitorRef.current?.setVolume(v)}
       onToggleFullscreen={() => monitorRef.current?.toggleFullscreen()}
       onSelectShot={setActiveShotId}
+      onJumpAndPlayShot={(shotId) => monitorRef.current?.jumpAndPlayShot(shotId)}
       onAddShot={handleAddShot}
       onInsertShotAt={handleInsertShotAt}
       onDuplicateShot={handleDuplicateShot}
@@ -456,6 +526,14 @@ export const DirectorTimelineDock: React.FC<Props> = ({
         updateProject((p) => ({
           ...p,
           shots: p.shots.map((s) => (s.id === shotId ? { ...s, durationSec: nextDur } : s))
+        }))
+      }
+      onTrimShot={(shotId, trimStartSec, trimEndSec) =>
+        updateProject((p) => ({
+          ...p,
+          shots: p.shots.map((s) =>
+            s.id === shotId ? { ...s, trimStartSec, trimEndSec } : s
+          )
         }))
       }
       getMaxShotDuration={() => MAX_SHOT_DURATION_SEC}
