@@ -118,7 +118,10 @@ pub(super) async fn tool_director_update_project(ctx: &McpContext, args: &Value)
 
     if let Some(pipe) = args.get("pipeline").and_then(|v| v.as_object()) {
         if let Some(preset) = pipe.get("preset").and_then(|v| v.as_str()) {
-            if matches!(preset, "turbo_draft" | "standard" | "spectral_fast" | "master_vsr") {
+            if matches!(
+                preset,
+                "turbo_draft" | "standard" | "spectral_fast" | "master_vsr" | "custom"
+            ) {
                 proj.pipeline.preset = preset.to_string();
             }
         }

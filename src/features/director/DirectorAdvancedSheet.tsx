@@ -19,7 +19,9 @@ import { Badge } from '@/components/ui/badge'
 import { Input, Textarea } from '@/components/ui/input'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue, Slider } from '@/components/ui/controls'
 import { Switch } from '@/components/ui/primitives'
+import { detectMatchingPreset, QUALITY_PRESETS } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
+import { cn } from '@/lib/utils'
 
 interface Props {
   open: boolean
@@ -59,25 +61,92 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
     )
   })
   const currentSampler = VALID_SAMPLERS.has(pipe.sampler) ? pipe.sampler : 'euler'
+  const activePresetKey =
+    pipe.preset === 'custom' ? 'custom' : detectMatchingPreset(pipe)
 
-  const patchPipe = (patch: Partial<typeof pipe>) => {
+  const applyPreset = (key: (typeof QUALITY_PRESETS)[number]['key']) => {
+    const found = QUALITY_PRESETS.find((q) => q.key === key)
+    if (!found) return
     updateProject((p) => ({
       ...p,
-      pipeline: { ...p.pipeline, ...patch }
+      pipeline: { ...p.pipeline, ...found.patch }
     }))
+  }
+
+  const patchPipe = (patch: Partial<typeof pipe>) => {
+    updateProject((p) => {
+      const next = { ...p.pipeline, ...patch }
+      // 防止同时开启光谱加速与 LiteCa 步数缓存导致轨迹漂移
+      if (patch.spectralMode && patch.spectralMode !== 'off' && next.stepCache === 'liteca') {
+        next.stepCache = 'off'
+      } else if (patch.stepCache === 'liteca' && next.spectralMode !== 'off') {
+        next.spectralMode = 'off'
+      }
+      next.preset = detectMatchingPreset(next)
+      return {
+        ...p,
+        pipeline: next
+      }
+    })
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-3xl max-h-[86vh] flex flex-col gap-0 p-0 overflow-hidden">
         <DialogHeader className="border-b border-[var(--studio-border)] px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex size-9 items-center justify-center rounded-xl bg-blue-500/12 text-[var(--studio-accent)]">
-              <IconAdjustments className="size-5" />
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex size-9 items-center justify-center rounded-xl bg-blue-500/12 text-[var(--studio-accent)]">
+                  <IconAdjustments className="size-5" />
+                </div>
+                <div>
+                  <DialogTitle>出片模式与高级参数</DialogTitle>
+                  <DialogDescription>
+                    选择预设自动填充推荐参数；手动修改后自动切换为「自定义」，点任一预设即可切回
+                  </DialogDescription>
+                </div>
+              </div>
+              <Badge variant={activePresetKey === 'custom' ? 'accent' : 'secondary'}>
+                {activePresetKey === 'custom'
+                  ? '当前：自定义'
+                  : `当前：${QUALITY_PRESETS.find((q) => q.key === activePresetKey)?.label || '预设'}`}
+              </Badge>
             </div>
-            <div>
-              <DialogTitle>高级渲染参数</DialogTitle>
-              <DialogDescription>微调采样步数、负向提示词、加速策略、超清联动与主模型权重</DialogDescription>
+
+            {/* 顶部模式快速切换栏 */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {QUALITY_PRESETS.map((q) => {
+                const active = activePresetKey === q.key
+                return (
+                  <button
+                    key={q.key}
+                    type="button"
+                    onClick={() => applyPreset(q.key)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition cursor-pointer',
+                      active
+                        ? 'border-[var(--studio-accent)] bg-[var(--studio-accent)] text-white shadow-xs'
+                        : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)] text-foreground hover:border-[var(--studio-accent)]/60'
+                    )}
+                  >
+                    <span>{q.label}</span>
+                    <span
+                      className={cn(
+                        'font-mono text-[10.5px]',
+                        active ? 'opacity-90' : 'text-muted-foreground'
+                      )}
+                    >
+                      {q.summary}
+                    </span>
+                  </button>
+                )
+              })}
+              {activePresetKey === 'custom' && (
+                <span className="inline-flex items-center rounded-full border border-[var(--studio-accent)]/50 bg-blue-500/10 px-3 py-1 text-xs font-semibold text-[var(--studio-accent)]">
+                  自定义
+                </span>
+              )}
             </div>
           </div>
         </DialogHeader>
@@ -199,7 +268,9 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
                   onCheckedChange={(checked) =>
                     patchPipe({
                       useTurboLora: checked,
-                      cfg: checked ? 1.0 : Math.max(4.5, pipe.cfg)
+                      cfg: checked ? 1.0 : Math.max(3.5, pipe.cfg),
+                      steps: checked ? 6 : Math.max(20, pipe.steps),
+                      sampler: checked ? 'lcm' : 'euler'
                     })
                   }
                 />

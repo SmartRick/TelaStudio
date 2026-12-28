@@ -285,6 +285,8 @@ fn test_cfg_gt_1_auto_injects_prompt_neg_and_lora_none() {
     proj.pipeline.steps = 25;
     proj.pipeline.cfg = 5.0;
     proj.pipeline.sampler = "heun".into(); // legacy invalid sampler
+    proj.pipeline.spectral_mode = "on".into();
+    proj.pipeline.step_cache = "liteca".into(); // spectral + liteca collision must be blocked
 
     let compiled =
         compile_shot_video_request(&paths, &proj, 0, &inv, "auto", None, None).unwrap();
@@ -293,6 +295,10 @@ fn test_cfg_gt_1_auto_injects_prompt_neg_and_lora_none() {
     assert_eq!(compiled.body["sampler"], json!("euler"));
     let opts: Vec<String> = serde_json::from_value(compiled.body["options"].clone()).unwrap();
     assert!(opts.iter().any(|o| o == "lora=none"));
+    assert!(opts.iter().any(|o| o == &format!("guidance={DEFAULT_CFG_GUIDANCE}")));
+    assert!(opts.iter().any(|o| o == "shift=6/3"));
+    assert!(opts.iter().any(|o| o == "spectral=on"));
+    assert!(!opts.iter().any(|o| o == "step-cache=liteca"));
 }
 
 #[test]

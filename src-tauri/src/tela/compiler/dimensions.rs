@@ -3,6 +3,12 @@
 /// Viggle Remake 官方推荐 6 步时间节点表（对齐 runtime/tela/presets/viggle-remake.txt）
 pub const VIGGLE_REMAKE_KNOTS: &str = "1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0";
 
+/// Pika H3 Flex 6 步极速官方时间节点表（对齐 runtime/tela/presets/default.txt）
+pub const PIKA_FLEX_KNOTS: &str = "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0";
+
+/// 当 CFG > 1.0 时自动注入的 TELA 稳定引导管线（防止 Flow Matching 早期步范数爆炸导致的彩色条纹乱闪）
+pub const DEFAULT_CFG_GUIDANCE: &str = "zero-star,tcfg,norm=1.0";
+
 /// 判断是否为内置 8 步蒸馏的 FastH3-OmniRef 主模型（严禁再叠加第二层 Turbo LoRA）
 pub fn is_fasth3_model(model_name: &str) -> bool {
     model_name.to_ascii_lowercase().contains("fasth3")

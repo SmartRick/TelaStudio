@@ -15,8 +15,8 @@ use crate::tela::doctor::{is_special_non_style_lora, validate_upscaler_ready, Mo
 pub use dimensions::{
     compute_canvas_dimensions, compute_image_dimensions, is_4bit_model, is_fasth3_model,
     sanitize_sampler, snap_minimax_frames, AUTO_WINDOW_TRIGGER_FRAMES, DEFAULT_AUTO_WINDOW_FRAMES,
-    DEFAULT_AUTO_WINDOW_OVERLAP, DEFAULT_NEGATIVE_PROMPT, MAX_MINIMAX_FRAMES,
-    MAX_SHOT_DURATION_SEC, VIGGLE_REMAKE_KNOTS,
+    DEFAULT_AUTO_WINDOW_OVERLAP, DEFAULT_CFG_GUIDANCE, DEFAULT_NEGATIVE_PROMPT, MAX_MINIMAX_FRAMES,
+    MAX_SHOT_DURATION_SEC, PIKA_FLEX_KNOTS, VIGGLE_REMAKE_KNOTS,
 };
 use dimensions::{is_multistep_sampler, supports_liteca_sampler, supports_spectral_sampler};
 use mentions::{
@@ -284,7 +284,9 @@ pub fn compile_shot_video_request(
     let mut effective_sampler = sanitize_sampler(&project.pipeline.sampler);
     let mut applied_any_lora = false;
     let mut applied_dwd_adapter = false;
-    let mut use_remake_knots = false;
+    let mut use_explicit_knots = false;
+    let mut has_shift_opt = false;
+    let mut has_spark_opt = false;
 
     // 局部重绘蒙版与人脸修复（TELA --mask 必须配套 --canvas，且不可与 --dub 同时开启）
     let mut has_mask = false;
@@ -425,9 +427,10 @@ pub fn compile_shot_video_request(
     if shot.remake_enabled {
         effective_sampler = "euler";
         effective_steps = 0; // 由官方 knots 精确控制 6 步日程
-        use_remake_knots = true;
+        use_explicit_knots = true;
         options.push(format!("knots={VIGGLE_REMAKE_KNOTS}"));
         options.push("spark=on".to_string());
+        has_spark_opt = true;
         if !has_windowing {
             options.push("keyframe-until=0.9".to_string());
         }
@@ -491,13 +494,24 @@ pub fn compile_shot_video_request(
                     effective_sampler = "euler";
                     options.push("shift=12/3".to_string());
                     options.push("spark=on".to_string());
+                    has_shift_opt = true;
+                    has_spark_opt = true;
                 } else if project.pipeline.preset == "turbo_draft" {
                     if low_lora.contains("8step") {
                         effective_steps = 8;
                         effective_sampler = "euler";
                     } else if low_lora.contains("pika_h3_flex") {
-                        effective_steps = 6;
+                        // 对齐官方 runtime/tela/presets/default.txt：Pika Flex 使用官方 6 步 knots + spark=on
                         effective_sampler = "lcm";
+                        if !has_windowing {
+                            effective_steps = 0;
+                            use_explicit_knots = true;
+                            options.push(format!("knots={PIKA_FLEX_KNOTS}"));
+                            options.push("spark=on".to_string());
+                            has_spark_opt = true;
+                        } else {
+                            effective_steps = 6;
+                        }
                     }
                 }
                 let strength = project.pipeline.turbo_strength.clamp(0.1, 2.0);
@@ -598,7 +612,9 @@ pub fn compile_shot_video_request(
 
     // CFG 与负向提示词：
     // 1) Turbo LoRA / DWD / FastH3 / Viggle Remake / 滑窗模式强制 cfg=1.0
-    // 2) cfg > 1.0 时 TELA 强制要求非空 prompt_neg，若用户留空则自动注入默认画质保护负向词
+    // 2) cfg > 1.0 时：
+    //    - TELA 强制要求非空 prompt_neg，留空自动注入默认画质保护负向词
+    //    - 自动注入官方稳定引导 `guidance=zero-star,tcfg,norm=1.0` 与匹配 shift（防止高 CFG 范数爆炸产生彩色横条纹乱闪）
     let effective_cfg = if project.pipeline.use_turbo_lora
         || has_windowing
         || is_fasth3
@@ -620,6 +636,21 @@ pub fn compile_shot_video_request(
             neg
         };
         obj.insert("prompt_neg".into(), json!(final_neg));
+        if !has_windowing {
+            options.push(format!("guidance={DEFAULT_CFG_GUIDANCE}"));
+        }
+        if !has_shift_opt {
+            options.push(if effective_cfg >= 4.0 {
+                "shift=6/3".to_string()
+            } else {
+                "shift=12/3".to_string()
+            });
+        }
+        if !has_spark_opt {
+            options.push("spark=on".to_string());
+        }
+    } else if !has_shift_opt && !use_explicit_knots && !applied_dwd_adapter {
+        options.push("shift=12/3".to_string());
     }
 
     // 多窗长视频：通过 TELA 原生 options 传递 window-frames/window-overlap（同时兼容 tela serve 与 CLI），
@@ -655,12 +686,13 @@ pub fn compile_shot_video_request(
         options.push(format!("spectral={}", project.pipeline.spectral_mode));
     }
 
-    if !use_remake_knots && effective_steps > 0 {
+    if !use_explicit_knots && effective_steps > 0 {
         obj.insert("steps".into(), json!(effective_steps));
     }
     obj.insert("sampler".into(), json!(effective_sampler));
 
-    // 步数缓存：liteca 需确定性 ODE 采样器且 >= 10 步；滑窗 / ControlNet / DWD 模式不开启
+    // 步数缓存：liteca 需确定性 ODE 采样器且 >= 10 步；
+    // 实测同时开启 spectral（中途 DCT 变分辨率）+ liteca（固定形态多项式外推）会导致参考条件漂移与画面黄化崩坏，故互斥保护。
     if !has_windowing
         && !has_controlnet
         && !applied_dwd_adapter
@@ -669,7 +701,11 @@ pub fn compile_shot_video_request(
     {
         let cache = project.pipeline.step_cache.as_str();
         let allow_cache = match cache {
-            "liteca" => effective_steps >= 10 && supports_liteca_sampler(effective_sampler),
+            "liteca" => {
+                !can_use_spectral
+                    && effective_steps >= 10
+                    && supports_liteca_sampler(effective_sampler)
+            }
             "tea" => effective_steps >= 6 && effective_sampler != "res_2s",
             _ => false,
         };

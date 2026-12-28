@@ -404,7 +404,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "pipeline": {
                         "type": "object",
                         "properties": {
-                            "preset": { "type": "string", "enum": ["turbo_draft", "spectral_fast", "standard", "master_vsr"] },
+                            "preset": { "type": "string", "enum": ["turbo_draft", "spectral_fast", "standard", "master_vsr", "custom"] },
                             "steps": { "type": "integer" },
                             "cfg": { "type": "number" },
                             "negativePrompt": { "type": "string" },

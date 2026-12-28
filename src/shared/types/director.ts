@@ -2,7 +2,12 @@ export type DirectorShotMode = 't2v' | 'i2v' | 'fl2v' | 'r2v' | 'v2v' | 'rv2v'
 export type DirectorAssetKind = 'image' | 'video' | 'audio'
 export type DirectorAudioMode = 'generate' | 'source' | 'mute'
 export type DirectorAudioTrackRole = 'sfx' | 'voice' | 'bgm'
-export type DirectorQualityPreset = 'turbo_draft' | 'standard' | 'spectral_fast' | 'master_vsr'
+export type DirectorQualityPreset =
+  | 'turbo_draft'
+  | 'standard'
+  | 'spectral_fast'
+  | 'master_vsr'
+  | 'custom'
 export type DirectorRefImageSize = 'match' | '1024' | '1280' | '1536' | 'max'
 
 export type McpAccessMode = 'read_only' | 'full'

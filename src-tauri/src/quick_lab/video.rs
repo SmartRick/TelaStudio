@@ -22,7 +22,7 @@ use crate::quick_lab::{
 use crate::tela::compiler::{
     compute_canvas_dimensions, is_4bit_model, is_fasth3_model, snap_minimax_frames,
     AUTO_WINDOW_TRIGGER_FRAMES, DEFAULT_AUTO_WINDOW_FRAMES, DEFAULT_AUTO_WINDOW_OVERLAP,
-    DEFAULT_NEGATIVE_PROMPT,
+    DEFAULT_CFG_GUIDANCE, DEFAULT_NEGATIVE_PROMPT, PIKA_FLEX_KNOTS,
 };
 use crate::tela::controller::{ProgressReporter, RenderController};
 use crate::tela::doctor::{scan_model_inventory, validate_upscaler_ready, ModelInventory};
@@ -550,6 +550,11 @@ pub(super) fn apply_quick_video_preset_options(
                 } else if low.contains("8step") {
                     obj.insert("steps".into(), json!(8));
                     obj.insert("sampler".into(), json!("euler"));
+                    options.push("shift=12/3".into());
+                } else if low.contains("pika_h3_flex") && !use_windowing {
+                    obj.insert("sampler".into(), json!("lcm"));
+                    options.push(format!("knots={PIKA_FLEX_KNOTS}"));
+                    options.push("spark=on".into());
                 } else {
                     obj.insert("steps".into(), json!(6));
                     obj.insert("sampler".into(), json!("lcm"));
@@ -557,8 +562,9 @@ pub(super) fn apply_quick_video_preset_options(
                 let mode = if use_branch_lora { "branch" } else { "fold" };
                 options.push(format!("lora={lora}:1.00:{mode}"));
             } else {
-                obj.insert("steps".into(), json!(16));
+                obj.insert("steps".into(), json!(20));
                 obj.insert("sampler".into(), json!("euler"));
+                options.push("shift=12/3".into());
                 options.push("lora=none".into());
             }
         };
@@ -577,32 +583,38 @@ pub(super) fn apply_quick_video_preset_options(
         }
     } else {
         match preset {
+            // 均衡细节（实测最优）：20步 + CFG=1.0 + res_multistep + LiteCa，零彩色条纹、零黄化漂移
             "spectral_fast" => {
-                obj.insert("steps".into(), json!(14));
-                obj.insert("cfg".into(), json!(4.5));
-                obj.insert("sampler".into(), json!("euler"));
-                obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
+                obj.insert("steps".into(), json!(20));
+                obj.insert("cfg".into(), json!(1.0));
+                obj.insert("sampler".into(), json!("res_multistep"));
                 options.push("lora=none".into());
-                options.push("spectral=on".into());
+                options.push("shift=12/3".into());
                 options.push("step-cache=liteca".into());
             }
+            // 标准成片（实测最优）：22步 + CFG=3.5 + zero-star,tcfg,norm=1.0 稳定引导，彻底消除彩色条纹爆炸
             "standard" => {
-                obj.insert("steps".into(), json!(25));
-                obj.insert("cfg".into(), json!(5.0));
+                obj.insert("steps".into(), json!(22));
+                obj.insert("cfg".into(), json!(3.5));
                 obj.insert("sampler".into(), json!("euler"));
                 obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
                 options.push("lora=none".into());
+                options.push(format!("guidance={DEFAULT_CFG_GUIDANCE}"));
+                options.push("shift=12/3".into());
+                options.push("spark=on".into());
             }
+            // 2x 超清母带（实测最优）：20步 + CFG=3.0 + 稳定引导先出干净母片，再联动 RelayVSR 2x
             "master_vsr" => {
                 let valid_up = validate_upscaler_ready(inv, "relayvsr")?;
                 active_upscaler = Some(valid_up.clone());
                 obj.insert("steps".into(), json!(20));
-                obj.insert("cfg".into(), json!(5.0));
+                obj.insert("cfg".into(), json!(3.0));
                 obj.insert("sampler".into(), json!("euler"));
                 obj.insert("prompt_neg".into(), json!(DEFAULT_NEGATIVE_PROMPT));
                 options.push("lora=none".into());
-                options.push("spectral=on".into());
-                options.push("step-cache=liteca".into());
+                options.push(format!("guidance={DEFAULT_CFG_GUIDANCE}"));
+                options.push("shift=12/3".into());
+                options.push("spark=on".into());
                 options.push(format!("upscaler={valid_up}"));
             }
             _ => {

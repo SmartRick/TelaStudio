@@ -105,11 +105,13 @@ fn test_quick_video_short_keeps_standard_cfg() {
     )
     .unwrap();
     assert!(up.is_none());
-    assert_eq!(body["cfg"], json!(5.0));
-    assert_eq!(body["steps"], json!(25));
+    assert_eq!(body["cfg"], json!(3.5));
+    assert_eq!(body["steps"], json!(22));
     assert!(body.get("prompt_neg").is_some());
     let opts: Vec<String> = serde_json::from_value(body["options"].clone()).unwrap();
     assert!(!opts.iter().any(|o| o.starts_with("window-frames=")));
+    assert!(opts.iter().any(|o| o.starts_with("guidance=zero-star")));
+    assert!(opts.iter().any(|o| o == "shift=12/3"));
 }
 
 #[test]

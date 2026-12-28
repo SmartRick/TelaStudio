@@ -43,6 +43,7 @@ import { isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
   ASPECT_RATIO_OPTIONS,
   computeCanvasDimensions,
+  detectMatchingPreset,
   QUALITY_PRESETS
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
@@ -102,8 +103,13 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
     project.canvas.customWidth,
     project.canvas.customHeight
   )
+  const effectivePresetKey =
+    project.pipeline.preset === 'custom'
+      ? 'custom'
+      : detectMatchingPreset(project.pipeline)
+  const isCustomPreset = effectivePresetKey === 'custom'
   const activePreset =
-    QUALITY_PRESETS.find((q) => q.key === project.pipeline.preset) || QUALITY_PRESETS[0]
+    QUALITY_PRESETS.find((q) => q.key === effectivePresetKey) || null
 
   const commitTitle = () => {
     setEditingTitle(false)
@@ -453,17 +459,33 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
           <PopoverTrigger asChild>
             <button
               type="button"
-              className="inline-flex h-9 items-center gap-2 rounded-full border border-[var(--studio-border)] bg-[var(--studio-surface-2)] px-3.5 text-[13px] font-medium text-foreground transition-colors hover:bg-[var(--studio-surface-3)] cursor-pointer"
+              className={cn(
+                'inline-flex h-9 items-center gap-2 rounded-full border px-3.5 text-[13px] font-medium transition-colors cursor-pointer',
+                isCustomPreset
+                  ? 'border-[var(--studio-accent)]/60 bg-blue-500/10 text-foreground hover:bg-blue-500/15'
+                  : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)] text-foreground hover:bg-[var(--studio-surface-3)]'
+              )}
             >
-              <Sparkles className="size-4 text-[var(--studio-accent)]" />
-              <span>{activePreset.label}</span>
+              {isCustomPreset ? (
+                <SlidersHorizontal className="size-3.5 text-[var(--studio-accent)]" />
+              ) : (
+                <Sparkles className="size-4 text-[var(--studio-accent)]" />
+              )}
+              <span>{activePreset ? activePreset.label : '自定义模式'}</span>
               <ChevronDown className="size-3.5 opacity-60" />
             </button>
           </PopoverTrigger>
-          <PopoverContent align="center" className="w-80 p-3 flex flex-col gap-2">
-            <div className="px-1 text-xs font-semibold text-muted-foreground">选择出片模式</div>
+          <PopoverContent align="center" className="w-84 p-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-xs font-semibold text-muted-foreground">出片模式</span>
+              {isCustomPreset && (
+                <span className="rounded-full bg-blue-500/12 px-2 py-0.5 text-[11px] font-medium text-[var(--studio-accent)]">
+                  已自定义 · 点预设可切回
+                </span>
+              )}
+            </div>
             {QUALITY_PRESETS.map((preset) => {
-              const active = project.pipeline.preset === preset.key
+              const active = !isCustomPreset && effectivePresetKey === preset.key
               return (
                 <button
                   key={preset.key}
@@ -473,7 +495,7 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
                     setPresetOpen(false)
                   }}
                   className={cn(
-                    'flex w-full items-start gap-3 rounded-xl border p-3 text-left transition cursor-pointer',
+                    'flex w-full items-start gap-3 rounded-xl border p-2.5 text-left transition cursor-pointer',
                     active
                       ? 'border-[var(--studio-accent)] bg-blue-500/8'
                       : 'border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 hover:bg-[var(--studio-surface-2)]'
@@ -490,7 +512,12 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
                     {active ? <Check className="size-3.5" /> : preset.badge}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-semibold text-foreground">{preset.label}</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-foreground">{preset.label}</span>
+                      <span className="font-mono text-[10.5px] text-muted-foreground">
+                        {preset.summary}
+                      </span>
+                    </div>
                     <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                       {preset.desc}
                     </div>
@@ -498,17 +525,41 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
                 </button>
               )
             })}
+
+            <div className="mt-0.5 border-t border-[var(--studio-border)] pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPresetOpen(false)
+                  onOpenAdvanced()
+                }}
+                className={cn(
+                  'flex w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-left transition cursor-pointer',
+                  isCustomPreset
+                    ? 'border-[var(--studio-accent)] bg-blue-500/8'
+                    : 'border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/35 hover:border-[var(--studio-accent)]/60 hover:bg-[var(--studio-surface-2)]'
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <SlidersHorizontal className="size-4 shrink-0 text-[var(--studio-accent)]" />
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-foreground">
+                      {isCustomPreset ? '调整自定义参数' : '自定义高级参数…'}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-muted-foreground">
+                      {project.pipeline.useTurboLora
+                        ? `极速加速 · ${project.pipeline.turboEngine || 'auto'}`
+                        : `${project.pipeline.steps}步 · CFG ${project.pipeline.cfg} · ${project.pipeline.sampler}`}
+                    </div>
+                  </div>
+                </div>
+                <span className="shrink-0 text-xs font-medium text-[var(--studio-accent)]">
+                  打开
+                </span>
+              </button>
+            </div>
           </PopoverContent>
         </Popover>
-
-        <button
-          type="button"
-          onClick={onOpenAdvanced}
-          className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--studio-border)] bg-[var(--studio-surface-2)] px-3.5 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-[var(--studio-surface-3)] hover:text-foreground cursor-pointer"
-        >
-          <SlidersHorizontal className="size-4" />
-          <span className="hidden xl:inline">高级参数</span>
-        </button>
       </div>
 
       {/* 右侧弹性拖拽区 */}

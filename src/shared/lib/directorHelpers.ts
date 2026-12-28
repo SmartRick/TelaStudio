@@ -41,19 +41,21 @@ export const SHOT_MODE_OPTIONS: Array<{
 ]
 
 export const QUALITY_PRESETS: Array<{
-  key: DirectorQualityPreset
+  key: Exclude<DirectorQualityPreset, 'custom'>
   label: string
   short: string
   desc: string
   badge: string
+  summary: string
   patch: Partial<DirectorPipelineConfig>
 }> = [
   {
     key: 'turbo_draft',
     label: '极速样片',
     short: '极速',
-    desc: '6-8 步加速，快速验证构图、运镜与对白节奏',
+    desc: '4–6 步蒸馏极速出片，高还原度验证构图、运镜与对白节奏',
     badge: '快',
+    summary: '极速加速 · CFG 1.0',
     patch: {
       preset: 'turbo_draft',
       steps: 6,
@@ -63,65 +65,100 @@ export const QUALITY_PRESETS: Array<{
       turboStrength: 1.0,
       spectralMode: 'off',
       stepCache: 'off',
-      upscaler: 'none'
+      upscaler: 'none',
+      latentUpscaler: 'none'
     }
   },
   {
     key: 'spectral_fast',
     label: '细节增强',
     short: '增强',
-    desc: '光谱粗到细加速，兼顾速度与画面细节锐度',
+    desc: '20 步原版权重 + 多步特征缓存，兼顾速度、参考还原与清晰质感',
     badge: '匀',
+    summary: '20步 · CFG 1.0 · LiteCa',
     patch: {
       preset: 'spectral_fast',
-      steps: 14,
-      cfg: 4.5,
-      sampler: 'euler',
+      steps: 20,
+      cfg: 1.0,
+      sampler: 'res_multistep',
       useTurboLora: false,
       turboStrength: 0,
-      spectralMode: 'on',
+      spectralMode: 'off',
       stepCache: 'liteca',
-      upscaler: 'none'
+      upscaler: 'none',
+      latentUpscaler: 'none'
     }
   },
   {
     key: 'standard',
     label: '标准成片',
     short: '标准',
-    desc: '25 步满血采样，电影质感与立体声效果拉满',
+    desc: '22 步原版满血采样 + 稳定引导，强文本遵循、光影与动态最稳',
     badge: '稳',
+    summary: '22步 · CFG 3.5 · 稳定引导',
     patch: {
       preset: 'standard',
-      steps: 25,
-      cfg: 5.0,
+      steps: 22,
+      cfg: 3.5,
       sampler: 'euler',
       useTurboLora: false,
       turboStrength: 0,
       spectralMode: 'off',
       stepCache: 'off',
-      upscaler: 'none'
+      upscaler: 'none',
+      latentUpscaler: 'none'
     }
   },
   {
     key: 'master_vsr',
     label: '2x 超清母带',
     short: '2x超清',
-    desc: '成片后联动 RelayVSR 2x 高清放大，保留音轨',
+    desc: '20 步稳定引导出片后联动 RelayVSR 2x 超清放大，保留立体声音轨',
     badge: '2x',
+    summary: '20步 · CFG 3.0 · 2x超清',
     patch: {
       preset: 'master_vsr',
       steps: 20,
-      cfg: 5.0,
+      cfg: 3.0,
       sampler: 'euler',
       useTurboLora: false,
       turboStrength: 0,
-      spectralMode: 'on',
-      stepCache: 'liteca',
+      spectralMode: 'off',
+      stepCache: 'off',
       upscaler: 'relayvsr',
       latentUpscaler: 'none'
     }
   }
 ]
+
+/** 根据当前管线核心参数自动判断是否匹配某一内置模式，若用户已手动调整则归类为 custom（自定义） */
+export function detectMatchingPreset(pipe: DirectorPipelineConfig): DirectorQualityPreset {
+  const effLatent = pipe.latentUpscaler || 'none'
+  for (const preset of QUALITY_PRESETS) {
+    const p = preset.patch
+    const sameTurbo = Boolean(pipe.useTurboLora) === Boolean(p.useTurboLora)
+    const sameSteps = pipe.steps === p.steps
+    const sameCfg = Math.abs((pipe.useTurboLora ? 1.0 : pipe.cfg) - (p.cfg ?? 1.0)) < 0.05
+    const sameSampler = pipe.sampler === p.sampler
+    const sameSpectral = (pipe.spectralMode || 'off') === (p.spectralMode || 'off')
+    const sameCache = (pipe.stepCache || 'off') === (p.stepCache || 'off')
+    const sameUp = (pipe.upscaler || 'none') === (p.upscaler || 'none')
+    const sameLatent = effLatent === (p.latentUpscaler || 'none')
+    if (
+      sameTurbo &&
+      sameSteps &&
+      sameCfg &&
+      sameSampler &&
+      sameSpectral &&
+      sameCache &&
+      sameUp &&
+      sameLatent
+    ) {
+      return preset.key
+    }
+  }
+  return 'custom'
+}
 
 export const DIRECTOR_CAMERA_CHIPS: Array<{ label: string; text: string }> = [
   { label: '缓慢推镜', text: '镜头平稳缓慢推进，电影级稳定运镜' },

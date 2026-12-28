@@ -66,9 +66,10 @@ export function formatBytes(bytes?: number | null): string {
 
 const PRESET_LABELS: Record<string, string> = {
   turbo_draft: '极速样片',
-  spectral_fast: '光谱加速',
-  standard: '电影标准',
+  spectral_fast: '细节增强',
+  standard: '标准成片',
   master_vsr: '2x 超清母带',
+  custom: '自定义模式',
   generate: '文生图',
   edit: '图片编辑',
   native: '原画质导出',
