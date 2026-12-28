@@ -456,6 +456,15 @@ export interface ModelsStorageSummary {
   externalLinked: boolean
 }
 
+export interface RefModInfo {
+  name: string
+  thumbRelPath: string | null
+  description: string | null
+  refCount: number | null
+  createdAt: number | null
+  isExternal: boolean
+}
+
 export interface ModelPackInfo {
   id: string
   title: string

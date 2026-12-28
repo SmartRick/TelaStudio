@@ -13,7 +13,7 @@ TELA Studio 全功能 MCP 服务端（支持本地桌面端与云端 WebUI 同�
 1. 系统、模型、配置与存储维护：观测 GPU / 显存 / 引擎运行态与全部已装模型能力（MiniMax-H3 Ref2VA/FL2VA、FastH3-OmniRef 8步、AnyFlow 2.0 4步、π-H3 1.5 DWD 4/2步、Viggle Remake Swap/Edit、ControlNet-Union v2、H3 Latent 3D 2x 潜空间超分、TaoMate-RefVSR 引导潜空间精修、CodecOPSD、Ideogram 4.6 多图编辑 / H3-Image 16MP、RelayVSR 2x/4x、SeedVR2 3B/7B、Video VAE FP16），读写显存/量化/解码精度配置，启停与释放显存，排查磁盘占用并清理缓存。
 2. 快速创作工作坊：无需新建工程即可直接执行快速生视频（最长支持 30 秒单镜，>15 秒自动滑窗长镜；支持文生/首尾帧/全能参考、FastH3/AnyFlow2/π-H3 极速引擎、潜空间 3D 精修与 CodecOPSD 压缩令牌）、快速静帧生图与修图（H3-Image 最高 16MP / Ideogram 4.6 支持多参考图编辑与背景锁定）、独立 2x/4x 视频与静帧图片超清放大（含 TaoMate-RefVSR 提示词引导潜空间超分），并可一键转为导演台项目。
 3. 全客户端生成历史与资源库：检索所有来源（快速创作、导演分镜、工作坊、超清、导出、MCP）的历史记录与完整生成参数，检索全量媒体资产库并支持视觉抽帧审片与 FFmpeg 智能切镜检测。
-4. 导演台全链路编排：新建/复制/修改/删除工程、管理剧组共享资产池与源视频时间轴（set_source_video）、制作与删除 RefMod 角色固定卡（tela_create_refmod / tela_delete_refmod）、编排分镜轨道（支持 Viggle Remake Swap/Edit + 关键帧定锚、ControlNet 结构控制与作用区间、无损配音 dubMode、参考图分辨率 refImageSize、局部蒙版与人脸修复、30 秒滑窗长镜）、管理 Take 版本、编排多轨音频、零成本静态预检、单镜/批量渲染、2x/4x 超分与多轨混音导出。
+4. 导演台全链路编排：新建/复制/修改/删除工程、导出与导入 .mmxpack.zip 工程包（tela_director_export_pack / tela_director_import_pack）、管理剧组共享资产池与源视频时间轴（set_source_video）、制作与删除 RefMod 角色固定卡（tela_create_refmod / tela_delete_refmod，自动保存封面缩略图）、编排分镜轨道（支持分镜局部参考 refs/refVideos/refAudios、Viggle Remake Swap/Edit + 关键帧定锚、ControlNet 结构控制与作用区间、无损配音 dubMode、参考图分辨率 refImageSize、局部蒙版与人脸修复、30 秒滑窗长镜）、管理 Take 版本、编排多轨音频、零成本静态预检、单镜/批量渲染、2x/4x 超分与多轨混音导出。
 5. 云端防超时异步任务：所有耗时 GPU/FFmpeg 工具均支持传入 `async: true` 立即返回 `taskId`，配合 `tela_get_task_status` 轮询进度与结果，彻底避免云端 HTTPS 反代 504 网关超时；所有 GPU 任务服务端自动串行互斥，不会互相抢占或中断。
 
 导演分镜核心准则（编写分镜前请优先读取资源 tela://director/prompt-guide 与 tela://director/guide）：

@@ -130,6 +130,20 @@ pub async fn list_refmods(state: &AppState) -> AppResult<Vec<String>> {
     state.supervisor.list_refmods(&cfg).await
 }
 
+pub async fn list_refmod_infos(state: &AppState) -> AppResult<Vec<client::RefModInfo>> {
+    let cfg = state.config.read().await.clone();
+    Ok(client::list_refmod_infos(&state.paths, &cfg))
+}
+
+pub async fn set_refmod_thumb(
+    state: &AppState,
+    name: String,
+    source_rel_path: String,
+) -> AppResult<client::RefModInfo> {
+    let cfg = state.config.read().await.clone();
+    client::set_refmod_thumb(&state.paths, &cfg, &name, &source_rel_path).await
+}
+
 pub async fn delete_refmod(state: &AppState, name: String) -> AppResult<()> {
     client::delete_refmod(&state.paths, &name)
 }

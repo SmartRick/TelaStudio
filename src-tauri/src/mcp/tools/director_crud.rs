@@ -89,6 +89,9 @@ pub(super) async fn tool_director_update_project(ctx: &McpContext, args: &Value)
     if let Some(vtv) = args.get("videoTrackVolume").and_then(|v| v.as_f64()) {
         proj.video_track_volume = vtv.clamp(0.0, 2.0);
     }
+    if let Some(rse) = args.get("runSelectEnabled").and_then(|v| v.as_bool()) {
+        proj.run_select_enabled = rse;
+    }
 
     if let Some(canvas) = args.get("canvas").and_then(|v| v.as_object()) {
         if let Some(ar) = canvas.get("aspectRatio").and_then(|v| v.as_str()) {
@@ -288,6 +291,28 @@ pub(super) async fn tool_director_manage_assets(ctx: &McpContext, args: &Value) 
                 _ => format!("角色{}", slot_idx + 1),
             };
             let alias = opt_str(args, "alias").unwrap_or(default_alias);
+            let mut thumb_rel_path: Option<String> = None;
+            if let Ok(abs) = ctx.paths.resolve_safe_rel_path(&rel_path) {
+                if let Ok(proj_dir) = store::project_dir(&ctx.paths, &project_id) {
+                    let _ = std::fs::create_dir_all(proj_dir.join("thumbs"));
+                    let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
+                    let thumb_abs = proj_dir.join("thumbs").join(format!("{stem}.jpg"));
+                    let thumb_ok = if kind == "video" {
+                        ffmpeg::generate_thumbnail(&ctx.paths, &abs, &thumb_abs)
+                            .await
+                            .is_ok()
+                    } else if kind == "image" {
+                        ffmpeg::generate_image_thumbnail(&ctx.paths, &abs, &thumb_abs)
+                            .await
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    if thumb_ok {
+                        thumb_rel_path = ctx.paths.to_rel_path(&thumb_abs);
+                    }
+                }
+            }
             let asset = DirectorAsset {
                 id: format!("asset_{}", &Uuid::new_v4().simple().to_string()[..8]),
                 kind: kind.clone(),
@@ -295,7 +320,7 @@ pub(super) async fn tool_director_manage_assets(ctx: &McpContext, args: &Value) 
                 alias: alias.clone(),
                 rel_path: rel_path.clone(),
                 original_name: Some(orig_name),
-                thumb_rel_path: None,
+                thumb_rel_path: thumb_rel_path.clone(),
             };
             let mention_tag = format_mention_tag(&kind, slot_idx);
             let asset_id = asset.id.clone();
@@ -313,6 +338,7 @@ pub(super) async fn tool_director_manage_assets(ctx: &McpContext, args: &Value) 
                     "mentionTag": mention_tag,
                     "aliasTag": format!("@{alias}"),
                     "relPath": rel_path,
+                    "thumbRelPath": thumb_rel_path,
                 }
             })))
         }
@@ -559,6 +585,73 @@ pub(super) async fn tool_director_duplicate_project(ctx: &McpContext, args: &Val
     ctx.emit_projects_changed(Some(&cloned.id));
     Ok(McpToolOutput::json(summarize_project_for_agent(
         &ctx.paths, &cloned, false, false,
+    )))
+}
+
+pub(super) async fn tool_director_export_pack(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let project_id = req_str(args, "projectId")?;
+    let proj = store::get_project(&ctx.paths, &project_id)?;
+    let dest = match opt_str(args, "outZipPath") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let safe_title: String = proj
+                .title
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(30)
+                .collect();
+            let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            ctx.paths.outputs_dir.join(format!(
+                "{}_{}.mmxpack.zip",
+                if safe_title.is_empty() {
+                    "project"
+                } else {
+                    &safe_title
+                },
+                ts
+            ))
+        }
+    };
+    store::export_project_pack(&ctx.paths, &project_id, &dest)?;
+    let bytes = std::fs::metadata(&dest).ok().map(|m| m.len());
+    Ok(McpToolOutput::json(json!({
+        "ok": true,
+        "projectId": project_id,
+        "zipPath": dest.to_string_lossy().to_string(),
+        "relPath": ctx.paths.to_rel_path(&dest),
+        "fileSizeBytes": bytes,
+    })))
+}
+
+pub(super) async fn tool_director_import_pack(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    let (zip_abs, should_cleanup) = if let Some(url) = opt_str(args, "mediaUrl")
+        .or_else(|| opt_str(args, "zipPath").filter(|s| is_http_url(s)))
+    {
+        let downloaded = download_remote_media_to_uploads(&ctx.paths, &url, "zip").await?;
+        (downloaded, true)
+    } else if let Some(zp) = opt_str(args, "zipPath") {
+        (PathBuf::from(zp), false)
+    } else if let Some(rp) = opt_str(args, "relPath") {
+        (ctx.paths.resolve_safe_rel_path(&rp)?, false)
+    } else {
+        return Err(AppError::msg(
+            "导入工程包需要传入 zipPath、relPath 或 mediaUrl",
+        ));
+    };
+    let imported = store::import_project_pack(&ctx.paths, &zip_abs);
+    if should_cleanup {
+        ctx.paths.cleanup_uploaded_temp_file(&zip_abs);
+    }
+    let proj = imported?;
+    ctx.emit_projects_changed(Some(&proj.id));
+    Ok(McpToolOutput::json(summarize_project_for_agent(
+        &ctx.paths, &proj, false, true,
     )))
 }
 

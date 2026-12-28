@@ -14,7 +14,7 @@ use crate::models::{ModelPackInfo, ModelsStorageSummary};
 use crate::paths::AppConfig;
 use crate::project::types::{DirectorProject, DirectorProjectSummary, DirectorSourceClip};
 use crate::quick_lab::{self, QuickImageRequest, QuickOutputItem, QuickVideoRequest};
-use crate::tela::client::{WorkshopImageRequest, WorkshopImageResponse};
+use crate::tela::client::{RefModInfo, WorkshopImageRequest, WorkshopImageResponse};
 use crate::tela::doctor::DoctorReport;
 use crate::tela::supervisor::EngineStatus;
 
@@ -303,6 +303,18 @@ pub async fn create_refmod(
 #[tauri::command]
 pub async fn list_refmods(state: State<'_, AppState>) -> AppResult<Vec<String>> {
     ops::list_refmods(&state).await
+}
+#[tauri::command]
+pub async fn list_refmod_infos(state: State<'_, AppState>) -> AppResult<Vec<RefModInfo>> {
+    ops::list_refmod_infos(&state).await
+}
+#[tauri::command]
+pub async fn set_refmod_thumb(
+    state: State<'_, AppState>,
+    name: String,
+    source_rel_path: String,
+) -> AppResult<RefModInfo> {
+    ops::set_refmod_thumb(&state, name, source_rel_path).await
 }
 #[tauri::command]
 pub async fn delete_refmod(state: State<'_, AppState>, name: String) -> AppResult<()> {

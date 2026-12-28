@@ -35,7 +35,9 @@ pub use crate::tela::cli::{
 pub use crate::tela::controller::{
     JobProgressEvent, ProgressReporter, RenderController, RenderRunGuard,
 };
-pub use crate::tela::refmod::{create_refmod, delete_refmod};
+pub use crate::tela::refmod::{
+    create_refmod, delete_refmod, list_refmod_infos, set_refmod_thumb, RefModInfo,
+};
 pub use crate::tela::workshop::{
     generate_workshop_image, generate_workshop_image_with_source, WorkshopImageRequest,
     WorkshopImageResponse,

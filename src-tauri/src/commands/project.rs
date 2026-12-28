@@ -370,9 +370,17 @@ pub async fn list_history_assets(
     state: &AppState,
     limit: Option<usize>,
 ) -> AppResult<Vec<HistoryAssetItem>> {
+    Ok(collect_history_assets(&state.paths, limit.unwrap_or(200)))
+}
+
+/// 统一收集全客户端历史素材（快速创作产物、项目分镜/剧组资产/工作坊图/截帧/提取音轨、历史上传目录与导出成片）
+pub(crate) fn collect_history_assets(
+    paths: &crate::paths::AppPaths,
+    limit: usize,
+) -> Vec<HistoryAssetItem> {
     use std::collections::HashSet;
 
-    let max_items = limit.unwrap_or(200).clamp(10, 500);
+    let max_items = limit.clamp(10, 500);
     let mut items: Vec<HistoryAssetItem> = Vec::new();
     let mut seen_rel: HashSet<String> = HashSet::new();
 
@@ -407,7 +415,7 @@ pub async fn list_history_assets(
         if norm.is_empty() || seen_rel.contains(&norm) {
             return;
         }
-        let Ok(abs) = state.paths.resolve_safe_rel_path(&norm) else {
+        let Ok(abs) = paths.resolve_safe_rel_path(&norm) else {
             return;
         };
         if !abs.is_file() {
@@ -416,8 +424,7 @@ pub async fn list_history_assets(
         seen_rel.insert(norm.clone());
         let valid_thumb = thumb.and_then(|t| {
             let tn = t.trim().replace('\\', "/");
-            state
-                .paths
+            paths
                 .resolve_safe_rel_path(&tn)
                 .ok()
                 .filter(|p| p.is_file())
@@ -435,7 +442,7 @@ pub async fn list_history_assets(
         });
     };
 
-    if let Ok(quick_items) = quick_lab::list_history(&state.paths) {
+    if let Ok(quick_items) = quick_lab::list_history(paths) {
         for q in quick_items {
             let is_img = q.kind == "image"
                 || matches!(
@@ -473,9 +480,9 @@ pub async fn list_history_assets(
         }
     }
 
-    if let Ok(summaries) = store::list_projects(&state.paths) {
+    if let Ok(summaries) = store::list_projects(paths) {
         for sum in summaries {
-            let Ok(proj) = store::get_project(&state.paths, &sum.id) else {
+            let Ok(proj) = store::get_project(paths, &sum.id) else {
                 continue;
             };
             for shot in &proj.shots {
@@ -537,7 +544,7 @@ pub async fn list_history_assets(
                     proj.updated_at,
                 );
             }
-            if let Ok(pdir) = store::project_dir(&state.paths, &proj.id) {
+            if let Ok(pdir) = store::project_dir(paths, &proj.id) {
                 let assets_dir = pdir.join("assets");
                 if let Ok(entries) = std::fs::read_dir(&assets_dir) {
                     for entry in entries.flatten() {
@@ -566,7 +573,7 @@ pub async fn list_history_assets(
                                 continue;
                             };
                         let mtime = file_mtime_ms(&entry, proj.updated_at);
-                        if let Some(rel) = state.paths.to_rel_path(&p) {
+                        if let Some(rel) = paths.to_rel_path(&p) {
                             push_if_exists(
                                 rel,
                                 None,
@@ -584,7 +591,7 @@ pub async fn list_history_assets(
     }
 
     // 扫描快速创作历史上传暂存目录（outputs/quick/inputs & outputs/quick/sources），支持所有参考图入口一键复用历史上传素材
-    let quick_root = state.paths.outputs_dir.join("quick");
+    let quick_root = paths.outputs_dir.join("quick");
     for (sub_dir, src_label, sub_hint) in [
         ("inputs", "历史上传", "快捷创作上传"),
         ("sources", "历史上传", "参考原素材"),
@@ -607,7 +614,7 @@ pub async fn list_history_assets(
                     continue;
                 }
                 let mtime = file_mtime_ms(&entry, 0);
-                if let Some(rel) = state.paths.to_rel_path(&p) {
+                if let Some(rel) = paths.to_rel_path(&p) {
                     push_if_exists(
                         rel,
                         None,
@@ -622,7 +629,7 @@ pub async fn list_history_assets(
         }
     }
 
-    if let Ok(entries) = std::fs::read_dir(&state.paths.outputs_dir) {
+    if let Ok(entries) = std::fs::read_dir(&paths.outputs_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             if !p.is_file() {
@@ -646,7 +653,7 @@ pub async fn list_history_assets(
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            if let Some(rel) = state.paths.to_rel_path(&p) {
+            if let Some(rel) = paths.to_rel_path(&p) {
                 push_if_exists(rel, None, "video", name, "导出成片", None, mtime);
             }
         }
@@ -654,7 +661,7 @@ pub async fn list_history_assets(
 
     items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     items.truncate(max_items);
-    Ok(items)
+    items
 }
 
 pub async fn import_project_media_from_rel(

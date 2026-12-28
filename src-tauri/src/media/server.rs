@@ -143,10 +143,11 @@ async fn serve_media_file(
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
 
-    // 仅允许读取便携根目录下的 projects / outputs / data/live_preview
+    // 仅允许读取便携根目录下的 projects / outputs / data/live_preview，以及角色固定卡缩略图（仅限图片扩展名）
     let allowed = cleaned.starts_with("projects/")
         || cleaned.starts_with("outputs/")
-        || cleaned.starts_with("data/live_preview/");
+        || cleaned.starts_with("data/live_preview/")
+        || (cleaned.starts_with("models/refmods/") && is_image_path(Path::new(&cleaned)));
     if !allowed {
         return (StatusCode::FORBIDDEN, "forbidden path").into_response();
     }

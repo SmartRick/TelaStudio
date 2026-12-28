@@ -252,3 +252,11 @@ pub(super) async fn tool_history_delete(ctx: &McpContext, args: &Value) -> AppRe
     })))
 }
 
+pub(super) async fn tool_history_clear_failed(ctx: &McpContext) -> AppResult<McpToolOutput> {
+    let removed = history::clear_failed_records(ctx.app.as_ref(), &ctx.paths)?;
+    Ok(McpToolOutput::json(json!({
+        "ok": true,
+        "removedCount": removed,
+    })))
+}
+

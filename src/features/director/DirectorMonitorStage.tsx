@@ -1179,7 +1179,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       >
         {/* 顶栏：参考 pixlab-web-ui 广播级简洁审片头部（严格不折行、居中分镜指示、全屏自动隐藏） */}
         {!isFullscreen && (
-          <div className="flex h-11 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5">
+          <div className="flex h-12 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-[var(--studio-border)] bg-[var(--studio-surface)] px-2.5">
             {/* 左：资产栏折叠 + 三模式胶囊 */}
             <div className="flex shrink-0 items-center gap-1.5">
               <Tooltip>

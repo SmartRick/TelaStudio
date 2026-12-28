@@ -223,60 +223,60 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
   }
 
   return (
-    <div className="studio-stage-bg flex min-h-0 flex-1 overflow-hidden">
-      {/* 左侧锚点目录（不切页，平滑滚动定位） */}
-      <aside className="flex w-58 shrink-0 flex-col border-r border-[var(--studio-border)] bg-[var(--studio-surface)]/75 p-4">
-        <div className="px-2 pb-3">
-          <h1 className="text-lg font-bold tracking-tight text-foreground">系统设置</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            {!isDesktop
-              ? '云端 WebUI 模式'
-              : paths?.portable
-                ? '便携模式 · 零 C 盘写入'
-                : '开发模式 · 本地配置'}
-          </p>
-        </div>
+    <div
+      ref={scrollContainerRef}
+      onScroll={handleScroll}
+      className="studio-stage-bg flex-1 min-w-0 h-full overflow-y-auto px-8 py-7 scroll-smooth"
+    >
+      <div className="mx-auto max-w-[1440px] flex items-start gap-7 pb-16">
+        {/* 左侧吸顶锚点目录（不切页，平滑滚动定位，与全部项目/模型中心/关于页等宽对齐） */}
+        <aside className="sticky top-0 flex w-58 shrink-0 flex-col rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)]/85 p-3.5 shadow-2xs">
+          <div className="px-2 pb-3">
+            <h1 className="text-lg font-bold tracking-tight text-foreground">系统设置</h1>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {!isDesktop
+                ? '云端 WebUI 模式'
+                : paths?.portable
+                  ? '便携模式 · 零 C 盘写入'
+                  : '开发模式 · 本地配置'}
+            </p>
+          </div>
 
-        <nav className="flex flex-col gap-1">
-          {ANCHOR_ITEMS.map((item) => {
-            const active = activeAnchor === item.key
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => jumpToSection(item.key)}
-                className={cn(
-                  'flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition cursor-pointer',
-                  active
-                    ? 'bg-[var(--studio-surface-2)] text-foreground shadow-[inset_0_0_0_1px_var(--studio-border)]'
-                    : 'text-muted-foreground hover:bg-[var(--studio-surface-2)]/55 hover:text-foreground'
-                )}
-              >
-                <span className={cn(active ? 'text-[var(--studio-accent)]' : 'opacity-75')}>
-                  {item.icon}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 text-[14px] font-semibold">
-                    <span>{item.label}</span>
-                    {item.key === 'performance' && hasPerfChanges && (
-                      <span className="size-2 rounded-full bg-[var(--studio-accent)]" />
-                    )}
+          <nav className="flex flex-col gap-1">
+            {ANCHOR_ITEMS.map((item) => {
+              const active = activeAnchor === item.key
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => jumpToSection(item.key)}
+                  className={cn(
+                    'flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition cursor-pointer',
+                    active
+                      ? 'bg-[var(--studio-surface-2)] text-foreground shadow-[inset_0_0_0_1px_var(--studio-border)]'
+                      : 'text-muted-foreground hover:bg-[var(--studio-surface-2)]/55 hover:text-foreground'
+                  )}
+                >
+                  <span className={cn(active ? 'text-[var(--studio-accent)]' : 'opacity-75')}>
+                    {item.icon}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-[14px] font-semibold">
+                      <span>{item.label}</span>
+                      {item.key === 'performance' && hasPerfChanges && (
+                        <span className="size-2 rounded-full bg-[var(--studio-accent)]" />
+                      )}
+                    </div>
+                    <div className="truncate text-[11.5px] text-muted-foreground">{item.desc}</div>
                   </div>
-                  <div className="truncate text-[11.5px] text-muted-foreground">{item.desc}</div>
-                </div>
-              </button>
-            )
-          })}
-        </nav>
-      </aside>
+                </button>
+              )
+            })}
+          </nav>
+        </aside>
 
-      {/* 右侧整体可滚动配置画布（去除内容项之间的分割线，使用留白与轻表面区分） */}
-      <div
-        ref={scrollContainerRef}
-        onScroll={handleScroll}
-        className="flex-1 min-w-0 overflow-y-auto px-8 py-7 scroll-smooth"
-      >
-        <div className="mx-auto max-w-3xl flex flex-col gap-10 pb-16">
+        {/* 右侧整体配置画布 */}
+        <div className="flex-1 min-w-0 flex flex-col gap-10">
           {/* 1. 外观与通用 */}
           <section
             ref={(el) => {

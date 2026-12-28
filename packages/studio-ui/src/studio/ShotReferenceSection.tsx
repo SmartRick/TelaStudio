@@ -194,7 +194,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
           : undefined
       }
     >
-      {/* 头部：标题 + 配额徽标 + 历史选择 & 快捷添加按钮 */}
+      {/* 头部：标题 + 配额徽标（上传与历史入口已统一收敛到末尾添加矩形框 / 空状态卡片） */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="text-[13.5px] font-semibold text-foreground">{title}</span>
@@ -234,36 +234,10 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
             </span>
           )}
         </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {onPickHistory && (
-            <button
-              type="button"
-              title="从历史上传或生成记录中选择"
-              onClick={() => onPickHistory('image')}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-[var(--studio-accent)] transition hover:bg-blue-500/20"
-            >
-              <IconHistory className="size-3.5" />
-              历史
-            </button>
-          )}
-          {subTypes.map((st) => (
-            <button
-              key={st.kind}
-              type="button"
-              disabled={st.full}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--studio-surface-2)] px-2 py-1 text-xs font-medium text-foreground transition hover:bg-[var(--studio-surface-3)] disabled:cursor-not-allowed disabled:opacity-45"
-              onClick={() => onAddKind(st.kind)}
-            >
-              {st.icon}
-              {st.shortLabel}
-            </button>
-          ))}
-        </div>
       </div>
 
       {/* 统一 3 列矩形参考卡片网格（图片 / 视频 / 音频 + 末尾常驻 3 子类添加矩形框） */}
-      {!isEmpty && (
+      {(!isEmpty || !showEmptyPlaceholder) && (
         <div className="grid grid-cols-3 gap-2">
           {/* 参考图片矩形卡片 */}
           {images.map((img, idx) => (

@@ -3671,11 +3671,12 @@ export const QuickCreateView: React.FC = () => {
                 const thumb = buildThumbUrl(item.relPath, item.thumbRelPath, 320)
                 const origFallback = itemIsImg ? buildMediaUrl(item.relPath) : null
                 return (
-                  <button
+                  <div
                     key={item.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     draggable
-                    title="点击查看生成参数详情，或拖入左侧创作区使用"
+                    title="点击切换预览；点击右上角「查看详情」查看参数，或拖入左侧创作区使用"
                     onDragStart={(e) => {
                       draggingQuickItemRef.current = item
                       setDraggingQuickItem(item)
@@ -3695,7 +3696,13 @@ export const QuickCreateView: React.FC = () => {
                       setDraggingQuickItem(null)
                       setQuickDropHover(false)
                     }}
-                    onClick={() => void openQuickItemDetail(item)}
+                    onClick={() => setSelectedId(item.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setSelectedId(item.id)
+                      }
+                    }}
                     className={cn(
                       'group relative flex h-[88px] w-[152px] shrink-0 overflow-hidden rounded-xl border-2 bg-[var(--studio-surface-2)] text-left transition cursor-pointer',
                       active
@@ -3732,10 +3739,26 @@ export const QuickCreateView: React.FC = () => {
                                 : '超清'
                           : '视频'}
                     </span>
+                    <button
+                      type="button"
+                      title="查看生成参数详情"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setSelectedId(item.id)
+                        void openQuickItemDetail(item)
+                      }}
+                      className={cn(
+                        'absolute right-1.5 top-1.5 inline-flex items-center gap-0.5 rounded-md bg-black/75 px-1.5 py-0.5 text-[10.5px] font-medium text-white backdrop-blur-xs transition hover:bg-[var(--studio-accent)] cursor-pointer',
+                        active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+                      )}
+                    >
+                      <IconInfoCircle className="size-3" />
+                      <span>查看详情</span>
+                    </button>
                     <span className="pointer-events-none absolute bottom-1 right-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10.5px] text-white/85">
                       {formatRelativeTime(item.createdAt)}
                     </span>
-                  </button>
+                  </div>
                 )
               })}
               {remainingRecentCount > 0 && (

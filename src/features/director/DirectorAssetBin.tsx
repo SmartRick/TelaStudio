@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   IconAt,
+  IconCamera,
   IconDownload,
   IconEye,
   IconFolderOpen,
@@ -18,7 +19,13 @@ import {
   IconVideo,
   IconWand
 } from '@tabler/icons-react'
-import { MediaHistoryGallery, StudioImage, type SharedHistoryMediaItem } from '@pixlab-studio/studio'
+import {
+  MediaHistoryGallery,
+  openMediaLightbox,
+  StudioImage,
+  type SharedHistoryMediaItem
+} from '@pixlab-studio/studio'
+import { HistoryAssetPickerModal } from '@/components/studio/HistoryAssetPickerModal'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
@@ -68,7 +75,7 @@ interface LocalHistoryGalleryItem extends SharedHistoryMediaItem {
 
 export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => {
   const project = useStudioStore((s) => s.activeProject)
-  const refmods = useStudioStore((s) => s.refmods)
+  const refmodInfos = useStudioStore((s) => s.refmodInfos)
   const updateProject = useStudioStore((s) => s.updateProject)
   const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
   const requestInsertMention = useStudioStore((s) => s.requestInsertMention)
@@ -87,6 +94,7 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
   const [creatingRefmod, setCreatingRefmod] = useState(false)
   const [refmodName, setRefmodName] = useState('')
   const [selectedRefPaths, setSelectedRefPaths] = useState<string[]>([])
+  const [thumbPickerRefmod, setThumbPickerRefmod] = useState<string | null>(null)
 
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true)
@@ -829,38 +837,117 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
             </div>
 
             <div className="flex flex-col gap-2">
-              <div className="text-xs font-semibold text-muted-foreground">已编译角色卡</div>
-              {refmods.length === 0 ? (
+              <div className="flex items-center justify-between text-xs font-semibold text-muted-foreground">
+                <span>已编译角色卡</span>
+                {refmodInfos.length > 0 && (
+                  <span className="font-mono tabular-nums">{refmodInfos.length}</span>
+                )}
+              </div>
+              {refmodInfos.length === 0 ? (
                 <div className="py-5 text-center text-[13px] text-muted-foreground">暂无角色卡</div>
               ) : (
-                refmods.map((rm) => (
-                  <div
-                    key={rm}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-3 py-2.5"
-                  >
-                    <span className="truncate text-[13.5px] font-medium text-foreground">{rm}</span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          updateActiveShot((s) => ({ ...s, refmodId: rm }))
-                          pushToast('success', `已为当前分镜挂载角色卡「${rm}」`)
-                        }}
-                      >
-                        套用
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        title="删除角色卡"
-                        onClick={() => void handleDeleteRefmod(rm)}
-                      >
-                        <IconTrash className="size-4 text-muted-foreground hover:text-rose-500" />
-                      </Button>
+                refmodInfos.map((rm) => {
+                  const thumbUrl = rm.thumbRelPath
+                    ? buildThumbUrl(rm.thumbRelPath, null, 160)
+                    : ''
+                  const fullThumbUrl = rm.thumbRelPath ? buildMediaUrl(rm.thumbRelPath) : ''
+                  return (
+                    <div
+                      key={rm.name}
+                      className="group flex items-center gap-2.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 p-2 transition hover:border-[var(--studio-accent)]/50"
+                    >
+                      <div className="relative size-12 shrink-0 overflow-hidden rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)]">
+                        {thumbUrl ? (
+                          <button
+                            type="button"
+                            title="点击放大查看角色卡封面"
+                            onClick={() =>
+                              openMediaLightbox(
+                                [
+                                  {
+                                    id: `refmod_${rm.name}`,
+                                    url: fullThumbUrl,
+                                    kind: 'image',
+                                    title: rm.name,
+                                    badge: '角色固定卡'
+                                  }
+                                ],
+                                0
+                              )
+                            }
+                            className="size-full cursor-zoom-in overflow-hidden"
+                          >
+                            <StudioImage
+                              src={thumbUrl}
+                              fallbackSrc={fullThumbUrl}
+                              compact
+                              loading="lazy"
+                              draggable={false}
+                              alt={rm.name}
+                              className="size-full object-cover"
+                            />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            title="从图片中设置角色卡封面"
+                            onClick={() => setThumbPickerRefmod(rm.name)}
+                            className="flex size-full flex-col items-center justify-center gap-0.5 text-muted-foreground transition hover:bg-[var(--studio-surface-2)] hover:text-[var(--studio-accent)] cursor-pointer"
+                          >
+                            <IconUserCheck className="size-4.5 opacity-75" />
+                            <span className="text-[9.5px] font-medium">设封面</span>
+                          </button>
+                        )}
+                        {thumbUrl && (
+                          <button
+                            type="button"
+                            title="更换角色卡封面"
+                            onClick={() => setThumbPickerRefmod(rm.name)}
+                            className="absolute bottom-0.5 right-0.5 flex size-5 items-center justify-center rounded-md bg-black/70 text-white opacity-0 transition hover:bg-[var(--studio-accent)] group-hover:opacity-100 cursor-pointer"
+                          >
+                            <IconCamera className="size-3" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13.5px] font-semibold text-foreground">
+                          {rm.name}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                          {rm.description
+                            ? rm.description
+                            : rm.refCount
+                              ? `${rm.refCount} 张参考图编译`
+                              : rm.isExternal
+                                ? '外部共享目录'
+                                : '已就绪角色卡'}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          onClick={() => {
+                            updateActiveShot((s) => ({ ...s, refmodId: rm.name }))
+                            pushToast('success', `已为当前分镜挂载角色卡「${rm.name}」`)
+                          }}
+                        >
+                          套用
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          title="删除角色卡"
+                          onClick={() => void handleDeleteRefmod(rm.name)}
+                        >
+                          <IconTrash className="size-3.5 text-muted-foreground hover:text-rose-500" />
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  )
+                })
               )}
             </div>
           </div>
@@ -998,6 +1085,31 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           )}
         </DialogContent>
       </Dialog>
+
+      {/* 为角色固定卡选择或更换封面缩略图 */}
+      {thumbPickerRefmod && (
+        <HistoryAssetPickerModal
+          open={Boolean(thumbPickerRefmod)}
+          onClose={() => setThumbPickerRefmod(null)}
+          allowedTypes={['image']}
+          defaultType="image"
+          multiple={false}
+          maxSelect={1}
+          title={`为角色卡「${thumbPickerRefmod}」选择封面图`}
+          onConfirm={async (picked) => {
+            const targetName = thumbPickerRefmod
+            setThumbPickerRefmod(null)
+            if (!targetName || !picked[0]) return
+            try {
+              await telaApi.setRefmodThumb(targetName, picked[0].relPath)
+              await refreshModels()
+              pushToast('success', `已更新角色卡「${targetName}」封面`)
+            } catch (err) {
+              pushToast('error', `设置封面失败：${String(err)}`)
+            }
+          }}
+        />
+      )}
     </aside>
   )
 }

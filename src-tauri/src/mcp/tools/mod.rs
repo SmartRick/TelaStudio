@@ -44,8 +44,9 @@ pub use specs::{all_tool_specs, count_tools, list_visible_tools_json};
 
 use director_crud::{
     tool_director_arrange_shots, tool_director_create_project, tool_director_delete_project,
-    tool_director_duplicate_project, tool_director_get_project, tool_director_list_projects,
-    tool_director_manage_assets, tool_director_update_project,
+    tool_director_duplicate_project, tool_director_export_pack, tool_director_get_project,
+    tool_director_import_pack, tool_director_list_projects, tool_director_manage_assets,
+    tool_director_update_project,
 };
 use director_render::{
     tool_director_export_movie, tool_director_manage_audio_tracks, tool_director_manage_takes,
@@ -57,9 +58,9 @@ use media::{
     tool_list_assets,
 };
 use quick::{
-    tool_history_delete, tool_history_get, tool_history_list, tool_list_quick_outputs,
-    tool_quick_delete_output, tool_quick_promote_to_project, tool_quick_run_image,
-    tool_quick_run_video, tool_quick_upscale_video,
+    tool_history_clear_failed, tool_history_delete, tool_history_get, tool_history_list,
+    tool_list_quick_outputs, tool_quick_delete_output, tool_quick_promote_to_project,
+    tool_quick_run_image, tool_quick_run_video, tool_quick_upscale_video,
 };
 use system::{
     tool_cancel_render, tool_cleanup_caches, tool_create_refmod, tool_delete_refmod,
@@ -209,10 +210,13 @@ async fn dispatch_tool_inner(
         "tela_history_list" => tool_history_list(ctx, args).await,
         "tela_history_get" => tool_history_get(ctx, args).await,
         "tela_history_delete" => tool_history_delete(ctx, args).await,
+        "tela_history_clear_failed" => tool_history_clear_failed(ctx).await,
         "tela_director_list_projects" => tool_director_list_projects(ctx).await,
         "tela_director_get_project" => tool_director_get_project(ctx, args).await,
         "tela_director_create_project" => tool_director_create_project(ctx, args).await,
         "tela_director_duplicate_project" => tool_director_duplicate_project(ctx, args).await,
+        "tela_director_export_pack" => tool_director_export_pack(ctx, args).await,
+        "tela_director_import_pack" => tool_director_import_pack(ctx, args).await,
         "tela_director_update_project" => tool_director_update_project(ctx, args).await,
         "tela_director_delete_project" => tool_director_delete_project(ctx, args).await,
         "tela_director_manage_assets" => tool_director_manage_assets(ctx, args).await,

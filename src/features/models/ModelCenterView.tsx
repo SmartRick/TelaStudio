@@ -227,7 +227,7 @@ export const ModelCenterView: React.FC = () => {
 
   return (
     <div className="studio-stage-bg flex-1 min-w-0 h-full overflow-y-auto px-8 py-7">
-      <div className="mx-auto max-w-[1280px] flex flex-col gap-6">
+      <div className="mx-auto max-w-[1440px] flex flex-col gap-6">
         {/* 顶栏命令条 */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>

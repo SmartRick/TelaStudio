@@ -79,16 +79,26 @@ pub(super) async fn tool_get_system_status(ctx: &McpContext) -> AppResult<McpToo
 pub(super) async fn tool_list_models(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
     let cfg = ctx.config.read().await.clone();
     let inv = doctor::scan_model_inventory(&ctx.paths, &cfg);
+    let refmod_details = client::list_refmod_infos(&ctx.paths, &cfg);
     let cat = opt_str(args, "category").unwrap_or_else(|| "all".to_string());
     let data = match cat.as_str() {
         "diffusion" => json!({ "diffusionModels": inv.diffusion_models }),
         "lora" => json!({ "loras": inv.loras }),
         "upscaler" => json!({ "upscalers": inv.upscalers }),
         "model_patches" => json!({ "modelPatches": inv.model_patches }),
-        "refmod" => json!({ "refmods": inv.refmods }),
+        "refmod" => json!({ "refmods": inv.refmods, "refmodDetails": refmod_details }),
         "vae" => json!({ "vaes": inv.vaes }),
         "text_encoder" => json!({ "textEncoders": inv.text_encoders }),
-        _ => serde_json::to_value(&inv)?,
+        _ => {
+            let mut val = serde_json::to_value(&inv)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "refmodDetails".to_string(),
+                    serde_json::to_value(&refmod_details)?,
+                );
+            }
+            val
+        }
     };
     Ok(McpToolOutput::json(data))
 }
@@ -301,10 +311,15 @@ pub(super) async fn tool_create_refmod(ctx: &McpContext, args: &Value) -> AppRes
     let safe_name =
         client::create_refmod(&ctx.paths, &ctx.render_ctrl, &cfg, &name, &refs, desc.as_deref())
             .await?;
+    let thumb_rel = client::list_refmod_infos(&ctx.paths, &cfg)
+        .into_iter()
+        .find(|i| i.name == safe_name)
+        .and_then(|i| i.thumb_rel_path);
     Ok(McpToolOutput::json(json!({
         "ok": true,
         "refmodId": safe_name,
         "refCount": refs.len(),
+        "thumbRelPath": thumb_rel,
     })))
 }
 

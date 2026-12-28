@@ -25,6 +25,7 @@ use crate::tela::client::RenderController;
 use crate::tela::doctor::DoctorReport;
 use crate::tela::supervisor::{EngineStatus, TelaSupervisor};
 
+pub(crate) use project::collect_history_assets;
 pub(crate) use system::{cleanup_temp_caches_impl, compute_storage_diagnostics};
 
 pub struct AppState {

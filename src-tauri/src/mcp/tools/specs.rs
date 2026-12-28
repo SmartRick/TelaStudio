@@ -16,6 +16,21 @@ fn shot_patch_schema() -> Value {
             "durationSec": { "type": "number", "description": "0.5–30 秒（>15 秒自动滑窗长镜）" },
             "startFrame": { "type": ["string", "object", "null"] },
             "endFrame": { "type": ["string", "object", "null"] },
+            "refs": {
+                "type": "array",
+                "description": "本镜局部参考图数组（每项可为 relPath 字符串或 { relPath, alias?, slotIndex? } 对象）",
+                "items": { "type": ["string", "object"] }
+            },
+            "refVideos": {
+                "type": "array",
+                "description": "本镜局部参考视频数组（每项可为 relPath 字符串或 { relPath, alias?, slotIndex? } 对象）",
+                "items": { "type": ["string", "object"] }
+            },
+            "refAudios": {
+                "type": "array",
+                "description": "本镜局部参考音频数组（每项可为 relPath 字符串或 { relPath, alias?, slotIndex? } 对象）",
+                "items": { "type": ["string", "object"] }
+            },
             "continuityFromPrev": { "type": "boolean" },
             "continuityOverlap": { "type": "integer" },
             "continuityRedraw": { "type": "number" },
@@ -184,12 +199,13 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
         McpToolSpec {
             name: "tela_list_assets",
             title: "检索全客户端可用媒体资源库",
-            description: "跨快速创作、所有导演项目（分镜成片/剧组图视音/工作坊图/截帧/提取音轨）与导出影片聚合检索可复用资产，返回相对路径与来源信息。",
+            description: "跨快速创作、所有历史上传素材（outputs/quick/inputs、sources 与项目 assets）、导演项目（分镜成片/剧组图视音/工作坊图/截帧/提取音轨）与导出影片聚合检索可复用资产，返回相对路径与来源信息。",
             risk: ToolRisk::Read,
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "mediaType": { "type": "string", "enum": ["all", "image", "video", "audio"], "description": "按媒介筛选，默认 all" },
+                    "source": { "type": "string", "enum": ["all", "uploads", "generated"], "description": "按来源筛选：all=全部、uploads=历史上传与剧组素材、generated=AI 生成产物，默认 all" },
                     "search": { "type": "string", "description": "按文件名、提示词或项目名过滤" },
                     "limit": { "type": "integer", "description": "返回数量上限（1-200），默认 40" }
                 }
@@ -315,6 +331,13 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 }
             }),
         },
+        McpToolSpec {
+            name: "tela_history_clear_failed",
+            title: "一键清理失败与已取消的生成历史",
+            description: "批量移除全客户端生成历史中所有状态为 failed 或 cancelled 的记录，保持历史库整洁。",
+            risk: ToolRisk::Write,
+            input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
         // --- C. 导演台工程与轨道编排 ---
         McpToolSpec {
             name: "tela_director_list_projects",
@@ -347,7 +370,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 "properties": {
                     "title": { "type": "string", "description": "工程名称" },
                     "template": { "type": "string", "enum": ["comic_r2v", "cinema_fl2v", "vertical_short", "blank"] },
-                    "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "21:9"] },
+                    "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"] },
                     "commonPrompt": { "type": "string", "description": "全局通用影像美学提示词（严禁含角色名/场景名或资产标签）" },
                     "shots": { "type": "array", "items": { "type": "object" }, "description": "可选初始分镜列表" }
                 }
@@ -370,7 +393,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "canvas": {
                         "type": "object",
                         "properties": {
-                            "aspectRatio": { "type": "string" },
+                            "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"] },
                             "megapixels": { "type": "number" },
                             "customWidth": { "type": "integer" },
                             "customHeight": { "type": "integer" },
@@ -405,7 +428,8 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                         }
                     },
                     "videoTrackMuted": { "type": "boolean" },
-                    "videoTrackVolume": { "type": "number" }
+                    "videoTrackVolume": { "type": "number" },
+                    "runSelectEnabled": { "type": "boolean", "description": "是否启用仅渲染已勾选分镜模式" }
                 }
             }),
         },
@@ -432,6 +456,34 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                 "required": ["projectId"],
                 "properties": {
                     "projectId": { "type": "string" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_director_export_pack",
+            title: "导出导演台工程包 (.mmxpack.zip)",
+            description: "将完整导演台工程（含全部配置、分镜、资产、成片、外部引用素材与关联本地 RefMod 角色卡）打包为自包含 .mmxpack.zip 工程包，便于跨设备迁移或归档。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "required": ["projectId"],
+                "properties": {
+                    "projectId": { "type": "string" },
+                    "outZipPath": { "type": "string", "description": "可选自定义输出 .mmxpack.zip 绝对路径，省略则保存到 outputs/" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "tela_director_import_pack",
+            title: "导入导演台工程包 (.mmxpack.zip)",
+            description: "从本机路径、相对路径或远程 HTTP/HTTPS URL 导入 .mmxpack.zip 工程包，自动分配新项目 ID、重写全部资产路径并还原随包角色卡。",
+            risk: ToolRisk::Write,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "zipPath": { "type": "string", "description": "工程包本地绝对路径（也支持 http/https URL）" },
+                    "relPath": { "type": "string", "description": "受控目录内相对路径（如 outputs/xxx.mmxpack.zip）" },
+                    "mediaUrl": { "type": "string", "description": "远程工程包 HTTP/HTTPS URL" }
                 }
             }),
         },
@@ -657,9 +709,8 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
             risk: ToolRisk::Execute,
             input_schema: json!({
                 "type": "object",
-                "required": ["prompt"],
                 "properties": {
-                    "prompt": { "type": "string" },
+                    "prompt": { "type": "string", "description": "画面或修改提示词（mode=generate/edit 必填，mode=refine 可选）" },
                     "mode": { "type": "string", "enum": ["generate", "edit", "refine"], "description": "默认 generate；refine 对 sourceImagePath 做二次采样细化" },
                     "aspectRatio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"], "description": "默认 16:9" },
                     "megapixels": { "type": "number", "description": "输出像素等级（0.5-16.0：1.0=1K, 2.2=2K, 4.0=4K, H3-Image 支持 8.0/16.0 MP），默认 1.0" },

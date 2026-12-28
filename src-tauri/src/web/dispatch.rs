@@ -286,6 +286,11 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
             #[serde(default)] description: Option<String>,
         }),
         "list_refmods" => to_val(ops::list_refmods(state).await?),
+        "list_refmod_infos" => to_val(ops::list_refmod_infos(state).await?),
+        "set_refmod_thumb" => invoke_ret!(state, args, ops::set_refmod_thumb, {
+            name: String,
+            source_rel_path: String,
+        }),
         "delete_refmod" => invoke_void!(state, args, ops::delete_refmod, { name: String }),
 
         // 模型中心

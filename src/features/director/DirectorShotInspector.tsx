@@ -117,6 +117,11 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
   const doctor = useStudioStore((s) => s.doctor)
   const liveJobs = useStudioStore((s) => s.liveJobs)
   const refmods = useStudioStore((s) => s.refmods)
+  const refmodInfos = useStudioStore((s) => s.refmodInfos)
+  const refmodInfoMap = useMemo(
+    () => new Map(refmodInfos.map((i) => [i.name, i])),
+    [refmodInfos]
+  )
   const pendingMentionInsert = useStudioStore((s) => s.pendingMentionInsert)
   const setActiveShotId = useStudioStore((s) => s.setActiveShotId)
   const goHome = useStudioStore((s) => s.goHome)
@@ -652,8 +657,8 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
       style={{ width }}
       className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--studio-surface)]"
     >
-      {/* 顶部标题条：编号 + 分镜名称 + 右侧「生成本镜」按钮 */}
-      <div className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--studio-border)] px-3.5">
+      {/* 顶部标题条：编号 + 分镜名称 + 右侧「生成本镜」按钮（与左侧资产栏、中间预览栏严格等高 h-12） */}
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--studio-border)] px-3.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-[var(--studio-primary)] font-mono text-xs font-bold tabular-nums text-[var(--studio-primary-ink)]">
             {String(shotIndex + 1).padStart(2, '0')}
@@ -1387,11 +1392,23 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                     <SelectContent>
                       <SelectGroup>
                         <SelectItem value="__none__">不使用</SelectItem>
-                        {refmods.map((rm) => (
-                          <SelectItem key={rm} value={rm}>
-                            {rm}
-                          </SelectItem>
-                        ))}
+                        {refmods.map((rm) => {
+                          const info = refmodInfoMap.get(rm)
+                          return (
+                            <SelectItem key={rm} value={rm}>
+                              <span className="inline-flex items-center gap-2">
+                                {info?.thumbRelPath ? (
+                                  <img
+                                    src={buildThumbUrl(info.thumbRelPath, null, 80)}
+                                    alt=""
+                                    className="size-4.5 rounded object-cover"
+                                  />
+                                ) : null}
+                                <span>{rm}</span>
+                              </span>
+                            </SelectItem>
+                          )
+                        })}
                       </SelectGroup>
                     </SelectContent>
                   </Select>

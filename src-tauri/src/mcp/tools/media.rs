@@ -12,7 +12,6 @@ use crate::mcp::tools::{McpContext, McpToolOutput};
 use crate::media::ffmpeg;
 use crate::process::silent_tokio_cmd;
 use crate::project::store;
-use crate::quick_lab;
 
 pub(super) async fn tool_inspect_media(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
     let rel = req_str(args, "relPath")?;
@@ -204,9 +203,8 @@ pub(super) async fn tool_extract_audio(ctx: &McpContext, args: &Value) -> AppRes
 
 
 pub(super) async fn tool_list_assets(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
-    use std::collections::HashSet;
-
     let media_filter = opt_str(args, "mediaType").unwrap_or_else(|| "all".to_string());
+    let source_filter = opt_str(args, "source").unwrap_or_else(|| "all".to_string());
     let search_low = opt_str(args, "search").map(|s| s.to_ascii_lowercase());
     let limit = args
         .get("limit")
@@ -214,183 +212,46 @@ pub(super) async fn tool_list_assets(ctx: &McpContext, args: &Value) -> AppResul
         .unwrap_or(40)
         .clamp(1, 200) as usize;
 
+    let all_assets = crate::commands::collect_history_assets(&ctx.paths, 500);
     let mut items: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    let mut push_asset = |rel: String,
-                          thumb: Option<String>,
-                          mtype: &str,
-                          name: String,
-                          source_label: &str,
-                          subtitle: Option<String>,
-                          created_at: i64| {
-        if media_filter != "all" && media_filter != mtype {
-            return;
+    for a in all_assets {
+        if media_filter != "all" && media_filter != a.media_type {
+            continue;
         }
-        let norm = rel.trim().replace('\\', "/");
-        if norm.is_empty() || !seen.insert(norm.clone()) {
-            return;
+        let is_upload = a.source_label == "历史上传"
+            || a.source_label == "剧组图片"
+            || a.source_label == "剧组视频"
+            || a.source_label == "剧组音频";
+        if source_filter == "uploads" && !is_upload {
+            continue;
         }
-        let Ok(abs) = ctx.paths.resolve_safe_rel_path(&norm) else {
-            return;
-        };
-        if !abs.is_file() {
-            return;
+        if source_filter == "generated" && is_upload {
+            continue;
         }
         if let Some(kw) = &search_low {
             let hay = format!(
                 "{} {} {} {}",
-                name,
-                source_label,
-                subtitle.as_deref().unwrap_or(""),
-                norm
+                a.filename,
+                a.source_label,
+                a.subtitle.as_deref().unwrap_or(""),
+                a.rel_path
             )
             .to_ascii_lowercase();
             if !hay.contains(kw) {
-                return;
+                continue;
             }
         }
         items.push(json!({
-            "mediaType": mtype,
-            "relPath": norm,
-            "thumbRelPath": thumb,
-            "filename": name,
-            "sourceLabel": source_label,
-            "subtitle": subtitle,
-            "createdAt": created_at,
+            "mediaType": a.media_type,
+            "relPath": a.rel_path,
+            "thumbRelPath": a.thumb_rel_path,
+            "filename": a.filename,
+            "sourceLabel": a.source_label,
+            "subtitle": a.subtitle,
+            "createdAt": a.created_at,
         }));
-    };
-
-    if let Ok(qlist) = quick_lab::list_history(&ctx.paths) {
-        for q in qlist {
-            let is_img = q.kind == "image"
-                || matches!(
-                    Path::new(&q.rel_path)
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .as_deref(),
-                    Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
-                );
-            let mtype = if is_img { "image" } else { "video" };
-            let label = match q.kind.as_str() {
-                "image" => "快速静帧",
-                "upscale" => "超清放大",
-                _ => "快速视频",
-            };
-            push_asset(
-                q.rel_path,
-                q.thumb_rel_path,
-                mtype,
-                q.prompt.chars().take(36).collect(),
-                label,
-                q.model,
-                q.created_at,
-            );
-        }
     }
 
-    if let Ok(projects) = store::list_projects(&ctx.paths) {
-        for sum in projects {
-            let Ok(proj) = store::get_project(&ctx.paths, &sum.id) else {
-                continue;
-            };
-            for shot in &proj.shots {
-                for take in &shot.takes {
-                    push_asset(
-                        take.rel_path.clone(),
-                        take.thumb_rel_path.clone(),
-                        "video",
-                        format!("{} · {}", proj.title, shot.title),
-                        "分镜成片",
-                        take.preset.clone(),
-                        take.created_at,
-                    );
-                }
-            }
-            for img in &proj.shared.images {
-                push_asset(
-                    img.rel_path.clone(),
-                    None,
-                    "image",
-                    if img.alias.is_empty() {
-                        img.original_name.clone().unwrap_or_else(|| "剧组图片".into())
-                    } else {
-                        img.alias.clone()
-                    },
-                    "剧组图片",
-                    Some(proj.title.clone()),
-                    proj.updated_at,
-                );
-            }
-            for vid in &proj.shared.videos {
-                push_asset(
-                    vid.rel_path.clone(),
-                    vid.thumb_rel_path.clone(),
-                    "video",
-                    if vid.alias.is_empty() {
-                        vid.original_name.clone().unwrap_or_else(|| "剧组视频".into())
-                    } else {
-                        vid.alias.clone()
-                    },
-                    "剧组视频",
-                    Some(proj.title.clone()),
-                    proj.updated_at,
-                );
-            }
-            for aud in &proj.shared.audios {
-                push_asset(
-                    aud.rel_path.clone(),
-                    None,
-                    "audio",
-                    if aud.alias.is_empty() {
-                        aud.original_name.clone().unwrap_or_else(|| "剧组音频".into())
-                    } else {
-                        aud.alias.clone()
-                    },
-                    "剧组音频",
-                    Some(proj.title.clone()),
-                    proj.updated_at,
-                );
-            }
-        }
-    }
-
-    if let Ok(entries) = std::fs::read_dir(&ctx.paths.outputs_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !ext.eq_ignore_ascii_case("mp4") && !ext.eq_ignore_ascii_case("mov") {
-                continue;
-            }
-            let name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("export.mp4")
-                .to_string();
-            let mtime = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            if let Some(rel) = ctx.paths.to_rel_path(&p) {
-                push_asset(rel, None, "video", name, "导出成片", None, mtime);
-            }
-        }
-    }
-
-    items.sort_by(|a, b| {
-        let ta = a.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(0);
-        let tb = b.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(0);
-        tb.cmp(&ta)
-    });
     let total = items.len();
     items.truncate(limit);
     Ok(McpToolOutput::json(json!({

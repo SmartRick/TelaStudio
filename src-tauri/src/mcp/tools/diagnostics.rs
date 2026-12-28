@@ -77,6 +77,86 @@ pub(super) fn apply_shot_patch(shot: &mut DirectorShot, patch: &Value, shared: &
             }
         }
     }
+    let parse_shot_refs = |key: &str, kind: &str, shared_list: &[DirectorAsset]| -> Option<Vec<DirectorAsset>> {
+        let arr = patch.get(key)?.as_array()?;
+        let base_offset = shared_list
+            .iter()
+            .map(|a| a.slot_index + 1)
+            .max()
+            .unwrap_or(0);
+        let mut next_slot = base_offset;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let (rel_path, alias_opt, slot_opt, orig_opt, thumb_opt) = if let Some(s) = item.as_str() {
+                (s.trim().to_string(), None, None, None, None)
+            } else {
+                let rel = item
+                    .get("relPath")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let al = item
+                    .get("alias")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let sl = item
+                    .get("slotIndex")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let orig = item
+                    .get("originalName")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let th = item
+                    .get("thumbRelPath")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                (rel, al, sl, orig, th)
+            };
+            if rel_path.is_empty() {
+                continue;
+            }
+            let slot_index = slot_opt.unwrap_or(next_slot);
+            if slot_index >= next_slot {
+                next_slot = slot_index + 1;
+            }
+            let default_alias = match kind {
+                "video" => format!("本镜视频{}", slot_index + 1),
+                "audio" => format!("本镜音色{}", slot_index + 1),
+                _ => format!("本镜图{}", slot_index + 1),
+            };
+            out.push(DirectorAsset {
+                id: item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!("sref_{}", &Uuid::new_v4().simple().to_string()[..8])
+                    }),
+                kind: kind.to_string(),
+                slot_index,
+                alias: alias_opt.unwrap_or(default_alias),
+                rel_path,
+                original_name: orig_opt,
+                thumb_rel_path: thumb_opt,
+            });
+        }
+        Some(out)
+    };
+    if let Some(refs) = parse_shot_refs("refs", "image", &shared.images) {
+        shot.refs = refs;
+    }
+    if let Some(ref_vids) = parse_shot_refs("refVideos", "video", &shared.videos) {
+        shot.ref_videos = ref_vids;
+    }
+    if let Some(ref_auds) = parse_shot_refs("refAudios", "audio", &shared.audios) {
+        shot.ref_audios = ref_auds;
+    }
     if let Some(prompt) = patch.get("prompt").and_then(|v| v.as_str()) {
         shot.prompt = normalize_prompt_alias_mentions(prompt, shared, Some(shot));
         // 若未显式传 mode 且新提示词引用了 <Picture/Video/Audio N>，自动切为 r2v

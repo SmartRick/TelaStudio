@@ -21,7 +21,8 @@ import type {
   EngineStatus,
   JobProgressEvent,
   ModelPackInfo,
-  QuickDraftPrefill
+  QuickDraftPrefill,
+  RefModInfo
 } from '@/shared/types/director'
 
 export type AppViewMode = 'home' | 'project'
@@ -69,6 +70,7 @@ interface StudioState {
 
   modelPacks: ModelPackInfo[]
   refmods: string[]
+  refmodInfos: RefModInfo[]
   liveJobs: Record<string, JobProgressEvent>
   downloads: Record<string, DownloadProgressEvent>
   historyCount: number
@@ -156,6 +158,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   modelPacks: [],
   refmods: [],
+  refmodInfos: [],
   liveJobs: {},
   downloads: {},
   historyCount: 0,
@@ -378,17 +381,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
 
       const initialRoute = parseStudioRoute()
-      const [projects, packs, refmods, historyPage, runtimeState, restoredProject] =
+      const [projects, packs, refmodInfos, historyPage, runtimeState, restoredProject] =
         await Promise.all([
           telaApi.listProjects().catch(() => []),
           telaApi.listModelPacks().catch(() => []),
-          telaApi.listRefmods().catch(() => []),
+          telaApi.listRefmodInfos().catch(() => []),
           telaApi.listGenerationHistory({ limit: 1 }).catch(() => null),
           telaApi.getWebRuntimeState().catch(() => null),
           initialRoute.viewMode === 'project'
             ? telaApi.getProject(initialRoute.projectId).catch(() => null)
             : Promise.resolve(null)
         ])
+      const refmods = refmodInfos.map((i) => i.name)
 
       if (initialRoute.viewMode === 'project' && restoredProject) {
         const restoredShotId =
@@ -409,6 +413,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           homeSection: 'projects',
           modelPacks: packs,
           refmods,
+          refmodInfos,
           historyCount: historyPage?.total ?? 0,
           liveJobs: runtimeState?.liveJobs
             ? { ...runtimeState.liveJobs, ...s.liveJobs }
@@ -436,6 +441,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           homeSection: targetSection,
           modelPacks: packs,
           refmods,
+          refmodInfos,
           historyCount: historyPage?.total ?? 0,
           liveJobs: runtimeState?.liveJobs
             ? { ...runtimeState.liveJobs, ...s.liveJobs }
@@ -477,11 +483,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   refreshModels: async () => {
     try {
-      const [modelPacks, refmods] = await Promise.all([
+      const [modelPacks, refmodInfos] = await Promise.all([
         telaApi.listModelPacks(),
-        telaApi.listRefmods()
+        telaApi.listRefmodInfos()
       ])
-      set({ modelPacks, refmods })
+      set({ modelPacks, refmodInfos, refmods: refmodInfos.map((i) => i.name) })
     } catch {
       // ignore
     }

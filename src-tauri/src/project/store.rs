@@ -1,8 +1,10 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -329,10 +331,8 @@ pub fn duplicate_project(paths: &AppPaths, project_id: &str) -> AppResult<Direct
     copy_dir_recursive(&src_dir, &dest_dir)?;
 
     let raw = fs::read_to_string(dest_dir.join("project.json"))?;
-    let old_prefix = format!("projects/{project_id}/");
-    let new_prefix = format!("projects/{new_id}/");
-    let rewritten = raw.replace(&old_prefix, &new_prefix);
-    let mut proj: DirectorProject = serde_json::from_str(&rewritten)?;
+    let mut proj: DirectorProject = serde_json::from_str(&raw)?;
+    rewrite_project_rel_paths(&mut proj, project_id, &new_id);
     let ts = now_ms();
     proj.id = new_id;
     proj.title = format!("{} 副本", proj.title.trim());
@@ -480,21 +480,185 @@ pub fn delete_take(
     save_project(paths, proj)
 }
 
-/// 导出 .mmxpack.zip 工程包（包含 project.json 与项目内所有资产/成片/缩略图）
+/// 遍历并可修改 `DirectorProject` 内所有相对文件路径字段（保证打包/导入/复制零遗漏）
+pub fn visit_project_rel_paths_mut<F>(proj: &mut DirectorProject, mut f: F)
+where
+    F: FnMut(&mut String),
+{
+    for clip in &mut proj.source_timeline.clips {
+        f(&mut clip.rel_path);
+    }
+    for list in [
+        &mut proj.shared.images,
+        &mut proj.shared.videos,
+        &mut proj.shared.audios,
+    ] {
+        for asset in list.iter_mut() {
+            f(&mut asset.rel_path);
+            if let Some(th) = asset.thumb_rel_path.as_mut() {
+                f(th);
+            }
+        }
+    }
+    for track in &mut proj.audio_tracks {
+        for clip in &mut track.clips {
+            f(&mut clip.rel_path);
+        }
+    }
+    for shot in &mut proj.shots {
+        if let Some(sf) = shot.start_frame.as_mut() {
+            f(&mut sf.rel_path);
+        }
+        if let Some(ef) = shot.end_frame.as_mut() {
+            f(&mut ef.rel_path);
+        }
+        for list in [&mut shot.refs, &mut shot.ref_videos, &mut shot.ref_audios] {
+            for asset in list.iter_mut() {
+                f(&mut asset.rel_path);
+                if let Some(th) = asset.thumb_rel_path.as_mut() {
+                    f(th);
+                }
+            }
+        }
+        for pin in &mut shot.remake_pins {
+            f(&mut pin.rel_path);
+        }
+        if let Some(ctrl) = shot.control_rel_path.as_mut() {
+            f(ctrl);
+        }
+        if let Some(mask) = shot.mask_rel_path.as_mut() {
+            f(mask);
+        }
+        for take in &mut shot.takes {
+            f(&mut take.rel_path);
+            if let Some(th) = take.thumb_rel_path.as_mut() {
+                f(th);
+            }
+        }
+    }
+}
+
+/// 将项目内所有字段的路径分隔符归一化为 `/`，并将 `projects/<old_id>/` 重写为 `projects/<new_id>/`
+pub fn rewrite_project_rel_paths(proj: &mut DirectorProject, old_id: &str, new_id: &str) {
+    let old_prefix = format!("projects/{old_id}/");
+    let new_prefix = format!("projects/{new_id}/");
+    visit_project_rel_paths_mut(proj, |p| {
+        let norm = p.trim().replace('\\', "/");
+        if let Some(rest) = norm.strip_prefix(&old_prefix) {
+            *p = format!("{new_prefix}{rest}");
+        } else {
+            *p = norm;
+        }
+    });
+}
+
+fn zip_opts_for_path(path: &Path) -> SimpleFileOptions {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let already_compressed = matches!(
+        ext.as_str(),
+        "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "mp3"
+            | "aac"
+            | "m4a"
+            | "ogg"
+            | "zip"
+            | "safetensors"
+    );
+    SimpleFileOptions::default().compression_method(if already_compressed {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    })
+}
+
+/// 导出 .mmxpack.zip 工程包：
+/// 1. 完整打包 project.json 与项目内所有资产/成片/缩略图/蒙版（跳过 *.tmp 临时文件）；
+/// 2. 自动收集并内嵌项目中引用的外部相对路径素材（如 outputs/quick/ 或其他项目文件），并改写包内路径为自包含路径；
+/// 3. 自动附带分镜引用的本地 RefMod 角色固定卡及封面缩略图（≤256 MB），确保跨机导入零丢图零断链。
 pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -> AppResult<()> {
     let dir = project_dir(paths, project_id)?;
     if !dir.join("project.json").is_file() {
         return Err(AppError::msg("项目不存在"));
     }
+    let mut proj = get_project(paths, project_id)?;
+    let own_prefix = format!("projects/{project_id}/");
+
+    // 收集并重写指向项目目录外部的相对路径文件（如快捷创作产物、跨项目素材等），确保工程包 100% 自包含
+    let mut external_bundles: BTreeMap<String, PathBuf> = BTreeMap::new(); // zip_rel -> abs_src
+    let mut ext_path_map: BTreeMap<String, String> = BTreeMap::new(); // orig_norm -> bundled_rel
+    visit_project_rel_paths_mut(&mut proj, |p| {
+        let norm = p.trim().replace('\\', "/");
+        if norm.is_empty() {
+            return;
+        }
+        if norm.starts_with(&own_prefix) {
+            *p = norm;
+            return;
+        }
+        if let Some(mapped) = ext_path_map.get(&norm) {
+            *p = mapped.clone();
+            return;
+        }
+        let Ok(abs) = paths.resolve_safe_rel_path(&norm) else {
+            *p = norm;
+            return;
+        };
+        if !abs.is_file() {
+            *p = norm;
+            return;
+        }
+        let hash = hex::encode(Sha256::digest(norm.as_bytes()));
+        let fname = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset.bin");
+        let safe_fname: String = fname
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let zip_rel = format!("assets/ext_{}_{}", &hash[..10], safe_fname);
+        let new_rel = format!("{own_prefix}{zip_rel}");
+        external_bundles.insert(zip_rel, abs);
+        ext_path_map.insert(norm, new_rel.clone());
+        *p = new_rel;
+    });
+
     let file = File::create(out_zip)?;
     let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut added_entries: HashSet<String> = HashSet::new();
 
+    // 1. 写入已归一化/自包含的 project.json
+    let json_bytes = serde_json::to_string_pretty(&proj)?;
+    zip.start_file(
+        "project.json",
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+    )?;
+    zip.write_all(json_bytes.as_bytes())?;
+    added_entries.insert("project.json".to_string());
+
+    // 2. 递归打包项目目录内所有有效文件（跳过 project.json 与 *.tmp）
     fn walk_and_add(
         base: &Path,
         cur: &Path,
         zip: &mut ZipWriter<File>,
-        opts: SimpleFileOptions,
+        added: &mut HashSet<String>,
     ) -> AppResult<()> {
         for entry in fs::read_dir(cur)? {
             let entry = entry?;
@@ -505,9 +669,12 @@ pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -
                 .to_string_lossy()
                 .replace('\\', "/");
             if p.is_dir() {
-                walk_and_add(base, &p, zip, opts)?;
+                walk_and_add(base, &p, zip, added)?;
             } else if p.is_file() {
-                zip.start_file(&rel, opts)?;
+                if rel == "project.json" || rel.ends_with(".tmp") || !added.insert(rel.clone()) {
+                    continue;
+                }
+                zip.start_file(&rel, zip_opts_for_path(&p))?;
                 let mut f = File::open(&p)?;
                 std::io::copy(&mut f, zip)?;
             }
@@ -515,12 +682,68 @@ pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -
         Ok(())
     }
 
-    walk_and_add(&dir, &dir, &mut zip, opts)?;
+    walk_and_add(&dir, &dir, &mut zip, &mut added_entries)?;
+
+    // 3. 写入额外收集的外部引用素材
+    for (zip_rel, abs_src) in external_bundles {
+        if !added_entries.insert(zip_rel.clone()) {
+            continue;
+        }
+        zip.start_file(&zip_rel, zip_opts_for_path(&abs_src))?;
+        let mut f = File::open(&abs_src)?;
+        std::io::copy(&mut f, &mut zip)?;
+    }
+
+    // 4. 打包分镜引用的本地 RefMod 角色固定卡及配套封面/元信息（单个 ≤256 MB）
+    const MAX_REFMOD_PACK_BYTES: u64 = 256 * 1024 * 1024;
+    let refmod_ids: BTreeSet<String> = proj
+        .shots
+        .iter()
+        .filter_map(|s| {
+            s.refmod_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.trim_end_matches(".safetensors").to_string())
+        })
+        .collect();
+    let local_refmods_dir = paths.models_dir.join("refmods");
+    for rm in refmod_ids {
+        if rm.contains('/') || rm.contains('\\') || rm.contains("..") {
+            continue;
+        }
+        let st_path = local_refmods_dir.join(format!("{rm}.safetensors"));
+        if let Ok(meta) = fs::metadata(&st_path) {
+            if meta.is_file() && meta.len() <= MAX_REFMOD_PACK_BYTES {
+                let mut candidates = vec![
+                    (format!("refmods/{rm}.safetensors"), st_path),
+                    (
+                        format!("refmods/{rm}.meta.json"),
+                        local_refmods_dir.join(format!("{rm}.meta.json")),
+                    ),
+                ];
+                for ext in ["jpg", "jpeg", "png", "webp"] {
+                    candidates.push((
+                        format!("refmods/{rm}.thumb.{ext}"),
+                        local_refmods_dir.join(format!("{rm}.thumb.{ext}")),
+                    ));
+                }
+                for (entry_name, src) in candidates {
+                    if src.is_file() && added_entries.insert(entry_name.clone()) {
+                        zip.start_file(&entry_name, zip_opts_for_path(&src))?;
+                        let mut f = File::open(&src)?;
+                        std::io::copy(&mut f, &mut zip)?;
+                    }
+                }
+            }
+        }
+    }
+
     zip.finish()?;
     Ok(())
 }
 
-/// 导入 .mmxpack.zip 工程包，自动分配全新项目 ID 并重写内部相对路径前缀
+/// 导入 .mmxpack.zip 工程包，自动分配全新项目 ID、结构化重写全量路径并恢复随包 RefMod 角色卡
 pub fn import_project_pack(paths: &AppPaths, zip_path: &Path) -> AppResult<DirectorProject> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
@@ -533,11 +756,24 @@ pub fn import_project_pack(paths: &AppPaths, zip_path: &Path) -> AppResult<Direc
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let name = entry.name().replace('\\', "/");
-        if name.contains("..") || name.starts_with('/') {
+        if name.contains("..") || name.starts_with('/') || name.contains(':') {
             continue;
         }
         if name == "project.json" {
             entry.read_to_string(&mut raw_project_json)?;
+            continue;
+        }
+        // 随包 RefMod 角色固定卡恢复到 models/refmods/（若本机已有同名角色卡则不覆盖）
+        if let Some(rm_file) = name.strip_prefix("refmods/") {
+            if !entry.is_dir() && !rm_file.is_empty() && !rm_file.contains('/') {
+                let rm_dir = paths.models_dir.join("refmods");
+                fs::create_dir_all(&rm_dir)?;
+                let rm_target = rm_dir.join(rm_file);
+                if !rm_target.exists() {
+                    let mut out = File::create(&rm_target)?;
+                    std::io::copy(&mut entry, &mut out)?;
+                }
+            }
             continue;
         }
         let target = dest_dir.join(&name);
@@ -557,15 +793,241 @@ pub fn import_project_pack(paths: &AppPaths, zip_path: &Path) -> AppResult<Direc
         return Err(AppError::msg("工程包缺少 project.json"));
     }
 
-    let mut proj: DirectorProject = serde_json::from_str(&raw_project_json)?;
-    let old_prefix = format!("projects/{}/", proj.id);
-    let new_prefix = format!("projects/{new_id}/");
-    let rewritten = raw_project_json.replace(&old_prefix, &new_prefix);
-    proj = serde_json::from_str(&rewritten)?;
+    let mut proj: DirectorProject = match serde_json::from_str(&raw_project_json) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dest_dir);
+            return Err(AppError::from(e));
+        }
+    };
+    let old_id = proj.id.clone();
+    rewrite_project_rel_paths(&mut proj, &old_id, &new_id);
     proj.id = new_id;
-    proj.updated_at = now_ms();
+    save_project(paths, proj)
+}
 
-    let mut f = File::create(dest_dir.join("project.json"))?;
-    f.write_all(serde_json::to_string_pretty(&proj)?.as_bytes())?;
-    Ok(proj)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::types::{
+        DirectorAsset, DirectorAudioClip, DirectorMediaRef, DirectorRemakePin, DirectorShotLora,
+        DirectorSourceClip,
+    };
+
+    #[test]
+    fn test_project_pack_export_import_roundtrip_all_fields_and_external_refs() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "tela_pack_test_{}",
+            &Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let data_dir = tmp_root.join("data");
+        let paths = AppPaths {
+            portable: true,
+            root_dir: tmp_root.clone(),
+            models_dir: tmp_root.join("models"),
+            projects_dir: tmp_root.join("projects"),
+            outputs_dir: tmp_root.join("outputs"),
+            cache_dir: data_dir.join("cache"),
+            spill_dir: data_dir.join("spill"),
+            live_preview_dir: data_dir.join("live_preview"),
+            logs_dir: data_dir.join("logs"),
+            config_path: data_dir.join("config.json"),
+            data_dir,
+            tela_runtime_dir: tmp_root.join("runtime/tela"),
+            tela_bin: tmp_root.join("runtime/tela/bin/tela"),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            ffprobe_bin: PathBuf::from("ffprobe"),
+        };
+        fs::create_dir_all(paths.outputs_dir.join("quick/inputs")).unwrap();
+        fs::create_dir_all(paths.models_dir.join("refmods")).unwrap();
+
+        let mut proj = create_project(&paths, Some("整包测试工程".into()), Some("comic_r2v"), Some("2:3")).unwrap();
+        let pid = proj.id.clone();
+        let pdir = project_dir(&paths, &pid).unwrap();
+
+        // 写齐项目内所有资产类型 + 1 份外部引用素材 + 1 份本地 RefMod 角色卡及缩略图
+        fs::write(pdir.join("assets/hero.png"), b"hero-png").unwrap();
+        fs::write(pdir.join("thumbs/hero.jpg"), b"hero-thumb").unwrap();
+        fs::write(pdir.join("assets/ref.mp4"), b"ref-mp4").unwrap();
+        fs::write(pdir.join("assets/voice.wav"), b"voice-wav").unwrap();
+        fs::write(pdir.join("assets/source.mp4"), b"src-mp4").unwrap();
+        fs::write(pdir.join("assets/pin.png"), b"pin-png").unwrap();
+        fs::write(pdir.join("assets/ctrl.png"), b"ctrl-png").unwrap();
+        fs::write(pdir.join("masks/m1.png"), b"mask-png").unwrap();
+        fs::write(pdir.join("takes/t1.mp4"), b"take-mp4").unwrap();
+        fs::write(pdir.join("thumbs/t1.jpg"), b"take-thumb").unwrap();
+        fs::write(paths.outputs_dir.join("quick/inputs/ext_bg.png"), b"ext-bg-bytes").unwrap();
+        fs::write(paths.models_dir.join("refmods/hero_card.safetensors"), b"fake-refmod").unwrap();
+        fs::write(paths.models_dir.join("refmods/hero_card.thumb.jpg"), b"fake-refmod-thumb").unwrap();
+
+        proj.description = "完整字段往返验证".into();
+        proj.run_select_enabled = true;
+        proj.video_track_muted = true;
+        proj.video_track_volume = 0.75;
+        proj.pipeline.turbo_engine = "anyflow2".into();
+        proj.pipeline.latent_upscaler = "h3_3d".into();
+        proj.pipeline.codec_opsd = true;
+        proj.source_timeline.clips.push(DirectorSourceClip {
+            id: "sc1".into(),
+            rel_path: format!("projects/{pid}/assets/source.mp4"),
+            original_name: Some("source.mp4".into()),
+            width: 1280,
+            height: 720,
+            fps: 24.0,
+            duration_sec: 8.5,
+            frame_count: 204,
+            has_audio: true,
+        });
+        proj.shared.images.push(DirectorAsset {
+            id: "img1".into(),
+            kind: "image".into(),
+            slot_index: 0,
+            alias: "主角".into(),
+            rel_path: format!("projects\\{pid}\\assets\\hero.png"), // 刻意带反斜杠测试跨平台归一化
+            original_name: Some("hero.png".into()),
+            thumb_rel_path: Some(format!("projects/{pid}/thumbs/hero.jpg")),
+        });
+        proj.shared.videos.push(DirectorAsset {
+            id: "vid1".into(),
+            kind: "video".into(),
+            slot_index: 0,
+            alias: "动作参考".into(),
+            rel_path: format!("projects/{pid}/assets/ref.mp4"),
+            original_name: None,
+            thumb_rel_path: None,
+        });
+        proj.shared.audios.push(DirectorAsset {
+            id: "aud1".into(),
+            kind: "audio".into(),
+            slot_index: 0,
+            alias: "人声".into(),
+            rel_path: format!("projects/{pid}/assets/voice.wav"),
+            original_name: None,
+            thumb_rel_path: None,
+        });
+        proj.audio_tracks[0].clips.push(DirectorAudioClip {
+            id: "ac1".into(),
+            rel_path: format!("projects/{pid}/assets/voice.wav"),
+            name: "旁白".into(),
+            start_sec: 1.0,
+            trim_start_sec: 0.2,
+            duration_sec: 3.0,
+            source_duration_sec: 5.0,
+            volume: 1.2,
+            fade_in_sec: 0.1,
+            fade_out_sec: 0.2,
+            muted: false,
+            peaks: vec![0.1, 0.8, 0.4],
+        });
+
+        let s = &mut proj.shots[0];
+        s.start_frame = Some(DirectorMediaRef {
+            rel_path: "outputs/quick/inputs/ext_bg.png".into(), // 外部路径引用
+            original_name: Some("ext_bg.png".into()),
+            width: Some(1024),
+            height: Some(1024),
+            duration_sec: None,
+        });
+        s.remake_enabled = true;
+        s.remake_mode = "edit".into();
+        s.remake_pins.push(DirectorRemakePin {
+            id: "pin1".into(),
+            rel_path: format!("projects/{pid}/assets/pin.png"),
+            frame: 24,
+        });
+        s.control_rel_path = Some(format!("projects/{pid}/assets/ctrl.png"));
+        s.control_strength = 0.72;
+        s.control_start = 0.1;
+        s.control_end = 0.9;
+        s.mask_rel_path = Some(format!("projects/{pid}/masks/m1.png"));
+        s.facefix = true;
+        s.refmod_id = Some("hero_card".into());
+        s.refmod_strength = 0.85;
+        s.ref_image_size = "1280".into();
+        s.loras.push(DirectorShotLora {
+            name: "style.safetensors".into(),
+            strength: 0.6,
+            mode: "branch".into(),
+            active: true,
+        });
+        s.takes.push(DirectorShotTake {
+            id: "t1".into(),
+            rel_path: format!("projects/{pid}/takes/t1.mp4"),
+            thumb_rel_path: Some(format!("projects/{pid}/thumbs/t1.jpg")),
+            seed: Some(42),
+            preset: Some("standard".into()),
+            model: Some("h3".into()),
+            duration_sec: Some(5.0),
+            width: Some(1280),
+            height: Some(720),
+            wall_ms: Some(12345.0),
+            created_at: 1000,
+            starred: true,
+        });
+        s.active_take_id = Some("t1".into());
+        save_project(&paths, proj).unwrap();
+
+        let pack_zip = tmp_root.join("backup.mmxpack.zip");
+        export_project_pack(&paths, &pid, &pack_zip).unwrap();
+
+        // 模拟跨机导入：删除原项目、外部原图与本地 RefMod
+        delete_project(&paths, &pid).unwrap();
+        fs::remove_file(paths.outputs_dir.join("quick/inputs/ext_bg.png")).unwrap();
+        fs::remove_file(paths.models_dir.join("refmods/hero_card.safetensors")).unwrap();
+        fs::remove_file(paths.models_dir.join("refmods/hero_card.thumb.jpg")).unwrap();
+
+        let imported = import_project_pack(&paths, &pack_zip).unwrap();
+        assert_ne!(imported.id, pid);
+        let new_prefix = format!("projects/{}/", imported.id);
+
+        assert_eq!(imported.description, "完整字段往返验证");
+        assert!(imported.run_select_enabled);
+        assert!(imported.video_track_muted);
+        assert_eq!(imported.pipeline.turbo_engine, "anyflow2");
+        assert_eq!(imported.pipeline.latent_upscaler, "h3_3d");
+        assert!(imported.pipeline.codec_opsd);
+        assert!(imported.shared.images[0].rel_path.starts_with(&new_prefix));
+        assert!(paths
+            .resolve_safe_rel_path(&imported.shared.images[0].rel_path)
+            .unwrap()
+            .is_file());
+        let sf = imported.shots[0].start_frame.as_ref().unwrap();
+        assert!(sf.rel_path.starts_with(&new_prefix), "外部素材应被打包重写到新项目内");
+        assert_eq!(
+            fs::read(paths.resolve_safe_rel_path(&sf.rel_path).unwrap()).unwrap(),
+            b"ext-bg-bytes"
+        );
+        assert!(imported.shots[0]
+            .control_rel_path
+            .as_deref()
+            .unwrap()
+            .starts_with(&new_prefix));
+        assert!(paths
+            .resolve_safe_rel_path(imported.shots[0].mask_rel_path.as_deref().unwrap())
+            .unwrap()
+            .is_file());
+        assert!(paths
+            .resolve_safe_rel_path(&imported.shots[0].remake_pins[0].rel_path)
+            .unwrap()
+            .is_file());
+        assert!(paths
+            .resolve_safe_rel_path(&imported.shots[0].takes[0].rel_path)
+            .unwrap()
+            .is_file());
+        assert!(paths
+            .resolve_safe_rel_path(&imported.audio_tracks[0].clips[0].rel_path)
+            .unwrap()
+            .is_file());
+        // 随包 RefMod 及其缩略图均应自动还原
+        assert!(paths
+            .models_dir
+            .join("refmods/hero_card.safetensors")
+            .is_file());
+        assert!(paths
+            .models_dir
+            .join("refmods/hero_card.thumb.jpg")
+            .is_file());
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
 }

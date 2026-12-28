@@ -223,7 +223,7 @@ pub(super) async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value)
         opt_str(args, "sourceRelPath")
     };
 
-    let ref_rel_paths: Vec<String> = args
+    let raw_ref_rel_paths: Vec<String> = args
         .get("refRelPaths")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -232,6 +232,18 @@ pub(super) async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value)
                 .collect()
         })
         .unwrap_or_default();
+    let mut ref_rel_paths: Vec<String> = Vec::with_capacity(raw_ref_rel_paths.len());
+    for raw in raw_ref_rel_paths {
+        if is_http_url(&raw) {
+            let downloaded = download_remote_media_to_uploads(&ctx.paths, &raw, "png").await?;
+            let imported =
+                store::import_file_into_project(&ctx.paths, &project_id, &downloaded, "assets");
+            ctx.paths.cleanup_uploaded_temp_file(&downloaded);
+            ref_rel_paths.push(imported?.0);
+        } else {
+            ref_rel_paths.push(raw);
+        }
+    }
 
     let cfg = ctx.config.read().await.clone();
     let res = client::generate_workshop_image_with_source(

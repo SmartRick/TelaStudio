@@ -29,6 +29,7 @@ import type {
   QuickOutputItem,
   QuickUpscaleOptions,
   QuickVideoRequest,
+  RefModInfo,
   ServerDirListing,
   StorageDiagnostics,
   WebAuthStatus,
@@ -587,6 +588,9 @@ export const telaApi = {
   createRefmod: (name: string, refRelPaths: string[], description?: string) =>
     rpcInvoke<string>('create_refmod', { name, refRelPaths, description: description || null }),
   listRefmods: () => rpcInvoke<string[]>('list_refmods'),
+  listRefmodInfos: () => rpcInvoke<RefModInfo[]>('list_refmod_infos'),
+  setRefmodThumb: (name: string, sourceRelPath: string) =>
+    rpcInvoke<RefModInfo>('set_refmod_thumb', { name, sourceRelPath }),
   deleteRefmod: (name: string) => rpcInvoke<void>('delete_refmod', { name }),
 
   listModelPacks: () => rpcInvoke<ModelPackInfo[]>('list_model_packs'),
