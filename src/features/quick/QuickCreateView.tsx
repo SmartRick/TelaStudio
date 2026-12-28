@@ -8,6 +8,8 @@ import {
   IconColumns,
   IconDownload,
   IconFolderOpen,
+  IconHistory,
+  IconInfoCircle,
   IconLayersIntersect,
   IconLoader2,
   IconMovie,
@@ -36,7 +38,12 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/menus'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
+import { HistoryAssetPickerModal } from '@/components/studio/HistoryAssetPickerModal'
 import { MediaZoomViewer } from '@/components/studio/MediaZoomViewer'
+import {
+  GenerationDetailModal,
+  quickItemToFallbackRecord
+} from '@/features/history/GenerationDetailModal'
 import {
   MentionPromptEditor,
   openMediaLightbox,
@@ -74,6 +81,8 @@ import { useStudioStore } from '@/stores/useStudioStore'
 import type {
   DirectorAssetKind,
   DirectorQualityPreset,
+  GenerationRecord,
+  HistoryAssetItem,
   QuickOutputItem,
   QuickUpscaleOptions,
   QuickVideoRefMode
@@ -253,6 +262,15 @@ export const QuickCreateView: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(
     typeof savedDraft.selectedId === 'string' ? savedDraft.selectedId : null
   )
+  const [detailRecord, setDetailRecord] = useState<GenerationRecord | null>(null)
+  const [historyPicker, setHistoryPicker] = useState<{
+    target: 'firstFrame' | 'lastFrame' | 'omni' | 'imgSrc' | 'imgRefs' | 'upscale'
+    allowedTypes: DirectorAssetKind[]
+    defaultType?: 'all' | DirectorAssetKind
+    multiple: boolean
+    maxSelect: number
+    title: string
+  } | null>(null)
   const [compareOn, setCompareOn] = useState(false)
   const [busy, setBusy] = useState(false)
   const [recentCollapsed, setRecentCollapsed] = useState(Boolean(savedDraft.recentCollapsed))
@@ -1319,6 +1337,141 @@ export const QuickCreateView: React.FC = () => {
     setRefAudioPaths([])
   }
 
+  /** 打开「最近快速创作」条目的完整生成参数详情弹窗（先用当前数据秒开，再异步补全后端账本详细参数） */
+  const openQuickItemDetail = async (item: QuickOutputItem) => {
+    setSelectedId(item.id)
+    const fallback = quickItemToFallbackRecord(item)
+    setDetailRecord(fallback)
+    try {
+      const page = await telaApi.listGenerationHistory({ limit: 200, offset: 0 })
+      const matched = page.items.find(
+        (r) => r.quickItemId === item.id || r.outputRelPath === item.relPath
+      )
+      if (matched) {
+        setDetailRecord((cur) => (cur?.id === fallback.id ? matched : cur))
+      }
+    } catch {
+      // 保留兜底记录展示
+    }
+  }
+
+  const openHistoryPicker = (
+    target: 'firstFrame' | 'lastFrame' | 'omni' | 'imgSrc' | 'imgRefs' | 'upscale',
+    preferredKind?: DirectorAssetKind
+  ) => {
+    if (target === 'firstFrame' || target === 'lastFrame') {
+      setHistoryPicker({
+        target,
+        allowedTypes: ['image'],
+        defaultType: 'image',
+        multiple: false,
+        maxSelect: 1,
+        title: target === 'firstFrame' ? '从历史素材选择首帧图' : '从历史素材选择尾帧图'
+      })
+      return
+    }
+    if (target === 'omni') {
+      setHistoryPicker({
+        target,
+        allowedTypes: ['image', 'video', 'audio'],
+        defaultType: preferredKind ?? 'all',
+        multiple: true,
+        maxSelect: 16,
+        title: '从历史素材选择参考文件'
+      })
+      return
+    }
+    if (target === 'imgSrc') {
+      setHistoryPicker({
+        target,
+        allowedTypes: ['image'],
+        defaultType: 'image',
+        multiple: false,
+        maxSelect: 1,
+        title: '从历史素材选择编辑原图'
+      })
+      return
+    }
+    if (target === 'imgRefs') {
+      const rem = Math.max(1, 4 - imgRefPaths.length)
+      setHistoryPicker({
+        target,
+        allowedTypes: ['image'],
+        defaultType: 'image',
+        multiple: true,
+        maxSelect: rem,
+        title: '从历史素材选择多图参考'
+      })
+      return
+    }
+    setHistoryPicker({
+      target: 'upscale',
+      allowedTypes: upMediaMode === 'image' ? ['image'] : ['video'],
+      defaultType: upMediaMode === 'image' ? 'image' : 'video',
+      multiple: false,
+      maxSelect: 1,
+      title: upMediaMode === 'image' ? '从历史素材选择待超清图片' : '从历史素材选择待超清视频'
+    })
+  }
+
+  const handleHistoryPicked = (picked: HistoryAssetItem[]) => {
+    if (!historyPicker || picked.length === 0) return
+    const target = historyPicker.target
+    setRefLabels((prev) => {
+      const next = { ...prev }
+      for (const it of picked) {
+        if (!next[it.relPath]) next[it.relPath] = it.filename
+      }
+      return next
+    })
+    if (target === 'firstFrame') {
+      setFirstFramePath(picked[0].relPath)
+      pushToast('success', '已从历史素材载入首帧图')
+      return
+    }
+    if (target === 'lastFrame') {
+      setLastFramePath(picked[0].relPath)
+      pushToast('success', '已从历史素材载入尾帧图')
+      return
+    }
+    if (target === 'imgSrc') {
+      setImgMode('edit')
+      setImgSrcPath(picked[0].relPath)
+      pushToast('success', '已从历史素材载入编辑原图')
+      return
+    }
+    if (target === 'imgRefs') {
+      setImgRefPaths((prev) =>
+        Array.from(new Set([...prev, ...picked.map((x) => x.relPath)])).slice(0, 4)
+      )
+      pushToast('success', `已添加 ${picked.length} 张历史参考图`)
+      return
+    }
+    if (target === 'upscale') {
+      setUpSourcePath(picked[0].relPath)
+      pushToast('success', upMediaMode === 'image' ? '已载入待超清图片' : '已载入待超清视频')
+      return
+    }
+    // omni
+    const imgs = picked.filter((x) => x.mediaType === 'image').map((x) => x.relPath)
+    const vids = picked.filter((x) => x.mediaType === 'video').map((x) => x.relPath)
+    const auds = picked.filter((x) => x.mediaType === 'audio').map((x) => x.relPath)
+    if (imgs.length) {
+      setRefPaths((prev) => Array.from(new Set([...prev, ...imgs])).slice(0, QUICK_OMNI_LIMITS.image))
+    }
+    if (vids.length) {
+      setRefVideoPaths((prev) =>
+        Array.from(new Set([...prev, ...vids])).slice(0, QUICK_OMNI_LIMITS.video)
+      )
+    }
+    if (auds.length) {
+      setRefAudioPaths((prev) =>
+        Array.from(new Set([...prev, ...auds])).slice(0, QUICK_OMNI_LIMITS.audio)
+      )
+    }
+    pushToast('success', `已从历史素材添加 ${picked.length} 份参考文件`)
+  }
+
   // WebUI 浏览器 HTML5 拖放上传支持（自动按当前模式载入首尾帧 / 全能参考 / 修图原图 / 超清视频）
   const handleQuickDroppedFiles = async (files: File[]) => {
     if (files.length === 0) return
@@ -1781,6 +1934,16 @@ export const QuickCreateView: React.FC = () => {
                               <div className="absolute right-1.5 top-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
                                 <button
                                   type="button"
+                                  title="从历史选择"
+                                  onClick={() =>
+                                    openHistoryPicker(slot.key === 'first' ? 'firstFrame' : 'lastFrame')
+                                  }
+                                  className="flex size-6 items-center justify-center rounded-md bg-black/65 text-white hover:bg-blue-600 cursor-pointer"
+                                >
+                                  <IconHistory className="size-3.5" />
+                                </button>
+                                <button
+                                  type="button"
                                   title="更换图片"
                                   onClick={async () => {
                                     const res = await telaApi.pickMediaFiles('image', false)
@@ -1801,17 +1964,29 @@ export const QuickCreateView: React.FC = () => {
                               </div>
                             </>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const res = await telaApi.pickMediaFiles('image', false)
-                                if (res[0]) slot.setPath(await stagePickedMedia(res[0]))
-                              }}
-                              className="flex size-full flex-col items-center justify-center gap-1.5 p-3 text-muted-foreground transition hover:text-foreground cursor-pointer"
-                            >
-                              <IconPlus className="size-5 text-[var(--studio-accent)]" />
-                              <span className="text-xs font-medium">{slot.label}</span>
-                            </button>
+                            <div className="flex size-full flex-col items-center justify-center gap-1.5 p-2.5 text-muted-foreground">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const res = await telaApi.pickMediaFiles('image', false)
+                                  if (res[0]) slot.setPath(await stagePickedMedia(res[0]))
+                                }}
+                                className="flex flex-col items-center gap-1 transition hover:text-foreground cursor-pointer"
+                              >
+                                <IconPlus className="size-4.5 text-[var(--studio-accent)]" />
+                                <span className="text-xs font-medium">{slot.label}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openHistoryPicker(slot.key === 'first' ? 'firstFrame' : 'lastFrame')
+                                }
+                                className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--studio-accent)] hover:bg-blue-500/12 cursor-pointer"
+                              >
+                                <IconHistory className="size-3" />
+                                历史选择
+                              </button>
+                            </div>
                           )}
                         </div>
                       )
@@ -1835,6 +2010,7 @@ export const QuickCreateView: React.FC = () => {
                     emptyHint="支持图片 / 视频 / 音频各最多 16 个"
                     uploading={stagingRefs}
                     onAddKind={(kind) => void handleAddOmniRef(kind)}
+                    onPickHistory={(kind) => openHistoryPicker('omni', kind)}
                     onRemoveKind={handleRemoveOmniRef}
                     onInsertMention={handleInsertOmniMention}
                     onClearAll={handleClearAllOmniRefs}
@@ -2140,6 +2316,14 @@ export const QuickCreateView: React.FC = () => {
                         <Button
                           size="xs"
                           variant="secondary"
+                          onClick={() => openHistoryPicker('imgSrc')}
+                        >
+                          <IconHistory className="size-3.5" />
+                          历史选图
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="secondary"
                           onClick={async () => {
                             const files = await telaApi.pickMediaFiles('image', false)
                             if (files[0]) setImgSrcPath(await stagePickedMedia(files[0]))
@@ -2158,39 +2342,50 @@ export const QuickCreateView: React.FC = () => {
                       </div>
                     </div>
                   ) : (
-                    <div className="relative flex items-center">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const files = await telaApi.pickMediaFiles('image', false)
-                          if (files[0]) setImgSrcPath(await stagePickedMedia(files[0]))
-                        }}
-                        className={cn(
-                          'flex flex-1 items-center justify-center gap-2 rounded-xl border border-dashed py-4 px-4 text-sm font-medium text-foreground transition cursor-pointer',
-                          quickDropHover && draggingQuickItem?.kind === 'image'
-                            ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
-                            : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
-                        )}
-                      >
-                        <IconUpload className="size-5 shrink-0 text-[var(--studio-accent)]" />
-                        <span className="truncate max-w-[260px]">
-                          {quickDropHover && draggingQuickItem?.kind === 'image'
-                            ? '松开载入此图片'
-                            : imgSrcPath
-                              ? shortName(imgSrcPath)
-                              : '选择或拖入需要编辑的原图'}
-                        </span>
-                      </button>
-                      {imgSrcPath && (
+                    <div className="flex flex-col gap-2">
+                      <div className="relative flex items-center">
                         <button
                           type="button"
-                          title="清除原图"
-                          onClick={() => setImgSrcPath(null)}
-                          className="absolute right-2.5 rounded-md p-1 text-muted-foreground hover:bg-[var(--studio-surface-3)] hover:text-rose-500 cursor-pointer"
+                          onClick={async () => {
+                            const files = await telaApi.pickMediaFiles('image', false)
+                            if (files[0]) setImgSrcPath(await stagePickedMedia(files[0]))
+                          }}
+                          className={cn(
+                            'flex flex-1 items-center justify-center gap-2 rounded-xl border border-dashed py-4 px-4 text-sm font-medium text-foreground transition cursor-pointer',
+                            quickDropHover && draggingQuickItem?.kind === 'image'
+                              ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
+                              : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
+                          )}
                         >
-                          <IconX className="size-4" />
+                          <IconUpload className="size-5 shrink-0 text-[var(--studio-accent)]" />
+                          <span className="truncate max-w-[260px]">
+                            {quickDropHover && draggingQuickItem?.kind === 'image'
+                              ? '松开载入此图片'
+                              : imgSrcPath
+                                ? shortName(imgSrcPath)
+                                : '选择或拖入需要编辑的原图'}
+                          </span>
                         </button>
-                      )}
+                        {imgSrcPath && (
+                          <button
+                            type="button"
+                            title="清除原图"
+                            onClick={() => setImgSrcPath(null)}
+                            className="absolute right-2.5 rounded-md p-1 text-muted-foreground hover:bg-[var(--studio-surface-3)] hover:text-rose-500 cursor-pointer"
+                          >
+                            <IconX className="size-4" />
+                          </button>
+                        )}
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => openHistoryPicker('imgSrc')}
+                        className="w-full"
+                      >
+                        <IconHistory className="size-3.5 text-[var(--studio-accent)]" />
+                        从历史上传 / 生成记录中选择原图
+                      </Button>
                     </div>
                   )}
                   {effectiveImgIsIdeogram && (
@@ -2207,20 +2402,30 @@ export const QuickCreateView: React.FC = () => {
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-foreground">多参考图融合（选填，最多 4 张）</span>
                     {imgRefPaths.length < 4 && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const files = await telaApi.pickMediaFiles('image', true)
-                          if (!files.length) return
-                          const rem = Math.max(0, 4 - imgRefPaths.length)
-                          const staged = await Promise.all(files.slice(0, rem).map(stagePickedMedia))
-                          setImgRefPaths((prev) => Array.from(new Set([...prev, ...staged])).slice(0, 4))
-                        }}
-                        className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
-                      >
-                        <IconPlus className="size-3.5" />
-                        添加
-                      </button>
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => openHistoryPicker('imgRefs')}
+                          className="inline-flex items-center gap-1 font-medium text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
+                        >
+                          <IconHistory className="size-3.5" />
+                          历史选
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const files = await telaApi.pickMediaFiles('image', true)
+                            if (!files.length) return
+                            const rem = Math.max(0, 4 - imgRefPaths.length)
+                            const staged = await Promise.all(files.slice(0, rem).map(stagePickedMedia))
+                            setImgRefPaths((prev) => Array.from(new Set([...prev, ...staged])).slice(0, 4))
+                          }}
+                          className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                        >
+                          <IconPlus className="size-3.5" />
+                          添加
+                        </button>
+                      </div>
                     )}
                   </div>
                   {imgRefPaths.length > 0 && (
@@ -2517,6 +2722,14 @@ export const QuickCreateView: React.FC = () => {
                       <Button
                         size="xs"
                         variant="secondary"
+                        onClick={() => openHistoryPicker('upscale')}
+                      >
+                        <IconHistory className="size-3.5" />
+                        历史选择
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="secondary"
                         onClick={async () => {
                           const files = await telaApi.pickMediaFiles(
                             upMediaMode === 'image' ? 'image' : 'video',
@@ -2538,36 +2751,49 @@ export const QuickCreateView: React.FC = () => {
                     </div>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const files = await telaApi.pickMediaFiles(
-                        upMediaMode === 'image' ? 'image' : 'video',
-                        false
-                      )
-                      if (files[0]) setUpSourcePath(await stagePickedMedia(files[0]))
-                    }}
-                    className={cn(
-                      'flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed px-4 py-8 text-center transition cursor-pointer',
-                      quickDropHover && draggingQuickItem
-                        ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
-                        : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
-                    )}
-                  >
-                    <IconUpload className="size-8 text-[var(--studio-accent)]" />
-                    <div className="max-w-full truncate text-sm font-semibold text-foreground">
-                      {quickDropHover && draggingQuickItem
-                        ? '松开载入此素材'
-                        : upSourcePath
-                          ? shortName(upSourcePath)
-                          : upMediaMode === 'image'
-                            ? '点击选择或拖入 PNG / JPG / WebP 图片'
-                            : '点击选择或拖入 MP4 / MOV 视频'}
-                    </div>
-                    <div className="text-xs text-muted-foreground">
-                      支持本地上传或直接拖入下方「最近快速创作」作品
-                    </div>
-                  </button>
+                  <div className="flex flex-col gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const files = await telaApi.pickMediaFiles(
+                          upMediaMode === 'image' ? 'image' : 'video',
+                          false
+                        )
+                        if (files[0]) setUpSourcePath(await stagePickedMedia(files[0]))
+                      }}
+                      className={cn(
+                        'flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed px-4 py-7 text-center transition cursor-pointer',
+                        quickDropHover && draggingQuickItem
+                          ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
+                          : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
+                      )}
+                    >
+                      <IconUpload className="size-8 text-[var(--studio-accent)]" />
+                      <div className="max-w-full truncate text-sm font-semibold text-foreground">
+                        {quickDropHover && draggingQuickItem
+                          ? '松开载入此素材'
+                          : upSourcePath
+                            ? shortName(upSourcePath)
+                            : upMediaMode === 'image'
+                              ? '点击选择或拖入 PNG / JPG / WebP 图片'
+                              : '点击选择或拖入 MP4 / MOV 视频'}
+                      </div>
+                      <div className="text-xs text-muted-foreground">
+                        支持本地上传或直接拖入下方「最近快速创作」作品
+                      </div>
+                    </button>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => openHistoryPicker('upscale')}
+                      className="w-full"
+                    >
+                      <IconHistory className="size-3.5 text-[var(--studio-accent)]" />
+                      {upMediaMode === 'image'
+                        ? '从历史上传 / 生成记录中选择图片'
+                        : '从历史上传 / 生成记录中选择视频'}
+                    </Button>
+                  </div>
                 )}
               </div>
 
@@ -3073,6 +3299,15 @@ export const QuickCreateView: React.FC = () => {
 
           {selectedItem && (
             <div className="flex items-center gap-2 shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                title="查看完整生成参数并支持一键复用"
+                onClick={() => void openQuickItemDetail(selectedItem)}
+              >
+                <IconInfoCircle className="size-4" />
+                参数详情
+              </Button>
               {selectedItem.sourceRelPath && (
                 <Button
                   variant={compareOn ? 'accent' : 'secondary'}
@@ -3440,7 +3675,7 @@ export const QuickCreateView: React.FC = () => {
                     key={item.id}
                     type="button"
                     draggable
-                    title="点击预览，或拖入左侧创作区使用"
+                    title="点击查看生成参数详情，或拖入左侧创作区使用"
                     onDragStart={(e) => {
                       draggingQuickItemRef.current = item
                       setDraggingQuickItem(item)
@@ -3460,7 +3695,7 @@ export const QuickCreateView: React.FC = () => {
                       setDraggingQuickItem(null)
                       setQuickDropHover(false)
                     }}
-                    onClick={() => setSelectedId(item.id)}
+                    onClick={() => void openQuickItemDetail(item)}
                     className={cn(
                       'group relative flex h-[88px] w-[152px] shrink-0 overflow-hidden rounded-xl border-2 bg-[var(--studio-surface-2)] text-left transition cursor-pointer',
                       active
@@ -3520,6 +3755,36 @@ export const QuickCreateView: React.FC = () => {
           )}
         </div>
       </section>
+
+      {/* 生成参数详情弹窗（点击底部最近创作或顶栏「参数详情」弹出，与历史列表完全一致） */}
+      <GenerationDetailModal
+        record={detailRecord}
+        open={Boolean(detailRecord)}
+        onClose={() => setDetailRecord(null)}
+        onPromoteToProject={(qid) => void promoteQuickItemToProject(qid)}
+        onDeleteCustom={async (rec) => {
+          if (rec.quickItemId) {
+            await handleDelete(rec.quickItemId)
+          }
+          if (!rec.id.startsWith('quick_fallback_')) {
+            await telaApi.deleteGenerationRecord(rec.id, false).catch(() => {})
+          }
+        }}
+      />
+
+      {/* 通用历史素材选择器（支持从历史上传 / 生成历史复用） */}
+      {historyPicker && (
+        <HistoryAssetPickerModal
+          open={Boolean(historyPicker)}
+          onClose={() => setHistoryPicker(null)}
+          allowedTypes={historyPicker.allowedTypes}
+          defaultType={historyPicker.defaultType}
+          multiple={historyPicker.multiple}
+          maxSelect={historyPicker.maxSelect}
+          title={historyPicker.title}
+          onConfirm={handleHistoryPicked}
+        />
+      )}
     </div>
   )
 }

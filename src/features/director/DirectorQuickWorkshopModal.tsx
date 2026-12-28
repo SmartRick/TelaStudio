@@ -1,11 +1,12 @@
 import React, { useState } from 'react'
-import { Check, Loader2, Plus, Sparkles, Upload, X } from 'lucide-react'
+import { Check, History, Loader2, Plus, Sparkles, Upload, X } from 'lucide-react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/input'
 import { Slider, Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
 import { Switch } from '@/components/ui/primitives'
 import { Badge } from '@/components/ui/badge'
+import { HistoryAssetPickerModal } from '@/components/studio/HistoryAssetPickerModal'
 import { buildMediaUrl, buildThumbUrl, telaApi } from '@/shared/lib/telaBridge'
 import { StudioImage } from '@pixlab-studio/studio'
 import {
@@ -14,7 +15,7 @@ import {
   getNextSlotIndex
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
-import type { DirectorMediaRef } from '@/shared/types/director'
+import type { DirectorMediaRef, HistoryAssetItem } from '@/shared/types/director'
 
 interface Props {
   open: boolean
@@ -44,6 +45,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
   const [secondPassDenoise, setSecondPassDenoise] = useState<number>(0.38)
   const [generating, setGenerating] = useState(false)
   const [result, setResult] = useState<{ media: DirectorMediaRef; url: string } | null>(null)
+  const [historyPickerTarget, setHistoryPickerTarget] = useState<'source' | 'refs' | null>(null)
   const effectiveIsIdeogram =
     imageModel === 'ideogram' || (imageModel === 'auto' && mode === 'edit' && hasIdeogram)
   const effectiveIsH3Image =
@@ -80,6 +82,27 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
       const added: string[] = []
       for (const f of files.slice(0, remaining)) {
         const res = await telaApi.importProjectMedia(project.id, f, 'image')
+        added.push(res.media.relPath)
+      }
+      setRefRelPaths((prev) => Array.from(new Set([...prev, ...added])).slice(0, 4))
+    } catch (err) {
+      pushToast('error', String(err))
+    }
+  }
+
+  const handleHistoryPicked = async (picked: HistoryAssetItem[]) => {
+    if (!picked.length || !historyPickerTarget) return
+    try {
+      if (historyPickerTarget === 'source') {
+        const res = await telaApi.importProjectMediaFromRel(project.id, picked[0].relPath, 'image')
+        setSourceMedia(res.media)
+        setMode('edit')
+        return
+      }
+      const rem = Math.max(0, 4 - refRelPaths.length)
+      const added: string[] = []
+      for (const it of picked.slice(0, rem)) {
+        const res = await telaApi.importProjectMediaFromRel(project.id, it.relPath, 'image')
         added.push(res.media.relPath)
       }
       setRefRelPaths((prev) => Array.from(new Set([...prev, ...added])).slice(0, 4))
@@ -253,24 +276,40 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                       draggable={false}
                       className="size-full object-cover"
                     />
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={handlePickSource}
-                      className="absolute bottom-2 right-2"
-                    >
-                      换图
-                    </Button>
+                    <div className="absolute bottom-2 right-2 flex items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => setHistoryPickerTarget('source')}
+                      >
+                        <History className="size-3.5" />
+                        历史选
+                      </Button>
+                      <Button size="xs" variant="secondary" onClick={handlePickSource}>
+                        换图
+                      </Button>
+                    </div>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={handlePickSource}
-                    className="flex w-full flex-col items-center gap-2 rounded-xl border border-dashed border-[var(--studio-border-strong)] py-5 text-sm text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground cursor-pointer"
-                  >
-                    <Upload className="size-5" />
-                    选择原图
-                  </button>
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handlePickSource}
+                      className="flex w-full flex-col items-center gap-2 rounded-xl border border-dashed border-[var(--studio-border-strong)] py-5 text-sm text-muted-foreground transition hover:border-[var(--studio-accent)] hover:text-foreground cursor-pointer"
+                    >
+                      <Upload className="size-5" />
+                      选择原图
+                    </button>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => setHistoryPickerTarget('source')}
+                      className="w-full"
+                    >
+                      <History className="size-3.5" />
+                      从历史上传中选择原图
+                    </Button>
+                  </div>
                 )}
 
                 {effectiveIsIdeogram && (
@@ -288,14 +327,24 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span>多图参考（选填，最多 4 张）</span>
                   {refRelPaths.length < 4 && (
-                    <button
-                      type="button"
-                      onClick={() => void handleAddExtraRefs()}
-                      className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
-                    >
-                      <Plus className="size-3.5" />
-                      添加参考图
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setHistoryPickerTarget('refs')}
+                        className="inline-flex items-center gap-1 font-medium text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
+                      >
+                        <History className="size-3.5" />
+                        历史选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleAddExtraRefs()}
+                        className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                      >
+                        <Plus className="size-3.5" />
+                        添加参考图
+                      </button>
+                    </div>
                   )}
                 </div>
                 {refRelPaths.length > 0 && (
@@ -428,6 +477,23 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
           </div>
         </div>
       </DialogContent>
+
+      {historyPickerTarget && (
+        <HistoryAssetPickerModal
+          open={Boolean(historyPickerTarget)}
+          onClose={() => setHistoryPickerTarget(null)}
+          allowedTypes={['image']}
+          defaultType="image"
+          multiple={historyPickerTarget === 'refs'}
+          maxSelect={historyPickerTarget === 'refs' ? Math.max(1, 4 - refRelPaths.length) : 1}
+          title={
+            historyPickerTarget === 'source'
+              ? '从历史素材选择编辑原图'
+              : '从历史素材选择多图参考'
+          }
+          onConfirm={handleHistoryPicked}
+        />
+      )}
     </Dialog>
   )
 }

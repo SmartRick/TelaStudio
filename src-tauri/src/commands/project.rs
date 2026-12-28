@@ -372,9 +372,29 @@ pub async fn list_history_assets(
 ) -> AppResult<Vec<HistoryAssetItem>> {
     use std::collections::HashSet;
 
-    let max_items = limit.unwrap_or(120).clamp(10, 400);
+    let max_items = limit.unwrap_or(200).clamp(10, 500);
     let mut items: Vec<HistoryAssetItem> = Vec::new();
     let mut seen_rel: HashSet<String> = HashSet::new();
+
+    let classify_media_ext = |path: &std::path::Path| -> Option<&'static str> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" => Some("image"),
+            "mp4" | "mov" | "mkv" | "webm" | "avi" => Some("video"),
+            "wav" | "mp3" | "flac" | "aac" | "m4a" | "ogg" => Some("audio"),
+            _ => None,
+        }
+    };
+
+    let file_mtime_ms = |entry: &std::fs::DirEntry, fallback: i64| -> i64 {
+        entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(fallback)
+    };
 
     let mut push_if_exists = |rel: String,
                               thumb: Option<String>,
@@ -538,16 +558,14 @@ pub async fn list_history_assets(
                                 && (lower.ends_with(".wav") || lower.ends_with(".mp3"))
                             {
                                 ("audio", "提取音轨")
+                            } else if lower.starts_with("mask_") {
+                                continue;
+                            } else if let Some(kind) = classify_media_ext(&p) {
+                                (kind, "历史上传")
                             } else {
                                 continue;
                             };
-                        let mtime = entry
-                            .metadata()
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(proj.updated_at);
+                        let mtime = file_mtime_ms(&entry, proj.updated_at);
                         if let Some(rel) = state.paths.to_rel_path(&p) {
                             push_if_exists(
                                 rel,
@@ -560,6 +578,45 @@ pub async fn list_history_assets(
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // 扫描快速创作历史上传暂存目录（outputs/quick/inputs & outputs/quick/sources），支持所有参考图入口一键复用历史上传素材
+    let quick_root = state.paths.outputs_dir.join("quick");
+    for (sub_dir, src_label, sub_hint) in [
+        ("inputs", "历史上传", "快捷创作上传"),
+        ("sources", "历史上传", "参考原素材"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(quick_root.join(sub_dir)) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(mtype) = classify_media_ext(&p) else {
+                    continue;
+                };
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("upload")
+                    .to_string();
+                if sub_dir == "sources" && name.starts_with("pass1_") {
+                    continue;
+                }
+                let mtime = file_mtime_ms(&entry, 0);
+                if let Some(rel) = state.paths.to_rel_path(&p) {
+                    push_if_exists(
+                        rel,
+                        None,
+                        mtype,
+                        name,
+                        src_label,
+                        Some(sub_hint.to_string()),
+                        mtime,
+                    );
                 }
             }
         }

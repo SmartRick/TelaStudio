@@ -28,6 +28,7 @@ import {
   IconX
 } from '@tabler/icons-react'
 import { ShotReferenceSection, StudioImage, type SharedRefAssetItem } from '@pixlab-studio/studio'
+import { HistoryAssetPickerModal } from '@/components/studio/HistoryAssetPickerModal'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input, Textarea } from '@/components/ui/input'
@@ -66,7 +67,8 @@ import type {
   DirectorAudioMode,
   DirectorShot,
   DirectorShotMode,
-  DirectorShotTake
+  DirectorShotTake,
+  HistoryAssetItem
 } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
@@ -128,6 +130,14 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
   const [commonOpen, setCommonOpen] = useState(false)
   const [relaying, setRelaying] = useState(false)
   const [importingSource, setImportingSource] = useState(false)
+  const [historyPicker, setHistoryPicker] = useState<{
+    target: 'startFrame' | 'endFrame' | 'omni' | 'remakePin' | 'control'
+    allowedTypes: DirectorAssetKind[]
+    defaultType?: 'all' | DirectorAssetKind
+    multiple: boolean
+    maxSelect: number
+    title: string
+  } | null>(null)
 
   const shotIndex = useMemo(
     () => project?.shots.findIndex((s) => s.id === activeShotId) ?? -1,
@@ -273,6 +283,109 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
       })
     } catch (err) {
       pushToast('error', String(err))
+    }
+  }
+
+  const handleHistoryPicked = async (picked: HistoryAssetItem[]) => {
+    if (!historyPicker || !picked.length) return
+    const target = historyPicker.target
+    if (target === 'startFrame' || target === 'endFrame') {
+      try {
+        const res = await telaApi.importProjectMediaFromRel(project.id, picked[0].relPath, 'image')
+        updateActiveShot((s) => {
+          const patch = { [target]: res.media } as Pick<DirectorShot, 'startFrame' | 'endFrame'>
+          return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
+        })
+        pushToast('success', target === 'startFrame' ? '已从历史素材载入首帧' : '已从历史素材载入尾帧')
+      } catch (err) {
+        pushToast('error', String(err))
+      }
+      return
+    }
+    if (target === 'remakePin') {
+      try {
+        const res = await telaApi.importProjectMediaFromRel(project.id, picked[0].relPath, 'image')
+        updateActiveShot((s) => ({
+          ...s,
+          remakePins: [
+            ...s.remakePins,
+            { id: createAssetId(), relPath: res.media.relPath, frame: 0 }
+          ]
+        }))
+        pushToast('success', '已从历史素材添加关键帧定锚图')
+      } catch (err) {
+        pushToast('error', String(err))
+      }
+      return
+    }
+    if (target === 'control') {
+      try {
+        const kind = picked[0].mediaType === 'video' ? 'video' : 'image'
+        const res = await telaApi.importProjectMediaFromRel(project.id, picked[0].relPath, kind)
+        updateActiveShot((s) => ({
+          ...s,
+          controlRelPath: res.media.relPath,
+          controlStrength: s.controlStrength ?? 0.85
+        }))
+        pushToast('success', '已从历史素材载入结构控制参考')
+      } catch (err) {
+        pushToast('error', String(err))
+      }
+      return
+    }
+    // omni refs
+    const byKind: Record<DirectorAssetKind, HistoryAssetItem[]> = { image: [], video: [], audio: [] }
+    for (const it of picked) byKind[it.mediaType].push(it)
+    let totalAdded = 0
+    for (const kind of ['image', 'video', 'audio'] as const) {
+      const list = byKind[kind]
+      if (!list.length) continue
+      const quota = refUsage[kind]
+      if (quota.remaining <= 0) continue
+      const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
+      const sharedOffset =
+        kind === 'image'
+          ? project.shared.images.length
+          : kind === 'video'
+            ? project.shared.videos.length
+            : project.shared.audios.length
+      const nextList = [...shot[listKey]]
+      let rem = quota.remaining
+      let added = 0
+      for (const it of list) {
+        if (rem <= 0) break
+        try {
+          const res = await telaApi.importProjectMediaFromRel(project.id, it.relPath, kind)
+          const slotIndex = getNextSlotIndex(nextList, sharedOffset)
+          const rawName = (it.filename || res.media.originalName || '').replace(/\.[^.]+$/, '')
+          nextList.push({
+            id: createAssetId(),
+            kind,
+            slotIndex,
+            alias:
+              rawName.slice(0, 12) ||
+              (kind === 'image' ? '参考图' : kind === 'video' ? '参考视频' : '参考音色'),
+            relPath: res.media.relPath,
+            originalName: res.media.originalName,
+            thumbRelPath: res.thumbRelPath
+          })
+          rem -= 1
+          added += 1
+          totalAdded += 1
+        } catch (err) {
+          pushToast('error', String(err))
+        }
+      }
+      if (added > 0) {
+        updateActiveShot((s) => ({
+          ...s,
+          [listKey]: nextList,
+          mode: isVideoEditTab ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v'
+        }))
+      }
+    }
+    if (totalAdded > 0) {
+      pushToast('success', `已从历史素材添加 ${totalAdded} 份参考文件`)
     }
   }
 
@@ -695,17 +808,57 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                         </span>
                       </button>
 
-                      {refMedia && (
+                      {refMedia ? (
+                        <div className="absolute right-1.5 top-1.5 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                          <button
+                            type="button"
+                            title={`从历史选择${label}`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setHistoryPicker({
+                                target: field,
+                                allowedTypes: ['image'],
+                                defaultType: 'image',
+                                multiple: false,
+                                maxSelect: 1,
+                                title: `从历史素材选择${label}`
+                              })
+                            }}
+                            className="flex size-6 items-center justify-center rounded-full bg-black/70 text-white hover:bg-blue-600 cursor-pointer"
+                          >
+                            <IconHistory className="size-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title={`清除${label}`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleClearFrame(field)
+                            }}
+                            className="flex size-6 items-center justify-center rounded-full bg-black/70 text-white hover:bg-rose-600 cursor-pointer"
+                          >
+                            <IconX className="size-3.5" />
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
-                          title={`清除${label}`}
+                          title={`从历史素材选择${label}`}
                           onClick={(e) => {
                             e.stopPropagation()
-                            handleClearFrame(field)
+                            setHistoryPicker({
+                              target: field,
+                              allowedTypes: ['image'],
+                              defaultType: 'image',
+                              multiple: false,
+                              maxSelect: 1,
+                              title: `从历史素材选择${label}`
+                            })
                           }}
-                          className="absolute right-1.5 top-1.5 flex size-6 items-center justify-center rounded-full bg-black/70 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100 cursor-pointer"
+                          className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-0.5 rounded-full bg-[var(--studio-surface)]/95 px-2 py-0.5 text-[10.5px] font-medium text-[var(--studio-accent)] shadow-xs transition hover:bg-blue-500/15 cursor-pointer"
                         >
-                          <IconX className="size-3.5" />
+                          <IconHistory className="size-3" />
+                          历史选
                         </button>
                       )}
                     </div>
@@ -817,6 +970,16 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
             allowVideoRef={!isVideoEditTab}
             showEmptyPlaceholder={activeWorkflowTab === 'ref'}
             onAddKind={(kind) => void handleAddLocalRef(kind)}
+            onPickHistory={(kind) =>
+              setHistoryPicker({
+                target: 'omni',
+                allowedTypes: isVideoEditTab ? ['image', 'audio'] : ['image', 'video', 'audio'],
+                defaultType: kind,
+                multiple: true,
+                maxSelect: 16,
+                title: '从历史素材选择本镜参考'
+              })
+            }
             onRemoveKind={(kind, assetId) => {
               const list =
                 kind === 'image'
@@ -1131,14 +1294,33 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                           <IconPin className="size-4 text-[var(--studio-accent)]" />
                           关键帧定锚 ({shot.remakePins.length})
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleAddRemakePin()}
-                          className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
-                        >
-                          <IconPlus className="size-3.5" />
-                          添加定锚图
-                        </button>
+                        <div className="flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setHistoryPicker({
+                                target: 'remakePin',
+                                allowedTypes: ['image'],
+                                defaultType: 'image',
+                                multiple: false,
+                                maxSelect: 1,
+                                title: '从历史素材选择定锚图'
+                              })
+                            }
+                            className="inline-flex items-center gap-1 font-medium text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
+                          >
+                            <IconHistory className="size-3.5" />
+                            历史选
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleAddRemakePin()}
+                            className="inline-flex items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline cursor-pointer"
+                          >
+                            <IconPlus className="size-3.5" />
+                            添加定锚图
+                          </button>
+                        </div>
                       </div>
                       {shot.remakePins.map((pin) => (
                         <div
@@ -1273,6 +1455,22 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
                         </button>
                       ) : (
                         <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setHistoryPicker({
+                                target: 'control',
+                                allowedTypes: ['image', 'video'],
+                                defaultType: 'all',
+                                multiple: false,
+                                maxSelect: 1,
+                                title: '从历史素材选择结构控制参考'
+                              })
+                            }
+                            className="text-xs font-medium text-muted-foreground hover:text-[var(--studio-accent)] cursor-pointer"
+                          >
+                            历史选
+                          </button>
                           <button
                             type="button"
                             onClick={async () => {
@@ -1677,6 +1875,19 @@ export const DirectorShotInspector: React.FC<Props> = ({ width, onOpenWorkshop }
           </div>
         )}
       </div>
+
+      {historyPicker && (
+        <HistoryAssetPickerModal
+          open={Boolean(historyPicker)}
+          onClose={() => setHistoryPicker(null)}
+          allowedTypes={historyPicker.allowedTypes}
+          defaultType={historyPicker.defaultType}
+          multiple={historyPicker.multiple}
+          maxSelect={historyPicker.maxSelect}
+          title={historyPicker.title}
+          onConfirm={handleHistoryPicked}
+        />
+      )}
     </aside>
   )
 }

@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   IconAt,
+  IconHistory,
   IconMusic,
   IconPhoto,
   IconPlayerPauseFilled,
   IconPlayerPlayFilled,
+  IconPlus,
   IconUpload,
   IconVideo,
   IconX,
@@ -47,6 +49,7 @@ export interface ShotReferenceSectionProps {
   emptyHint?: string
   uploading?: boolean
   onAddKind: (kind: SharedAssetKind) => void
+  onPickHistory?: (kind: SharedAssetKind) => void
   onRemoveKind: (kind: SharedAssetKind, assetId: string) => void
   onInsertMention: (tag: string) => void
   onClearAll?: () => void
@@ -56,7 +59,8 @@ export interface ShotReferenceSectionProps {
 
 /**
  * 共享「全能参考 / 视频重绘」参考素材区：
- * 图、视频、音频统一采用 3 列等比矩形卡片网格展示，支持预览/试听、右下角 @ 引用与右上角移除。
+ * 图、视频、音频统一采用 3 列等比矩形卡片网格展示，支持预览/试听、右下角 @ 引用与右上角移除；
+ * 上传素材后，网格末尾始终保留 1 个包含「图片 / 视频 / 音频」3 个子类型快捷入口的添加矩形框。
  */
 export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
   title = '参考素材',
@@ -69,6 +73,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
   emptyHint = '左侧剧组资产可直接 @ 引用',
   uploading = false,
   onAddKind,
+  onPickHistory,
   onRemoveKind,
   onInsertMention,
   onClearAll,
@@ -87,7 +92,6 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
     }
   }, [])
 
-  // 若正在试听的音频被删除，自动停止播放
   useEffect(() => {
     if (playingAudioId && !audios.some((a) => a.id === playingAudioId)) {
       audioPlayerRef.current?.pause()
@@ -139,6 +143,44 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
 
   const isEmpty = images.length === 0 && audios.length === 0 && videos.length === 0
 
+  const subTypes: Array<{
+    kind: SharedAssetKind
+    label: string
+    shortLabel: string
+    icon: React.ReactNode
+    accentClass: string
+    full: boolean
+  }> = [
+    {
+      kind: 'image',
+      label: '图片',
+      shortLabel: '+图',
+      icon: <IconPhoto className="size-3.5 shrink-0 text-emerald-500" />,
+      accentClass: 'hover:border-emerald-500/50 hover:bg-emerald-500/10',
+      full: usage.image.count >= usage.image.limit
+    },
+    ...(allowVideoRef
+      ? [
+          {
+            kind: 'video' as const,
+            label: '视频',
+            shortLabel: '+视',
+            icon: <IconVideo className="size-3.5 shrink-0 text-sky-500" />,
+            accentClass: 'hover:border-sky-500/50 hover:bg-sky-500/10',
+            full: usage.video.count >= usage.video.limit
+          }
+        ]
+      : []),
+    {
+      kind: 'audio',
+      label: '音频',
+      shortLabel: '+音',
+      icon: <IconMusic className="size-3.5 shrink-0 text-amber-500" />,
+      accentClass: 'hover:border-amber-500/50 hover:bg-amber-500/10',
+      full: usage.audio.count >= usage.audio.limit
+    }
+  ]
+
   return (
     <div
       className={cn('flex flex-col gap-2.5', className)}
@@ -152,9 +194,9 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
           : undefined
       }
     >
-      {/* 头部：标题 + 配额徽标 + +图/+音/+视 按钮 */}
+      {/* 头部：标题 + 配额徽标 + 历史选择 & 快捷添加按钮 */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="text-[13.5px] font-semibold text-foreground">{title}</span>
           <span
             className={cn(
@@ -193,37 +235,34 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface-2)] px-2.5 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
-            onClick={() => onAddKind('image')}
-          >
-            <IconPhoto className="size-3.5 text-emerald-500" />
-            +图
-          </button>
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface-2)] px-2.5 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
-            onClick={() => onAddKind('audio')}
-          >
-            <IconMusic className="size-3.5 text-amber-500" />
-            +音
-          </button>
-          {allowVideoRef && (
+        <div className="flex shrink-0 items-center gap-1">
+          {onPickHistory && (
             <button
               type="button"
-              className="inline-flex items-center gap-1 rounded-full bg-[var(--studio-surface-2)] px-2.5 py-1 text-xs font-medium text-foreground hover:bg-[var(--studio-surface-3)] cursor-pointer"
-              onClick={() => onAddKind('video')}
+              title="从历史上传或生成记录中选择"
+              onClick={() => onPickHistory('image')}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-[var(--studio-accent)] transition hover:bg-blue-500/20"
             >
-              <IconVideo className="size-3.5 text-sky-500" />
-              +视
+              <IconHistory className="size-3.5" />
+              历史
             </button>
           )}
+          {subTypes.map((st) => (
+            <button
+              key={st.kind}
+              type="button"
+              disabled={st.full}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--studio-surface-2)] px-2 py-1 text-xs font-medium text-foreground transition hover:bg-[var(--studio-surface-3)] disabled:cursor-not-allowed disabled:opacity-45"
+              onClick={() => onAddKind(st.kind)}
+            >
+              {st.icon}
+              {st.shortLabel}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* 统一 3 列矩形参考卡片网格（图片 / 视频 / 音频保持完全一致的矩形框与交互） */}
+      {/* 统一 3 列矩形参考卡片网格（图片 / 视频 / 音频 + 末尾常驻 3 子类添加矩形框） */}
       {!isEmpty && (
         <div className="grid grid-cols-3 gap-2">
           {/* 参考图片矩形卡片 */}
@@ -252,7 +291,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
               </span>
               <button
                 type="button"
-                className="absolute bottom-1.5 right-1.5 flex size-5.5 items-center justify-center rounded-full bg-emerald-600/90 text-white opacity-0 shadow-xs transition group-hover:opacity-100 hover:bg-emerald-500 cursor-pointer"
+                className="absolute bottom-1.5 right-1.5 flex size-5.5 cursor-pointer items-center justify-center rounded-full bg-emerald-600/90 text-white opacity-0 shadow-xs transition hover:bg-emerald-500 group-hover:opacity-100"
                 title="插入到提示词"
                 onClick={(e) => {
                   e.stopPropagation()
@@ -263,7 +302,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
               </button>
               <button
                 type="button"
-                className="absolute right-1.5 top-1.5 flex size-5.5 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
+                className="absolute right-1.5 top-1.5 flex size-5.5 cursor-pointer items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100"
                 title="移除参考图"
                 onClick={(e) => {
                   e.stopPropagation()
@@ -275,7 +314,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
             </div>
           ))}
 
-          {/* 参考视频矩形卡片（与图片完全一致的方形预览框） */}
+          {/* 参考视频矩形卡片 */}
           {videos.map((vid, vIdx) => (
             <div
               key={vid.id}
@@ -321,12 +360,12 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
                   <IconPlayerPlayFilled className="size-3.5 translate-x-[0.5px]" />
                 </span>
               </span>
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-1.5 pb-1 pt-3 text-[10px] font-medium text-white/90 truncate">
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 via-black/35 to-transparent px-1.5 pb-1 pt-3 text-[10px] font-medium text-white/90">
                 {vid.alias}
               </div>
               <button
                 type="button"
-                className="absolute bottom-1.5 right-1.5 flex size-5.5 items-center justify-center rounded-full bg-sky-600/95 text-white opacity-0 shadow-xs transition group-hover:opacity-100 hover:bg-sky-500 cursor-pointer"
+                className="absolute bottom-1.5 right-1.5 flex size-5.5 cursor-pointer items-center justify-center rounded-full bg-sky-600/95 text-white opacity-0 shadow-xs transition hover:bg-sky-500 group-hover:opacity-100"
                 title="插入到提示词"
                 onClick={(e) => {
                   e.stopPropagation()
@@ -337,7 +376,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
               </button>
               <button
                 type="button"
-                className="absolute right-1.5 top-1.5 flex size-5.5 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
+                className="absolute right-1.5 top-1.5 flex size-5.5 cursor-pointer items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100"
                 title="移除参考视频"
                 onClick={(e) => {
                   e.stopPropagation()
@@ -349,7 +388,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
             </div>
           ))}
 
-          {/* 参考音频矩形卡片（与图片完全一致的方形卡片，支持点击试听） */}
+          {/* 参考音频矩形卡片 */}
           {audios.map((aud) => {
             const playing = playingAudioId === aud.id
             return (
@@ -372,7 +411,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
                     'flex size-8 items-center justify-center rounded-full transition',
                     playing
                       ? 'bg-amber-500 text-white shadow-sm'
-                      : 'bg-amber-500/18 text-amber-600 dark:text-amber-300 group-hover:bg-amber-500 group-hover:text-white'
+                      : 'bg-amber-500/18 text-amber-600 group-hover:bg-amber-500 group-hover:text-white dark:text-amber-300'
                   )}
                 >
                   {playing ? (
@@ -381,12 +420,12 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
                     <IconMusic className="size-4" />
                   )}
                 </span>
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 px-1.5 pb-1.5 text-center text-[10px] font-medium text-foreground/85 truncate">
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 truncate px-1.5 pb-1.5 text-center text-[10px] font-medium text-foreground/85">
                   {aud.alias}
                 </div>
                 <button
                   type="button"
-                  className="absolute bottom-1.5 right-1.5 flex size-5.5 items-center justify-center rounded-full bg-amber-600/95 text-white opacity-0 shadow-xs transition group-hover:opacity-100 hover:bg-amber-500 cursor-pointer"
+                  className="absolute bottom-1.5 right-1.5 flex size-5.5 cursor-pointer items-center justify-center rounded-full bg-amber-600/95 text-white opacity-0 shadow-xs transition hover:bg-amber-500 group-hover:opacity-100"
                   title="插入到提示词"
                   onClick={(e) => {
                     e.stopPropagation()
@@ -397,7 +436,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
                 </button>
                 <button
                   type="button"
-                  className="absolute right-1.5 top-1.5 flex size-5.5 items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
+                  className="absolute right-1.5 top-1.5 flex size-5.5 cursor-pointer items-center justify-center rounded-full bg-black/75 text-white opacity-0 transition hover:bg-rose-600 group-hover:opacity-100"
                   title="移除参考音频"
                   onClick={(e) => {
                     e.stopPropagation()
@@ -409,22 +448,91 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
               </div>
             )
           })}
+
+          {/* 末尾常驻添加矩形框：始终保留，内含 3 个子类型（图片 / 视频 / 音频）快捷上传与历史入口 */}
+          <div className="flex aspect-square flex-col justify-between gap-1 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/40 p-1.5 transition hover:border-[var(--studio-accent)]/70">
+            {subTypes.map((st) => (
+              <div
+                key={st.kind}
+                className={cn(
+                  'flex flex-1 items-center gap-0.5 overflow-hidden rounded-lg border border-transparent bg-[var(--studio-surface)]/85 transition',
+                  !st.full && st.accentClass,
+                  st.full && 'opacity-45'
+                )}
+              >
+                <button
+                  type="button"
+                  disabled={st.full || uploading}
+                  title={st.full ? `${st.label}已达上限` : `上传参考${st.label}`}
+                  onClick={() => onAddKind(st.kind)}
+                  className="flex h-full min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 px-1.5 text-[11px] font-medium text-foreground disabled:cursor-not-allowed"
+                >
+                  {st.icon}
+                  <span className="truncate">{st.label}</span>
+                </button>
+                {onPickHistory && !st.full && (
+                  <button
+                    type="button"
+                    title={`从历史中选择${st.label}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onPickHistory(st.kind)
+                    }}
+                    className="flex h-full w-6 shrink-0 cursor-pointer items-center justify-center border-l border-[var(--studio-border)]/70 text-muted-foreground transition hover:bg-blue-500/12 hover:text-[var(--studio-accent)]"
+                  >
+                    <IconHistory className="size-3" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
-      {/* 居中虚线上传占位卡片 */}
+      {/* 居中虚线上传占位卡片（空状态同样清晰展示 3 个子类型 + 历史选择） */}
       {showEmptyPlaceholder && isEmpty && (
-        <button
-          type="button"
-          className="flex w-full flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/50 px-3 py-4 text-center transition hover:border-[var(--studio-accent)] cursor-pointer"
-          onClick={() => onAddKind('image')}
-        >
-          <IconUpload className="size-4.5 text-muted-foreground" />
-          <span className="text-[13px] font-medium text-foreground">
-            {uploading ? '上传中…' : '上传参考图 / 音 / 视频'}
-          </span>
-          <span className="text-xs text-muted-foreground">{emptyHint}</span>
-        </button>
+        <div className="flex w-full flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 px-3 py-4 text-center transition hover:border-[var(--studio-accent)]/70">
+          <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+            <IconUpload className="size-4 text-[var(--studio-accent)]" />
+            <span>{uploading ? '上传中…' : '添加参考素材'}</span>
+          </div>
+          <div
+            className={cn(
+              'grid w-full gap-1.5',
+              subTypes.length === 3 ? 'grid-cols-3' : 'grid-cols-2'
+            )}
+          >
+            {subTypes.map((st) => (
+              <button
+                key={st.kind}
+                type="button"
+                disabled={uploading}
+                onClick={() => onAddKind(st.kind)}
+                className={cn(
+                  'inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] py-1.5 text-xs font-medium text-foreground transition',
+                  st.accentClass
+                )}
+              >
+                <IconPlus className="size-3 opacity-60" />
+                {st.icon}
+                <span>{st.label}</span>
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground">
+            <span>{emptyHint}</span>
+            {onPickHistory && (
+              <button
+                type="button"
+                onClick={() => onPickHistory('image')}
+                className="inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--studio-accent)] hover:underline"
+              >
+                <IconHistory className="size-3.5" />
+                从历史上传中选择
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {!isEmpty && onClearAll && (
@@ -433,7 +541,7 @@ export const ShotReferenceSection: React.FC<ShotReferenceSectionProps> = ({
           <button
             type="button"
             onClick={onClearAll}
-            className="text-muted-foreground hover:text-rose-500 cursor-pointer"
+            className="cursor-pointer text-muted-foreground hover:text-rose-500"
           >
             清空全部
           </button>
