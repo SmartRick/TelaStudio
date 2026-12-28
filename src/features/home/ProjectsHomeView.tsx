@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
-  ArrowUpRight,
   ChevronLeft,
   ChevronRight,
   Clapperboard,
@@ -22,7 +21,6 @@ import {
   Upload,
   X
 } from 'lucide-react'
-import { BRAND_CONFIG } from '@/shared/constants/brand'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -606,34 +604,6 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
               </div>
             </div>
           )}
-        </section>
-
-        {/* 底部生态推荐：像素图图官网 */}
-        <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)]/90 px-5 py-4">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs">
-              <Sparkles className="size-5" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[14.5px] font-semibold text-foreground">
-                  {BRAND_CONFIG.pixlab.name}
-                </span>
-                <Badge variant="accent">官方生态推荐</Badge>
-              </div>
-              <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                免费一站式 ComfyUI 多环境、模型去重与工作流管理桌面端，可与 TELA Studio 零复制共用模型目录
-              </p>
-            </div>
-          </div>
-          <Button
-            variant="secondary"
-            size="pill"
-            onClick={() => void telaApi.openExternalUrl(BRAND_CONFIG.pixlab.websiteUrl)}
-          >
-            访问官网 ({BRAND_CONFIG.pixlab.websiteDisplay})
-            <ArrowUpRight className="size-4" />
-          </Button>
         </section>
       </div>
 
