@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::net::TcpListener;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::distributions::Alphanumeric;
 use rand::Rng;
@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use crate::error::{AppError, AppResult};
 use crate::paths::{AppConfig, AppPaths};
 use crate::process::hide_window_tokio;
+use crate::tela::controller::RenderController;
 use crate::tela::doctor::scan_model_inventory;
 use crate::tela::job_object::WinJobObject;
 
@@ -30,13 +31,86 @@ pub struct EngineStatus {
     pub port: u16,
     pub vram_loaded: bool,
     pub vram_free_mb: u64,
+    #[serde(default)]
+    pub vram_used_mb: u64,
     pub vram_total_mb: u64,
+    #[serde(default)]
+    pub gpu_util_pct: Option<u32>,
+    #[serde(default)]
+    pub gpu_busy: bool,
+    #[serde(default)]
+    pub current_task: Option<String>,
     pub gpu_name: String,
     pub active_jobs: u32,
     pub queued_jobs: u32,
     pub default_model: String,
     pub last_error: Option<String>,
     pub recent_logs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LiveGpuMetrics {
+    pub total_mb: u64,
+    pub used_mb: u64,
+    pub free_mb: u64,
+    pub util_pct: Option<u32>,
+    pub name: String,
+}
+
+pub(crate) fn parse_nvidia_smi_csv_line(line: &str) -> Option<LiveGpuMetrics> {
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let total_mb = parts[0].parse::<u64>().ok()?;
+    let used_mb = parts[1].parse::<u64>().ok()?;
+    let free_mb = parts[2].parse::<u64>().ok().unwrap_or_else(|| total_mb.saturating_sub(used_mb));
+    let util_pct = parts.get(3).and_then(|s| s.parse::<u32>().ok()).map(|v| v.min(100));
+    let name = parts.get(4).copied().unwrap_or("").to_string();
+    if total_mb == 0 {
+        return None;
+    }
+    Some(LiveGpuMetrics {
+        total_mb,
+        used_mb,
+        free_mb,
+        util_pct,
+        name,
+    })
+}
+
+async fn query_nvidia_smi_metrics() -> Option<LiveGpuMetrics> {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=memory.total,memory.used,memory.free,utilization.gpu,name",
+        "--format=csv,noheader,nounits",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    hide_window_tokio(&mut cmd);
+
+    let out = tokio::time::timeout(Duration::from_millis(1500), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let idx = std::env::var("CUDA_VISIBLE_DEVICES")
+        .ok()
+        .and_then(|v| v.split(',').next().and_then(|first| first.trim().parse::<usize>().ok()))
+        .filter(|&i| i < lines.len())
+        .unwrap_or(0);
+    parse_nvidia_smi_csv_line(lines[idx])
 }
 
 struct RunningServer {
@@ -54,6 +128,7 @@ pub struct TelaSupervisor {
     inner: Mutex<Option<RunningServer>>,
     logs: Arc<Mutex<VecDeque<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
+    gpu_cache: Mutex<Option<(Instant, LiveGpuMetrics)>>,
 }
 
 impl TelaSupervisor {
@@ -70,7 +145,22 @@ impl TelaSupervisor {
             inner: Mutex::new(None),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(120))),
             last_error: Arc::new(Mutex::new(None)),
+            gpu_cache: Mutex::new(None),
         }
+    }
+
+    async fn live_gpu_metrics(&self) -> Option<LiveGpuMetrics> {
+        {
+            let guard = self.gpu_cache.lock().await;
+            if let Some((ts, ref cached)) = *guard {
+                if ts.elapsed() < Duration::from_millis(1200) {
+                    return Some(cached.clone());
+                }
+            }
+        }
+        let fresh = query_nvidia_smi_metrics().await?;
+        *self.gpu_cache.lock().await = Some((Instant::now(), fresh.clone()));
+        Some(fresh)
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -305,15 +395,34 @@ impl TelaSupervisor {
 
         let recent_logs = self.logs.lock().await.iter().cloned().collect::<Vec<_>>();
         let last_error = self.last_error.lock().await.clone();
+        let live_gpu = self.live_gpu_metrics().await;
+
+        let apply_live_gpu = |st: &mut EngineStatus| {
+            if let Some(ref m) = live_gpu {
+                st.vram_total_mb = m.total_mb;
+                st.vram_used_mb = m.used_mb;
+                st.vram_free_mb = m.free_mb;
+                st.gpu_util_pct = m.util_pct;
+                if st.gpu_name.is_empty() && !m.name.is_empty() {
+                    st.gpu_name = m.name.clone();
+                }
+            } else if st.vram_total_mb > 0 {
+                st.vram_used_mb = st.vram_total_mb.saturating_sub(st.vram_free_mb);
+            }
+        };
 
         if !running {
-            return EngineStatus {
+            let mut st = EngineStatus {
                 running: false,
                 ready: false,
                 port: 0,
                 vram_loaded: false,
                 vram_free_mb: 0,
+                vram_used_mb: 0,
                 vram_total_mb: 0,
+                gpu_util_pct: None,
+                gpu_busy: false,
+                current_task: None,
                 gpu_name: String::new(),
                 active_jobs: 0,
                 queued_jobs: 0,
@@ -321,6 +430,8 @@ impl TelaSupervisor {
                 last_error,
                 recent_logs,
             };
+            apply_live_gpu(&mut st);
+            return st;
         }
 
         let url = format!("http://127.0.0.1:{port}/health");
@@ -361,13 +472,17 @@ impl TelaSupervisor {
                     .map(str::to_string)
                     .unwrap_or(tracked_model);
 
-                return EngineStatus {
+                let mut st = EngineStatus {
                     running: true,
                     ready,
                     port,
                     vram_loaded,
                     vram_free_mb,
+                    vram_used_mb: vram_total_mb.saturating_sub(vram_free_mb),
                     vram_total_mb,
+                    gpu_util_pct: None,
+                    gpu_busy: active_jobs > 0,
+                    current_task: None,
                     gpu_name,
                     active_jobs,
                     queued_jobs,
@@ -375,23 +490,44 @@ impl TelaSupervisor {
                     last_error,
                     recent_logs,
                 };
+                apply_live_gpu(&mut st);
+                return st;
             }
         }
 
-        EngineStatus {
+        let mut st = EngineStatus {
             running: true,
             ready: false,
             port,
             vram_loaded: false,
             vram_free_mb: 0,
+            vram_used_mb: 0,
             vram_total_mb: 0,
+            gpu_util_pct: None,
+            gpu_busy: false,
+            current_task: None,
             gpu_name: String::new(),
             active_jobs: 0,
             queued_jobs: 0,
             default_model: tracked_model,
             last_error,
             recent_logs,
+        };
+        apply_live_gpu(&mut st);
+        st
+    }
+
+    /// 合并常驻 `tela serve` 状态、实时硬件显存与 `RenderController`（含 CLI 渲染/生图/超分/MCP 任务）执行态。
+    pub async fn status_with_controller(&self, ctrl: &RenderController) -> EngineStatus {
+        let mut st = self.status().await;
+        let ctrl_busy = ctrl.is_busy();
+        let ctrl_task = ctrl.current_label().await;
+        st.gpu_busy = ctrl_busy || st.active_jobs > 0;
+        if ctrl_busy && st.active_jobs == 0 {
+            st.active_jobs = 1;
         }
+        st.current_task = ctrl_task;
+        st
     }
 
     pub async fn free_vram(&self) -> AppResult<serde_json::Value> {
@@ -428,4 +564,34 @@ fn pick_free_port() -> AppResult<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| AppError::msg(format!("无法分配本地引擎端口: {e}")))?;
     Ok(listener.local_addr()?.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_nvidia_smi_csv_line() {
+        let idle = parse_nvidia_smi_csv_line("24564, 396, 23715, 0, NVIDIA GeForce RTX 4090")
+            .expect("idle line should parse");
+        assert_eq!(idle.total_mb, 24564);
+        assert_eq!(idle.used_mb, 396);
+        assert_eq!(idle.free_mb, 23715);
+        assert_eq!(idle.util_pct, Some(0));
+        assert_eq!(idle.name, "NVIDIA GeForce RTX 4090");
+
+        let busy = parse_nvidia_smi_csv_line("24564, 21840, 2240, 99, NVIDIA GeForce RTX 4090")
+            .expect("busy line should parse");
+        assert_eq!(busy.used_mb, 21840);
+        assert_eq!(busy.util_pct, Some(99));
+
+        let na = parse_nvidia_smi_csv_line("16384, 8192, 8192, [N/A], NVIDIA RTX 4080")
+            .expect("N/A util should still parse");
+        assert_eq!(na.total_mb, 16384);
+        assert_eq!(na.used_mb, 8192);
+        assert_eq!(na.util_pct, None);
+
+        assert!(parse_nvidia_smi_csv_line("0, 0, 0, 0, BadGPU").is_none());
+        assert!(parse_nvidia_smi_csv_line("invalid").is_none());
+    }
 }

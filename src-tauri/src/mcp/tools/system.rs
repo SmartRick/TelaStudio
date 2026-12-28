@@ -17,19 +17,28 @@ use crate::tela::doctor;
 pub(super) async fn tool_get_system_status(ctx: &McpContext) -> AppResult<McpToolOutput> {
     let cfg = ctx.config.read().await.clone();
     let doc = doctor::run_doctor(&ctx.paths, &cfg).await?;
-    let engine = ctx.supervisor.status().await;
+    let engine = ctx.supervisor.status_with_controller(&ctx.render_ctrl).await;
     let projects = store::list_projects(&ctx.paths).unwrap_or_default();
     let quick_count = quick_lab::list_history(&ctx.paths).map(|v| v.len()).unwrap_or(0);
+    let live_total_mb = if engine.vram_total_mb > 0 { engine.vram_total_mb } else { doc.vram_total_mb };
+    let live_free_mb = if engine.vram_total_mb > 0 { engine.vram_free_mb } else { doc.vram_free_mb };
+    let live_used_mb = if engine.vram_total_mb > 0 {
+        engine.vram_used_mb
+    } else {
+        doc.vram_total_mb.saturating_sub(doc.vram_free_mb)
+    };
 
     Ok(McpToolOutput::json(json!({
         "portable": ctx.paths.portable,
         "telaVersion": doc.tela_version,
         "ready": doc.ok,
         "gpu": {
-            "name": doc.gpu_name,
+            "name": if !doc.gpu_name.is_empty() { doc.gpu_name.clone() } else { engine.gpu_name.clone() },
             "supported": doc.gpu_supported,
-            "vramTotalMb": doc.vram_total_mb,
-            "vramFreeMb": if engine.running && engine.vram_total_mb > 0 { engine.vram_free_mb } else { doc.vram_free_mb },
+            "vramTotalMb": live_total_mb,
+            "vramUsedMb": live_used_mb,
+            "vramFreeMb": live_free_mb,
+            "utilizationPct": engine.gpu_util_pct,
         },
         "host": {
             "ramTotalMb": doc.ram_total_mb,
@@ -41,8 +50,8 @@ pub(super) async fn tool_get_system_status(ctx: &McpContext) -> AppResult<McpToo
             "vramLoaded": engine.vram_loaded,
             "activeJobs": engine.active_jobs,
             "queuedJobs": engine.queued_jobs,
-            "gpuBusy": ctx.render_ctrl.is_busy(),
-            "currentTask": ctx.render_ctrl.current_label().await,
+            "gpuBusy": engine.gpu_busy,
+            "currentTask": engine.current_task,
             "runningAsyncTasks": ctx.tasks.running_count().await,
             "defaultModel": engine.default_model,
             "lastError": engine.last_error,

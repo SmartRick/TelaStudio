@@ -147,7 +147,7 @@ pub(crate) async fn cleanup_temp_caches_impl(
 pub async fn get_bootstrap_info(state: &AppState) -> AppResult<BootstrapInfo> {
     let cfg = state.config.read().await.clone();
     let doc = doctor::run_doctor_cached(&state.paths, &cfg).await?;
-    let engine = state.supervisor.status().await;
+    let engine = state.supervisor.status_with_controller(&state.render_ctrl).await;
     Ok(BootstrapInfo {
         paths: state.paths.info(&cfg),
         config: cfg,
@@ -202,27 +202,27 @@ pub async fn mcp_regenerate_token(state: &AppState) -> AppResult<McpStatus> {
 pub async fn engine_start(state: &AppState) -> AppResult<EngineStatus> {
     let cfg = state.config.read().await.clone();
     state.supervisor.ensure_started(&cfg).await?;
-    Ok(state.supervisor.status().await)
+    Ok(state.supervisor.status_with_controller(&state.render_ctrl).await)
 }
 
 pub async fn engine_restart(state: &AppState) -> AppResult<EngineStatus> {
     let cfg = state.config.read().await.clone();
     state.supervisor.restart(&cfg).await?;
-    Ok(state.supervisor.status().await)
+    Ok(state.supervisor.status_with_controller(&state.render_ctrl).await)
 }
 
 pub async fn engine_stop(state: &AppState) -> AppResult<EngineStatus> {
     state.supervisor.stop().await;
-    Ok(state.supervisor.status().await)
+    Ok(state.supervisor.status_with_controller(&state.render_ctrl).await)
 }
 
 pub async fn engine_status(state: &AppState) -> AppResult<EngineStatus> {
-    Ok(state.supervisor.status().await)
+    Ok(state.supervisor.status_with_controller(&state.render_ctrl).await)
 }
 
 pub async fn engine_free_vram(state: &AppState) -> AppResult<EngineStatus> {
     let _ = state.supervisor.free_vram().await?;
-    Ok(state.supervisor.status().await)
+    Ok(state.supervisor.status_with_controller(&state.render_ctrl).await)
 }
 
 

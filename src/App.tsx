@@ -22,6 +22,13 @@ export const App: React.FC = () => {
   const bootstrap = useStudioStore((s) => s.bootstrap)
   const syncFromUrl = useStudioStore((s) => s.syncFromUrl)
   const refreshEngineStatus = useStudioStore((s) => s.refreshEngineStatus)
+  const gpuBusy = useStudioStore(
+    (s) =>
+      Boolean(s.engine?.gpuBusy || (s.engine?.activeJobs ?? 0) > 0) ||
+      Object.values(s.liveJobs).some(
+        (j) => j.status === 'queued' || j.status === 'in_progress' || j.status === 'saving'
+      )
+  )
 
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [authChecked, setAuthChecked] = useState(isTauriRuntime())
@@ -74,11 +81,21 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (authLocked || !authChecked) return
-    const timer = setInterval(() => {
+    const pollMs = gpuBusy ? 2500 : 5000
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
       void refreshEngineStatus()
-    }, 6000)
-    return () => clearInterval(timer)
-  }, [authLocked, authChecked, refreshEngineStatus])
+    }
+    const timer = setInterval(tick, pollMs)
+    const onVis = () => {
+      if (!document.hidden) void refreshEngineStatus()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [authLocked, authChecked, gpuBusy, refreshEngineStatus])
 
   // 禁用默认右键菜单（保留 Radix 自定义 ContextMenu 与原生可编辑输入框右键菜单）
   useEffect(() => {

@@ -25,6 +25,7 @@ import { ModelCenterView } from '@/features/models/ModelCenterView'
 import { SettingsView } from '@/features/settings/SettingsView'
 import { AboutView } from '@/features/about/AboutView'
 import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+import { resolveGpuDisplayState } from '@/shared/lib/gpuStatus'
 import { useStudioStore, type HomeSection } from '@/stores/useStudioStore'
 import type { ThemeMode } from '@/hooks/useTheme'
 import { cn } from '@/lib/utils'
@@ -51,6 +52,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
   const historyCount = useStudioStore((s) => s.historyCount)
   const doctor = useStudioStore((s) => s.doctor)
   const engine = useStudioStore((s) => s.engine)
+  const liveJobs = useStudioStore((s) => s.liveJobs)
   const paths = useStudioStore((s) => s.paths)
   const importProjectPackAndOpen = useStudioStore((s) => s.importProjectPackAndOpen)
   const pushToast = useStudioStore((s) => s.pushToast)
@@ -76,10 +78,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
     setCreateOpen(true)
   }
 
-  const totalMb = engine?.vramTotalMb || doctor?.vramTotalMb || 0
-  const freeMb = engine?.vramFreeMb || doctor?.vramFreeMb || 0
-  const usedMb = Math.max(0, totalMb - freeMb)
-  const usedPct = totalMb > 0 ? Math.round((usedMb / totalMb) * 100) : 0
+  const gpu = resolveGpuDisplayState(engine, doctor, liveJobs)
 
   const navItems: Array<{
     key: HomeSection
@@ -214,27 +213,35 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-2 min-w-0 text-[13px] font-semibold text-foreground">
                 <IconCpu className="size-4.5 shrink-0 text-[var(--studio-accent)]" />
-                <span className="truncate">{doctor?.gpuName || (isDesktop ? '本机显卡' : '云端 GPU')}</span>
+                <span className="truncate">
+                  {doctor?.gpuName || engine?.gpuName || (isDesktop ? '本机显卡' : '云端 GPU')}
+                </span>
               </span>
-              <Badge
-                variant={
-                  engine?.running
-                    ? 'success'
-                    : doctor?.inventory.videoReady
-                      ? 'warning'
-                      : 'destructive'
-                }
-              >
-                {engine?.running ? '就绪' : doctor?.inventory.videoReady ? '待机' : '缺模型'}
+              <Badge variant={gpu.badgeVariant} className="shrink-0">
+                {gpu.isBusy && (
+                  <span className="mr-1 inline-block size-1.5 rounded-full bg-current animate-pulse" />
+                )}
+                {gpu.shortLabel}
               </Badge>
             </div>
 
-            {totalMb > 0 && (
+            {gpu.isBusy && gpu.currentTask && (
+              <div
+                title={gpu.currentTask}
+                className="truncate text-[11.5px] font-medium text-[var(--studio-accent)]"
+              >
+                {gpu.currentTask}
+              </div>
+            )}
+
+            {gpu.totalMb > 0 && (
               <div className="flex flex-col gap-1.5">
-                <Progress value={usedPct} />
+                <Progress value={gpu.usedPct} />
                 <div className="flex items-center justify-between font-mono text-xs tabular-nums text-muted-foreground">
-                  <span>显存 {(usedMb / 1024).toFixed(1)}G</span>
-                  <span>总计 {(totalMb / 1024).toFixed(0)}G</span>
+                  <span>
+                    显存 {gpu.usedGb}G{gpu.gpuUtilPct != null ? ` · ${gpu.gpuUtilPct}%` : ''}
+                  </span>
+                  <span>总计 {gpu.totalGb}G</span>
                 </div>
               </div>
             )}

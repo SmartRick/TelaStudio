@@ -196,7 +196,11 @@ export interface EngineStatus {
   port: number
   vramLoaded: boolean
   vramFreeMb: number
+  vramUsedMb?: number
   vramTotalMb: number
+  gpuUtilPct?: number | null
+  gpuBusy?: boolean
+  currentTask?: string | null
   gpuName: string
   activeJobs: number
   queuedJobs: number
