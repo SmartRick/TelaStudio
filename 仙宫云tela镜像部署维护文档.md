@@ -3,7 +3,8 @@
 > 文档版本：v2.3（全套 33/33 高配模型 100% 适配 + TaoMate-RefVSR / 静图超清 / Ideogram 多图 / 41 项 MCP 异步架构 + 30 秒滑窗长镜）  
 > 部署日期：2026-12-27（更新于 2026-12-28）  
 > 适用项目：`TELA Studio`（`G:\project\project\web\tela-studio` / `L:\pack\TelaStudio-Portable`）  
-> 目标平台：仙宫云（Xiangongyun / XGC）Linux GPU 容器镜像（对外提供 WebUI + 同端口 MCP 访问入口）
+> 目标平台：仙宫云（Xiangongyun / XGC）Linux GPU 容器镜像（对外提供 WebUI + 同端口 MCP 访问入口）  
+> 已上架镜像链接：[像素图图 x Rick - TELA Studio（仙宫云）](https://www.xiangongyun.com/image/detail/af439645-b38a-4f51-bd51-5c627a263bb3)
 
 ---
 

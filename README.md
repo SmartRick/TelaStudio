@@ -17,10 +17,11 @@
   </p>
 
   <p>
+    <a href="https://github.com/SmartRick/TelaStudio/releases/latest"><strong>Windows 便携版下载</strong></a> ·
+    <a href="https://www.xiangongyun.com/image/detail/af439645-b38a-4f51-bd51-5c627a263bb3"><strong>仙宫云满血镜像（开机即用）</strong></a> ·
     <a href="#界面一览">界面一览</a> ·
     <a href="#核心能力">核心能力</a> ·
     <a href="#支持模型与加速能力">支持模型</a> ·
-    <a href="#系统架构">系统架构</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#mcp-自动化接入">MCP 接入</a>
   </p>
@@ -158,6 +159,11 @@ tela-studio/
 
 - **运行时**：NVIDIA GPU（推荐 16 GB+ 显存，24 GB+ 畅享全模型），无需安装 Python / Conda
 - **开发编译**：Node.js 20+、`pnpm` 9+、Rust 1.80+
+
+### 0. 开箱即用（推荐）
+
+- **云端一键部署（免配置 · 含全部 33 个满血高配模型 215.8 GB）**：直接启动 [像素图图 x Rick - TELA Studio 仙宫云镜像](https://www.xiangongyun.com/image/detail/af439645-b38a-4f51-bd51-5c627a263bb3)，开机即可在浏览器使用完整 WebUI、多镜头导演台与 `/mcp` 远程接口。
+- **Windows 本地绿色便携版**：前往 [GitHub Releases](https://github.com/SmartRick/TelaStudio/releases/latest) 下载 `TelaStudio-v0.1.0-win64-portable.7z`，解压至非 C 盘英文目录双击 `TelaStudio.exe` 即可运行。
 
 ### 1. 本地桌面端开发（Windows / Tauri 2）
 
