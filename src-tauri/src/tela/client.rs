@@ -1,11 +1,11 @@
 //! 导演台推理客户端统一门面（视频分镜渲染、Take 超清，及底层执行/工作坊/角色卡重导出）
 //!
 //! 职责拆分：
-//! - controller: GPU 并发锁与进度推送器
-//! - cli: 	ela render CLI 桥接、显存降档重试与错误翻译
-//! - ideo_exec: 统一视频 HTTP/轮询/预览/CLI 回退执行状态机
-//! - image_exec: 统一图像推理与二次采样细化引擎
-//! - workshop: 导演台工作坊生图/修图/二次采样
+//! - `controller`: GPU 并发锁与进度推送器
+//! - `cli`: `tela render` CLI 桥接、显存降档重试与错误翻译
+//! - `video_exec`: 统一视频 HTTP/轮询/预览/CLI 回退执行状态机
+//! - `image_exec`: 统一图像推理与二次采样细化引擎
+//! - `workshop`: 导演台工作坊生图/修图/二次采样
 //! - `refmod`: RefMod 角色固定卡制作与删除
 
 use std::path::PathBuf;
@@ -36,7 +36,8 @@ pub use crate::tela::controller::{
     JobProgressEvent, ProgressReporter, RenderController, RenderRunGuard,
 };
 pub use crate::tela::refmod::{
-    create_refmod, delete_refmod, list_refmod_infos, set_refmod_thumb, RefModInfo,
+    create_refmod, create_refmod_with_supervisor, delete_refmod, list_refmod_infos,
+    set_refmod_thumb, RefModInfo,
 };
 pub use crate::tela::workshop::{
     generate_workshop_image, generate_workshop_image_with_source, WorkshopImageRequest,
@@ -128,7 +129,7 @@ pub async fn render_director_shot_with_source(
         };
 
     let inv = scan_model_inventory(paths, cfg);
-    let compiled = compile_shot_video_request(
+    let compiled = match compile_shot_video_request(
         paths,
         &project,
         shot_idx,
@@ -136,7 +137,15 @@ pub async fn render_director_shot_with_source(
         &cfg.quant_profile,
         prev_take_abs.as_deref().and_then(|p| p.to_str()),
         source_video_abs.as_deref().and_then(|p| p.to_str()),
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(tmp) = temp_slice_path {
+                let _ = tokio::fs::remove_file(tmp).await;
+            }
+            return Err(err);
+        }
+    };
 
     // 计算当前渲染的「对比前原片」元数据（仅蒙版重绘 / 视频重绘 / 人物替换 / ControlNet 记录；纯文生/图生不设置）
     let mut compare_source_rel: Option<String> = None;
@@ -231,13 +240,16 @@ pub async fn render_director_shot_with_source(
         } else {
             None
         },
-        upscaler: if project.pipeline.preset == "master_vsr" {
-            Some("relayvsr".into())
-        } else if project.pipeline.upscaler != "none" {
-            Some(project.pipeline.upscaler.clone())
-        } else {
-            None
-        },
+        upscaler: compiled
+            .body
+            .get("options")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .find_map(|opt| opt.strip_prefix("upscaler="))
+                    .map(str::to_string)
+            }),
     };
 
     let _gpu_guard = controller

@@ -12,15 +12,16 @@ mod files;
 mod runtime;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::Router;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::commands::AppState;
@@ -52,8 +53,11 @@ struct WebServerState {
     uploads_dir: PathBuf,
     sessions_file: PathBuf,
     web_password: Option<String>,
+    public_url_is_https: bool,
     /// 持久化会话表：key = sha256(session_token), value = 过期 epoch 秒
     sessions: RwLock<HashMap<String, u64>>,
+    /// 登录暴力破解限流窗口：key = 客户端 IP/标识, value = 最近失败时间戳列表
+    login_failures: Mutex<HashMap<String, Vec<Instant>>>,
     tasks: RwLock<HashMap<String, WebTaskRecord>>,
     live_jobs: RwLock<HashMap<String, serde_json::Value>>,
     downloads: RwLock<HashMap<String, serde_json::Value>>,
@@ -91,6 +95,11 @@ pub async fn run_server() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let public_url_is_https = public_url
+        .as_deref()
+        .map(|u| u.to_ascii_lowercase().starts_with("https://"))
+        .unwrap_or(false);
 
     let mcp_ctx = McpContext {
         app: Some(events.clone()),
@@ -132,7 +141,9 @@ pub async fn run_server() {
         uploads_dir,
         sessions_file,
         web_password: web_password.clone(),
+        public_url_is_https,
         sessions: RwLock::new(persisted_sessions),
+        login_failures: Mutex::new(HashMap::new()),
         tasks: RwLock::new(HashMap::new()),
         live_jobs: RwLock::new(HashMap::new()),
         downloads: RwLock::new(HashMap::new()),
@@ -150,7 +161,10 @@ pub async fn run_server() {
         .route("/api/runtime-state", get(handle_runtime_state))
         .route("/api/tasks/{task_id}", get(handle_get_task))
         .route("/api/events", get(handle_events))
-        .route("/api/invoke/{cmd}", post(handle_invoke))
+        .route(
+            "/api/invoke/{cmd}",
+            post(handle_invoke).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route(
             "/api/upload",
             post(handle_upload).layer(DefaultBodyLimit::disable()),
@@ -189,10 +203,13 @@ pub async fn run_server() {
         }
     );
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("WebUI server error");
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("WebUI server error");
 
     eprintln!("[TELA Studio WebUI] Shutting down MCP and TELA engine...");
     mcp_service.stop().await;
@@ -250,5 +267,250 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{header, StatusCode};
+    use serde_json::{json, Value};
+
+    use crate::paths::AppConfig;
+
+    fn make_web_test_paths(tag: &str) -> AppPaths {
+        let tmp = std::env::temp_dir().join(format!(
+            "tela_web_test_{}_{}",
+            tag,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let data_dir = tmp.join("data");
+        let paths = AppPaths {
+            portable: true,
+            root_dir: tmp.clone(),
+            models_dir: tmp.join("models"),
+            projects_dir: tmp.join("projects"),
+            outputs_dir: tmp.join("outputs"),
+            cache_dir: data_dir.join("cache"),
+            spill_dir: data_dir.join("spill"),
+            live_preview_dir: data_dir.join("live_preview"),
+            logs_dir: data_dir.join("logs"),
+            config_path: data_dir.join("config.json"),
+            data_dir,
+            tela_runtime_dir: tmp.join("runtime/tela"),
+            tela_bin: tmp.join("runtime/tela/bin/tela"),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            ffprobe_bin: PathBuf::from("ffprobe"),
+        };
+        paths.ensure_dirs().unwrap();
+        std::fs::create_dir_all(paths.uploads_dir()).unwrap();
+        paths
+    }
+
+    #[tokio::test]
+    async fn test_webui_security_guards_auth_dispatch_and_download() {
+        let paths = make_web_test_paths("sec");
+        let mut cfg = AppConfig {
+            custom_tela_bin: Some("/safe/original/tela".to_string()),
+            ..Default::default()
+        };
+        cfg.mcp.token = "mcp_orig_token_123456".to_string();
+        cfg.mcp.enabled = true;
+        paths.save_config(&cfg).unwrap();
+
+        let config = Arc::new(RwLock::new(cfg));
+        let supervisor = Arc::new(TelaSupervisor::new(paths.clone()));
+        let downloader = Arc::new(ModelDownloadManager::new());
+        let render_ctrl = Arc::new(RenderController::new());
+        let (event_tx, _) = broadcast::channel::<AppEventMessage>(64);
+        let events = AppEventSink::from_broadcast(event_tx.clone());
+        let media_token = "TestMediaToken12345678901234".to_string();
+        let media_server = LocalMediaServer::from_parts(String::new(), media_token.clone());
+
+        let mcp_ctx = McpContext {
+            app: Some(events.clone()),
+            paths: paths.clone(),
+            config: config.clone(),
+            media_server: Some(media_server.clone()),
+            supervisor: supervisor.clone(),
+            render_ctrl: render_ctrl.clone(),
+            tasks: Arc::new(McpTaskRegistry::new()),
+        };
+        let mcp_service = Arc::new(McpService::new_embedded(mcp_ctx, 8188, None));
+
+        let state = Arc::new(WebServerState {
+            app: AppState {
+                paths: paths.clone(),
+                config: config.clone(),
+                media_server,
+                supervisor,
+                downloader,
+                render_ctrl,
+                mcp_service,
+                events,
+            },
+            event_tx,
+            media_token: media_token.clone(),
+            uploads_dir: paths.uploads_dir(),
+            sessions_file: paths.data_dir.join("web_sessions.json"),
+            web_password: Some("SecretPass!42".to_string()),
+            public_url_is_https: false,
+            sessions: RwLock::new(HashMap::new()),
+            login_failures: Mutex::new(HashMap::new()),
+            tasks: RwLock::new(HashMap::new()),
+            live_jobs: RwLock::new(HashMap::new()),
+            downloads: RwLock::new(HashMap::new()),
+        });
+
+        let router = Router::new()
+            .route("/api/health", get(handle_health))
+            .route("/api/auth/login", post(handle_auth_login))
+            .route(
+                "/api/invoke/{cmd}",
+                post(handle_invoke).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route("/api/download", get(handle_download))
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 1. /api/health 不得泄露服务端绝对路径 rootDir
+        let health: Value = client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(health.get("rootDir").is_none());
+
+        // 2. HTTPS 代理登录返回 Secure Cookie
+        let login_ok = client
+            .post(format!("{base}/api/auth/login"))
+            .header("X-Forwarded-Proto", "https")
+            .json(&json!({ "password": "SecretPass!42" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_ok.status(), StatusCode::OK);
+        let set_cookie = login_ok
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.contains("Secure"));
+        assert!(set_cookie.contains("HttpOnly"));
+
+        // 3. save_config 在 WebUI 中不得覆写 custom_tela_bin 与 mcp 配置，但普通设置可正常更新
+        let mut forged_cfg = config.read().await.clone();
+        forged_cfg.custom_tela_bin = Some("/bin/sh".to_string());
+        forged_cfg.mcp.token = "attacker_token".to_string();
+        forged_cfg.vram_budget = "12gb".to_string();
+        let save_resp: Value = client
+            .post(format!("{base}/api/invoke/save_config"))
+            .header("Authorization", "Bearer SecretPass!42")
+            .json(&json!({ "config": forged_cfg }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(save_resp["vramBudget"], "12gb");
+        assert_eq!(save_resp["customTelaBin"], "/safe/original/tela");
+        assert_eq!(save_resp["mcp"]["token"], "mcp_orig_token_123456");
+
+        // 4. open_path_in_os 等 OS 启动器在 WebUI 中必须被禁用
+        let open_res = client
+            .post(format!("{base}/api/invoke/open_path_in_os"))
+            .header("Authorization", "Bearer SecretPass!42")
+            .json(&json!({ "path": paths.root_dir.to_string_lossy().to_string() }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open_res.status(), StatusCode::BAD_REQUEST);
+
+        // 5. import_project_media 禁止读取 data/config.json
+        let create_resp: Value = client
+            .post(format!("{base}/api/invoke/create_project"))
+            .header("Authorization", "Bearer SecretPass!42")
+            .json(&json!({ "title": "测试项目" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pid = create_resp["id"].as_str().unwrap().to_string();
+        let bad_media = client
+            .post(format!("{base}/api/invoke/import_project_media"))
+            .header("Authorization", "Bearer SecretPass!42")
+            .json(&json!({
+                "projectId": pid,
+                "sourcePath": paths.config_path.to_string_lossy().to_string(),
+                "kind": "image"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_media.status(), StatusCode::BAD_REQUEST);
+
+        // 6. export_project_pack 禁止覆盖 outputs/ 之外路径
+        let bad_export = client
+            .post(format!("{base}/api/invoke/export_project_pack"))
+            .header("Authorization", "Bearer SecretPass!42")
+            .json(&json!({
+                "projectId": pid,
+                "outZipPath": paths.data_dir.join("pwn.zip").to_string_lossy().to_string()
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_export.status(), StatusCode::BAD_REQUEST);
+
+        // 7. /api/download 禁止读取 data/config.json 且错误 token 返回 401
+        let bad_dl = client
+            .get(format!(
+                "{base}/api/download?token={media_token}&path=data/config.json"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_dl.status(), StatusCode::FORBIDDEN);
+
+        // 8. 连续登录失败触发 429 限流
+        for _ in 0..10 {
+            let r = client
+                .post(format!("{base}/api/auth/login"))
+                .header("X-Forwarded-For", "198.51.100.7")
+                .json(&json!({ "password": "wrong" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let limited = client
+            .post(format!("{base}/api/auth/login"))
+            .header("X-Forwarded-For", "198.51.100.7")
+            .json(&json!({ "password": "SecretPass!42" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&paths.root_dir);
     }
 }

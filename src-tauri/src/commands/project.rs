@@ -1,5 +1,6 @@
 //! 导演台项目 CRUD、媒体导入、音视频抽帧/转码、场景切镜、整片导出与素材资产列表命令
 
+use std::cmp::Reverse;
 use std::path::PathBuf;
 
 use crate::commands::{AppState, HistoryAssetItem, ImportedMediaResponse, ProbedAudioInfo};
@@ -219,8 +220,10 @@ pub async fn capture_video_frame(
     video_rel_path: String,
     time_sec: f64,
 ) -> AppResult<ImportedMediaResponse> {
-    let vid_abs = state.paths.resolve_safe_rel_path(&video_rel_path)?;
-    let proj_dir = store::project_dir(&state.paths, &project_id)?;
+    let vid_abs = state
+        .paths
+        .resolve_safe_rel_path_in(&video_rel_path, &["projects/", "outputs/", "data/uploads/"])?;
+    let proj_dir = store::ensure_project_exists(&state.paths, &project_id)?;
     let uid = &uuid::Uuid::new_v4().simple().to_string()[..10];
     let out_png = proj_dir.join("assets").join(format!("frame_{uid}.png"));
     ffmpeg::capture_frame(&state.paths, &vid_abs, time_sec, &out_png).await?;
@@ -251,8 +254,10 @@ pub async fn extract_video_audio(
     project_id: String,
     video_rel_path: String,
 ) -> AppResult<ImportedMediaResponse> {
-    let vid_abs = state.paths.resolve_safe_rel_path(&video_rel_path)?;
-    let proj_dir = store::project_dir(&state.paths, &project_id)?;
+    let vid_abs = state
+        .paths
+        .resolve_safe_rel_path_in(&video_rel_path, &["projects/", "outputs/", "data/uploads/"])?;
+    let proj_dir = store::ensure_project_exists(&state.paths, &project_id)?;
     let uid = &uuid::Uuid::new_v4().simple().to_string()[..10];
     let out_wav = proj_dir.join("assets").join(format!("audio_{uid}.wav"));
     ffmpeg::extract_audio(&state.paths, &vid_abs, &out_wav).await?;
@@ -668,7 +673,7 @@ pub(crate) fn collect_history_assets(
         }
     }
 
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    items.sort_by_key(|i| Reverse(i.created_at));
     items.truncate(max_items);
     items
 }
@@ -679,7 +684,10 @@ pub async fn import_project_media_from_rel(
     source_rel_path: String,
     kind: String,
 ) -> AppResult<ImportedMediaResponse> {
-    let abs_src = state.paths.resolve_safe_rel_path(&source_rel_path)?;
+    let abs_src = state.paths.resolve_safe_rel_path_in(
+        &source_rel_path,
+        &["projects/", "outputs/", "data/uploads/"],
+    )?;
     if !abs_src.is_file() {
         return Err(AppError::msg("目标历史文件不存在"));
     }
@@ -697,7 +705,10 @@ pub async fn import_source_clip_from_rel(
     project_id: String,
     source_rel_path: String,
 ) -> AppResult<DirectorSourceClip> {
-    let abs_src = state.paths.resolve_safe_rel_path(&source_rel_path)?;
+    let abs_src = state.paths.resolve_safe_rel_path_in(
+        &source_rel_path,
+        &["projects/", "outputs/", "data/uploads/"],
+    )?;
     if !abs_src.is_file() {
         return Err(AppError::msg("目标历史视频不存在"));
     }

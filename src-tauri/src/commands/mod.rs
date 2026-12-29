@@ -137,7 +137,7 @@ pub mod ops {
         engine_status, engine_stop, get_bootstrap_info, get_config, get_storage_diagnostics,
         mcp_get_status, mcp_regenerate_token, mcp_set_access_mode, mcp_set_enabled, mcp_set_port,
         open_path_in_os, read_license_notices, reveal_path_in_os, reveal_project_file, run_doctor,
-        save_config,
+        save_config, save_config_web,
     };
 }
 

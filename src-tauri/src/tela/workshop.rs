@@ -1,4 +1,4 @@
-//! 导演台项目工作坊图像生成、参考编辑与二次采样细化（复用 	ela::image_exec 统一引擎）
+//! 导演台项目工作坊图像生成、参考编辑与二次采样细化（复用 `tela::image_exec` 统一引擎）
 
 use std::time::Instant;
 
@@ -15,8 +15,8 @@ use crate::paths::{AppConfig, AppPaths};
 use crate::project::store::{self, now_ms};
 use crate::project::types::DirectorMediaRef;
 use crate::tela::cli::run_tela_cli_render;
-use crate::tela::controller::RenderController;
-use crate::tela::doctor::{resolve_image_model, scan_model_inventory};
+use crate::tela::controller::{ProgressReporter, RenderController};
+use crate::tela::doctor::{resolve_image_model_strict, scan_model_inventory};
 use crate::tela::image_exec::{
     build_canvas_refine_body, build_image_latent_upscaler_spec, clamp_base_dims_for_latent_upscale,
     compute_scaled_image_dims, execute_image_pass, ImageModelCaps,
@@ -118,8 +118,7 @@ pub async fn generate_workshop_image_with_source(
     let is_edit = req.mode == "edit" && req.source_rel_path.is_some();
 
     let inv = scan_model_inventory(paths, cfg);
-    let resolved_model = resolve_image_model(&inv, req.model.as_deref(), is_edit)
-        .ok_or_else(|| AppError::msg("未找到可用的生图/视频主模型，请先前往「模型中心」安装核心权重"))?;
+    let resolved_model = resolve_image_model_strict(&inv, req.model.as_deref(), is_edit)?;
     let caps = ImageModelCaps::from_model(&resolved_model);
 
     let mut options: Vec<String> = vec!["lora=none".to_string()];
@@ -131,7 +130,7 @@ pub async fn generate_workshop_image_with_source(
         "output_format": "png",
     });
     let obj = body.as_object_mut().unwrap();
-    if let Some(s) = req.seed.filter(|&x| x > 0) {
+    if let Some(s) = req.seed.filter(|&x| x >= 0) {
         obj.insert("seed".into(), json!(s));
     }
 
@@ -223,6 +222,12 @@ pub async fn generate_workshop_image_with_source(
 
     let uid = &Uuid::new_v4().simple().to_string()[..10];
     let tmp_png = paths.cache_dir.join(format!("workshop_{uid}.png"));
+    let job_title = if use_native_latent_upscaler {
+        "工作坊潜空间二次采样"
+    } else {
+        "工作坊生图"
+    };
+    let reporter = ProgressReporter::new(app, "workshop", &req.project_id, "workshop", job_title);
 
     let pass1 = match execute_image_pass(
         app,
@@ -238,17 +243,14 @@ pub async fn generate_workshop_image_with_source(
         "workshop",
         &req.project_id,
         "workshop",
-        if use_native_latent_upscaler {
-            "工作坊潜空间二次采样"
-        } else {
-            "工作坊生图"
-        },
+        job_title,
     )
     .await
     {
         Ok(o) => o,
         Err(f) => {
             let _ = tokio::fs::remove_file(&tmp_png).await;
+            let err_msg = f.error.to_string();
             let mut rec = GenerationRecord::new(
                 history_source,
                 "image",
@@ -269,12 +271,13 @@ pub async fn generate_workshop_image_with_source(
             rec.ref_mode = if is_edit { Some("edit".into()) } else { None };
             rec.source_rel_path = req.source_rel_path.clone();
             rec.execution_path = Some(f.execution_path.into());
-            rec.error = if f.cancelled { None } else { Some(f.error.to_string()) };
+            rec.error = if f.cancelled { None } else { Some(err_msg.clone()) };
             rec.extra_params = json!({
                 "vramBudget": cfg.vram_budget,
                 "quantProfile": cfg.quant_profile,
             });
             let _ = history::record_generation(app, paths, rec);
+            reporter.terminal_err(&err_msg, "工作坊生图失败", started.elapsed().as_secs_f64(), 0);
             return Err(f.error);
         }
     };
@@ -318,6 +321,51 @@ pub async fn generate_workshop_image_with_source(
             }
             Err(err) => {
                 let _ = tokio::fs::remove_file(&pass2_png).await;
+                let msg = err.to_string();
+                let is_cancel = msg.contains("已取消");
+                let mut rec = GenerationRecord::new(
+                    history_source,
+                    "image",
+                    task_kind,
+                    if is_cancel { "cancelled" } else { "failed" },
+                    submitted_at,
+                    started.elapsed().as_millis() as i64,
+                    req.prompt.trim(),
+                );
+                rec.project_id = Some(req.project_id.clone());
+                rec.project_title = project_title;
+                rec.model = Some(pass1.used_model.clone());
+                rec.preset = Some(req.mode.clone());
+                rec.width = Some(w2);
+                rec.height = Some(h2);
+                rec.frames = Some(1);
+                rec.seed = req.seed;
+                rec.ref_mode = if is_edit { Some("edit".into()) } else { None };
+                rec.source_rel_path = req.source_rel_path.clone();
+                rec.execution_path = Some("cli_two_pass".into());
+                rec.error = if is_cancel { None } else { Some(msg.clone()) };
+                rec.extra_params = json!({
+                    "vramBudget": cfg.vram_budget,
+                    "quantProfile": cfg.quant_profile,
+                    "secondPass": true,
+                    "secondPassScale": sp_scale,
+                    "secondPassDenoise": sp_denoise,
+                    "secondPassSteps": steps2,
+                });
+                let _ = history::record_generation(app, paths, rec);
+                let p2_reporter = ProgressReporter::new(
+                    app,
+                    "workshop_p2",
+                    &req.project_id,
+                    "workshop",
+                    "工作坊二次采样精修",
+                );
+                p2_reporter.terminal_err(
+                    &msg,
+                    "工作坊二轮细化失败",
+                    started.elapsed().as_secs_f64(),
+                    0,
+                );
                 return Err(err);
             }
         }
@@ -396,6 +444,7 @@ pub async fn generate_workshop_image_with_source(
         "secondPassSteps": if want_second_pass { sp_steps } else { None },
     });
     let _ = history::record_generation(app, paths, rec);
+    reporter.completed("工作坊生图完成", started.elapsed().as_secs_f64(), 0);
 
     let url = media_server.media_url(&rel_path);
     Ok(WorkshopImageResponse {

@@ -118,6 +118,29 @@ pub fn build_cli_render_args(
     prompt_neg_file: Option<&Path>,
     vram_budget_override: Option<&str>,
 ) -> Vec<String> {
+    build_cli_render_args_with_vae(
+        body,
+        cfg,
+        out_path,
+        is_image_output,
+        prompt_file,
+        prompt_neg_file,
+        vram_budget_override,
+        cfg.video_vae_precision == "fp16",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cli_render_args_with_vae(
+    body: &Value,
+    cfg: &AppConfig,
+    out_path: &Path,
+    is_image_output: bool,
+    prompt_file: Option<&Path>,
+    prompt_neg_file: Option<&Path>,
+    vram_budget_override: Option<&str>,
+    use_vae_fp16: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "render".into(),
         "--offline".into(),
@@ -404,7 +427,7 @@ pub fn build_cli_render_args(
         args.push("--quant".into());
         args.push("dit=nvfp4".into());
     }
-    if !is_image_output && cfg.video_vae_precision == "fp16" {
+    if !is_image_output && use_vae_fp16 {
         args.push("--quant".into());
         args.push("vae-video-dec=fp16".into());
     }
@@ -510,8 +533,9 @@ pub async fn run_tela_cli_render(
             })
             .unwrap_or(false)
             && !has_model);
+    let inv = scan_model_inventory(paths, cfg);
+    let use_vae_fp16 = cfg.video_vae_precision == "fp16" && inv.has_video_vae_fp16;
     if !has_model && !is_standalone_upscaler {
-        let inv = scan_model_inventory(paths, cfg);
         if let Some(fallback_ckpt) = pick_best_image_model(&inv, is_image_output) {
             if let Some(obj) = effective_body.as_object_mut() {
                 obj.insert("model".into(), json!(fallback_ckpt));
@@ -536,7 +560,7 @@ pub async fn run_tela_cli_render(
             );
         }
 
-        let args = build_cli_render_args(
+        let args = build_cli_render_args_with_vae(
             &effective_body,
             cfg,
             out_path,
@@ -544,10 +568,14 @@ pub async fn run_tela_cli_render(
             prompt_file.as_deref(),
             prompt_neg_file.as_deref(),
             vram_override.as_deref(),
+            use_vae_fp16,
         );
 
         let mut cmd = silent_tokio_cmd(&tela_bin);
-        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.kill_on_drop(true)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         for (k, v) in paths.build_tela_env(cfg, None) {
             cmd.env(k, v);
         }
@@ -621,7 +649,7 @@ pub async fn run_tela_cli_render(
                             cur_progress = p;
                         }
                         if let Some(handle) = &app_clone {
-                            let _ = handle.emit(
+                            handle.emit(
                                 "tela://job-progress",
                                 JobProgressEvent {
                                     job_id: job_id_s.clone(),
@@ -687,7 +715,7 @@ pub async fn run_tela_cli_render(
         if is_oom && attempt < 2 {
             let cur_budget = vram_override
                 .as_deref()
-                .unwrap_or_else(|| cfg.vram_budget.as_str());
+                .unwrap_or(cfg.vram_budget.as_str());
             if let Some(lower) = next_lower_vram_budget(cur_budget, vram_total_mb) {
                 let _ = tokio::fs::remove_file(out_path).await;
                 vram_override = Some(lower);
@@ -807,8 +835,10 @@ mod tests {
                 "facefix=on"
             ]
         });
-        let mut cfg = AppConfig::default();
-        cfg.vram_budget = "12gb".into();
+        let cfg = AppConfig {
+            vram_budget: "12gb".into(),
+            ..AppConfig::default()
+        };
         let args = build_cli_render_args(
             &body,
             &cfg,

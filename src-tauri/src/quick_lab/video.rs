@@ -13,7 +13,7 @@ use crate::media::server::LocalMediaServer;
 use crate::paths::{AppConfig, AppPaths};
 use crate::project::store::now_ms;
 use crate::quick_lab::store::{
-    push_history_item, quick_dir, resolve_input_path, stage_quick_input,
+    push_history_item, quick_dir, stage_quick_input_for_job,
 };
 use crate::quick_lab::{
     QuickOutputItem, QuickVideoRequest, MAX_QUICK_REF_AUDIOS, MAX_QUICK_REF_IMAGES,
@@ -174,7 +174,7 @@ pub async fn run_quick_video_with_source(
     let frames = snap_minimax_frames(req.duration_sec, 24);
     let seed = req
         .seed
-        .filter(|&s| s > 0)
+        .filter(|&s| s >= 0)
         .unwrap_or_else(|| (rand::random::<u32>() as i64 % 2_000_000_000) + 1);
 
     let mut body = json!({
@@ -198,30 +198,28 @@ pub async fn run_quick_video_with_source(
 
     if effective_ref_mode == "keyframes" {
         if let Some(ff) = raw_ff {
-            let p = resolve_input_path(paths, ff)?;
-            first_frame_rel = stage_quick_input(paths, ff)
-                .ok()
-                .or_else(|| paths.to_rel_path(&p));
-            obj.insert("first_frame".into(), json!(p.to_string_lossy().to_string()));
+            let (rel, staged_abs) = stage_quick_input_for_job(paths, ff)?;
+            first_frame_rel = Some(rel);
+            obj.insert(
+                "first_frame".into(),
+                json!(staged_abs.to_string_lossy().to_string()),
+            );
         }
         if let Some(lf) = raw_lf {
-            let p = resolve_input_path(paths, lf)?;
-            last_frame_rel = stage_quick_input(paths, lf)
-                .ok()
-                .or_else(|| paths.to_rel_path(&p));
-            obj.insert("last_frame".into(), json!(p.to_string_lossy().to_string()));
+            let (rel, staged_abs) = stage_quick_input_for_job(paths, lf)?;
+            last_frame_rel = Some(rel);
+            obj.insert(
+                "last_frame".into(),
+                json!(staged_abs.to_string_lossy().to_string()),
+            );
         }
     } else if effective_ref_mode == "omni" && has_any_omni_ref {
         let stage_list = |raw_items: &[&str], out_rels: &mut Vec<String>| -> AppResult<Vec<String>> {
             let mut abs_list = Vec::with_capacity(raw_items.len());
             for rp in raw_items {
-                let p = resolve_input_path(paths, rp)?;
-                if let Ok(rel) = stage_quick_input(paths, rp) {
-                    out_rels.push(rel);
-                } else if let Some(rel) = paths.to_rel_path(&p) {
-                    out_rels.push(rel);
-                }
-                abs_list.push(p.to_string_lossy().to_string());
+                let (rel, staged_abs) = stage_quick_input_for_job(paths, rp)?;
+                out_rels.push(rel);
+                abs_list.push(staged_abs.to_string_lossy().to_string());
             }
             Ok(abs_list)
         };
@@ -632,9 +630,12 @@ pub(super) fn apply_quick_video_preset_options(
     }
 
     if latent_upscale && preset != "master_vsr" {
-        if let Some(lu) = &inv.default_latent_upscaler_3d {
-            options.push(format!("latent-upscaler={lu}:x2:denoise=0.5"));
-        }
+        let lu = inv.default_latent_upscaler_3d.as_deref().ok_or_else(|| {
+            AppError::msg(
+                "未检测到 MiniMax-H3 3D 潜空间放大器权重，请先前往「模型中心」安装或关闭潜空间放大",
+            )
+        })?;
+        options.push(format!("latent-upscaler={lu}:x2:denoise=0.5"));
     }
 
     if !options.is_empty() {

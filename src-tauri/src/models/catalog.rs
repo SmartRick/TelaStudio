@@ -46,6 +46,7 @@ pub struct ModelPackInfo {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 fn file_spec(
     id: &str,
     label: &str,
@@ -134,7 +135,8 @@ pub fn build_model_packs(
         "main",
     );
 
-    let raw_packs: Vec<(&str, &str, &str, &str, &str, u32, Vec<ModelFileSpec>)> = vec![
+    type RawPackEntry<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, u32, Vec<ModelFileSpec>);
+    let raw_packs: Vec<RawPackEntry<'_>> = vec![
         // ==================== 1. 核心视频 (core) ====================
         (
             "video_core_int4",

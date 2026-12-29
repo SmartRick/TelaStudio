@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use crate::error::{AppError, AppResult};
 use crate::paths::{AppConfig, AppPaths};
 use crate::process::hide_window_tokio;
+use crate::tela::cli::{is_ledger_gate_bug, is_vram_oom_error};
 use crate::tela::controller::RenderController;
 use crate::tela::doctor::scan_model_inventory;
 use crate::tela::job_object::WinJobObject;
@@ -125,6 +126,8 @@ struct RunningServer {
 pub struct TelaSupervisor {
     paths: AppPaths,
     http: reqwest::Client,
+    /// 串行化启停/重启生命周期，防止并发 ensure_started 产生孤儿 tela serve 进程
+    lifecycle_lock: Mutex<()>,
     inner: Mutex<Option<RunningServer>>,
     logs: Arc<Mutex<VecDeque<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -142,6 +145,7 @@ impl TelaSupervisor {
         Self {
             paths,
             http,
+            lifecycle_lock: Mutex::new(()),
             inner: Mutex::new(None),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(120))),
             last_error: Arc::new(Mutex::new(None)),
@@ -174,7 +178,7 @@ impl TelaSupervisor {
 
     fn compute_fingerprint(&self, cfg: &AppConfig, default_ckpt: &str, vae_fp16: bool) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.paths.effective_tela_bin(cfg).display(),
             cfg.comfyui_models_dir.as_deref().unwrap_or("off"),
             cfg.vram_budget,
@@ -182,17 +186,26 @@ impl TelaSupervisor {
             cfg.quant_profile,
             if vae_fp16 { "fp16" } else { "int8" },
             cfg.idle_unload_seconds,
+            cfg.plato_key.as_deref().map(str::trim).unwrap_or(""),
             default_ckpt
         )
     }
 
     pub async fn ensure_started(&self, cfg: &AppConfig) -> AppResult<(u16, String)> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let inv = scan_model_inventory(&self.paths, cfg);
         let use_vae_fp16 = cfg.video_vae_precision == "fp16" && inv.has_video_vae_fp16;
         let default_ckpt = inv
             .default_ref2va
             .or(inv.default_fl2va)
-            .ok_or_else(|| AppError::msg("未找到可用的视频主模型，请先在「模型中心」下载或关联已有模型目录"))?;
+            .or(inv.default_fasth3)
+            .or(inv.default_h3_image)
+            .or(inv.default_ideogram)
+            .or(inv.default_viggle_swap)
+            .or(inv.default_viggle_edit)
+            .ok_or_else(|| {
+                AppError::msg("未找到可用的生图或视频主模型，请先在「模型中心」下载或关联已有模型目录")
+            })?;
 
         let fp = self.compute_fingerprint(cfg, &default_ckpt, use_vae_fp16);
 
@@ -203,8 +216,9 @@ impl TelaSupervisor {
                 if srv.child.try_wait().ok().flatten().is_none() && srv.fingerprint == fp {
                     return Ok((srv.port, srv.api_key.clone()));
                 }
-                // 需要重启
+                // 需要重启：完整终止并回收旧进程，避免显存重叠占用与僵尸进程
                 let _ = srv.child.kill().await;
+                let _ = srv.child.wait().await;
                 *guard = None;
             }
         }
@@ -218,6 +232,7 @@ impl TelaSupervisor {
     }
 
     pub async fn stop(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let mut guard = self.inner.lock().await;
         if let Some(mut srv) = guard.take() {
             let _ = srv.child.kill().await;
@@ -287,7 +302,8 @@ impl TelaSupervisor {
 
         let mut cmd = Command::new(&tela_bin);
         hide_window_tokio(&mut cmd);
-        cmd.args(&args)
+        cmd.kill_on_drop(true)
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -305,6 +321,10 @@ impl TelaSupervisor {
             jo.assign_pid(pid);
         }
 
+        // 启动新实例前清空旧实例日志与错误缓存，避免跨实例残留干扰崩溃根因判定
+        self.logs.lock().await.clear();
+        *self.last_error.lock().await = None;
+
         // 后台回收 stderr 日志，供诊断与友好报错翻译
         if let Some(stderr) = child.stderr.take() {
             let logs = self.logs.clone();
@@ -316,10 +336,17 @@ impl TelaSupervisor {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if trimmed.to_ascii_lowercase().contains("error")
-                        || trimmed.to_ascii_lowercase().contains("out of memory")
-                    {
-                        *last_err.lock().await = Some(trimmed.clone());
+                    let low = trimmed.to_ascii_lowercase();
+                    let new_is_specific =
+                        is_vram_oom_error(&trimmed) || is_ledger_gate_bug(&trimmed);
+                    if low.contains("error") || new_is_specific {
+                        let mut cur = last_err.lock().await;
+                        let prev_is_specific = cur
+                            .as_deref()
+                            .is_some_and(|p| is_vram_oom_error(p) || is_ledger_gate_bug(p));
+                        if new_is_specific || !prev_is_specific {
+                            *cur = Some(trimmed.clone());
+                        }
                     }
                     let mut buf = logs.lock().await;
                     if buf.len() >= 100 {
@@ -347,12 +374,17 @@ impl TelaSupervisor {
                 _job_obj: job_obj,
             });
         }
-        *self.last_error.lock().await = None;
 
         // 轮询 /health 直到就绪（--start-free 下通常 0.5–2 秒即可就绪）
         let health_url = format!("http://127.0.0.1:{port}/health");
         for _ in 0..80 {
-            if let Ok(resp) = self.http.get(&health_url).send().await {
+            if let Ok(resp) = self
+                .http
+                .get(&health_url)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     return Ok((port, api_key));
                 }
@@ -375,6 +407,14 @@ impl TelaSupervisor {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
+        // 启动超时：必须终止并清理挂起的子进程，防止后续 ensure_started 误将僵尸进程当成已就绪返回
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(mut srv) = guard.take() {
+                let _ = srv.child.kill().await;
+                let _ = srv.child.wait().await;
+            }
+        }
         Err(AppError::msg("引擎启动超时，请检查硬件状态或重启应用"))
     }
 
@@ -435,7 +475,13 @@ impl TelaSupervisor {
         }
 
         let url = format!("http://127.0.0.1:{port}/health");
-        if let Ok(resp) = self.http.get(&url).send().await {
+        if let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 let ready = val.get("ready").and_then(|v| v.as_bool()).unwrap_or(true);
                 let vram_loaded = val
@@ -542,11 +588,22 @@ impl TelaSupervisor {
         let resp = self
             .http
             .post(&url)
+            .timeout(Duration::from_secs(10))
             .header("Authorization", format!("Bearer {key}"))
             .header("Content-Length", "0")
             .send()
             .await?;
-        let val = resp.json::<serde_json::Value>().await.unwrap_or(serde_json::json!({"ok": true}));
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(AppError::msg(format!(
+                "释放显存失败（HTTP {}）：{}",
+                status.as_u16(),
+                if text.trim().is_empty() { "引擎可能正在执行任务" } else { text.trim() }
+            )));
+        }
+        let val = serde_json::from_str::<serde_json::Value>(&text)
+            .unwrap_or_else(|_| serde_json::json!({"ok": true}));
         Ok(val)
     }
 
