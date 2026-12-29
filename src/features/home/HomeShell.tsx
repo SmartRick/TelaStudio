@@ -64,6 +64,18 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        const target = e.target as HTMLElement | null
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target?.isContentEditable ||
+          document.querySelector(
+            '[role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])'
+          )
+        ) {
+          return
+        }
         e.preventDefault()
         setCreateTpl(undefined)
         setCreateOpen(true)

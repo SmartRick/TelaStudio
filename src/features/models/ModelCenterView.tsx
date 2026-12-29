@@ -119,9 +119,13 @@ export const ModelCenterView: React.FC = () => {
   }
 
   const applyLinkedComfyModels = async (dir: string) => {
-    await saveConfig({ comfyuiModelsDir: dir })
-    await loadStorage()
-    pushToast('success', '已关联外部模型目录，兼容权重将零复制直接复用')
+    try {
+      await saveConfig({ comfyuiModelsDir: dir })
+      await loadStorage()
+      pushToast('success', '已关联外部模型目录，兼容权重将零复制直接复用')
+    } catch (err) {
+      pushToast('error', `关联外部模型目录失败：${String(err).replace(/^Error:\s*/, '')}`)
+    }
   }
 
   const handleLinkComfyModels = async () => {
@@ -135,9 +139,13 @@ export const ModelCenterView: React.FC = () => {
   }
 
   const handleUnlinkComfyModels = async () => {
-    await saveConfig({ comfyuiModelsDir: null })
-    await loadStorage()
-    pushToast('info', '已取消外部模型目录关联')
+    try {
+      await saveConfig({ comfyuiModelsDir: null })
+      await loadStorage()
+      pushToast('info', '已取消外部模型目录关联')
+    } catch (err) {
+      pushToast('error', `取消关联失败：${String(err).replace(/^Error:\s*/, '')}`)
+    }
   }
 
   const confirmDeleteFile = async () => {
@@ -239,7 +247,14 @@ export const ModelCenterView: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <Select
               value={config?.downloadMirror || 'modelscope'}
-              onValueChange={(v) => void saveConfig({ downloadMirror: v })}
+              onValueChange={async (v) => {
+                try {
+                  await saveConfig({ downloadMirror: v })
+                  pushToast('success', '默认下载源已更新')
+                } catch (err) {
+                  pushToast('error', `切换下载源失败：${String(err).replace(/^Error:\s*/, '')}`)
+                }
+              }}
             >
               <SelectTrigger className="w-48 h-9.5 rounded-full bg-[var(--studio-surface)]">
                 <SelectValue />
@@ -661,7 +676,7 @@ export const ModelCenterView: React.FC = () => {
                                           )
                                         }
                                       }}
-                                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-[var(--studio-surface)] hover:text-foreground group-hover:opacity-100 cursor-pointer"
+                                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-[var(--studio-surface)] hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
                                     >
                                       {isDesktop ? <IconFolderOpen className="size-3.5" /> : <IconCopy className="size-3.5" />}
                                     </button>
@@ -675,7 +690,7 @@ export const ModelCenterView: React.FC = () => {
                                     <button
                                       type="button"
                                       onClick={() => setDeleteTarget(f)}
-                                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-rose-500/15 hover:text-rose-500 group-hover:opacity-100 cursor-pointer"
+                                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition hover:bg-rose-500/15 hover:text-rose-500 group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
                                     >
                                       <IconTrash className="size-3.5" />
                                     </button>
@@ -701,7 +716,9 @@ export const ModelCenterView: React.FC = () => {
                           <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
                             {dl.status === 'verifying'
                               ? 'SHA256 校验中…'
-                              : `${pct}% · ${formatBytes(dl.speedBps)}/s`}
+                              : dl.totalBytes > 0
+                                ? `${pct}% · ${formatBytes(dl.speedBps)}/s`
+                                : '连接中…'}
                           </span>
                         </div>
                         <Progress value={Math.max(4, pct)} />
@@ -713,33 +730,56 @@ export const ModelCenterView: React.FC = () => {
                         </div>
                       </div>
                     ) : (
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
-                          <span>最低显存 {pack.minVramGb} GB</span>
-                          <span>·</span>
-                          <span>
-                            就绪 {installedCount}/{pack.files.length}
-                          </span>
-                          {hasFastMirror && (
-                            <>
-                              <span>·</span>
-                              <span className="text-emerald-600 dark:text-emerald-400">支持国内直连</span>
-                            </>
+                      <div className="flex flex-col gap-2">
+                        {dl?.status === 'failed' && !pack.installed && (
+                          <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/8 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <IconAlertTriangle className="size-3.5 shrink-0" />
+                              <span className="truncate" title={dl.message}>
+                                {dl.message || '下载失败，请检查网络或切换下载源后重试'}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void (dl.fileId
+                                  ? downloadPackFile(pack.id, dl.fileId)
+                                  : downloadPack(pack.id))
+                              }
+                              className="shrink-0 font-semibold underline hover:opacity-80 cursor-pointer"
+                            >
+                              重试
+                            </button>
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                            <span>最低显存 {pack.minVramGb} GB</span>
+                            <span>·</span>
+                            <span>
+                              就绪 {installedCount}/{pack.files.length}
+                            </span>
+                            {hasFastMirror && (
+                              <>
+                                <span>·</span>
+                                <span className="text-emerald-600 dark:text-emerald-400">支持国内直连</span>
+                              </>
+                            )}
+                          </div>
+                          {pack.installed ? (
+                            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
+                              <IconCircleCheck className="size-4.5" />
+                              已全部就绪
+                            </span>
+                          ) : (
+                            <Button size="pill" onClick={() => void downloadPack(pack.id)}>
+                              <IconDownload data-icon="inline-start" />
+                              {pack.installedBytes > 0
+                                ? `补齐缺失 (${formatBytes(missingBytes)})`
+                                : '一键下载'}
+                            </Button>
                           )}
                         </div>
-                        {pack.installed ? (
-                          <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
-                            <IconCircleCheck className="size-4.5" />
-                            已全部就绪
-                          </span>
-                        ) : (
-                          <Button size="pill" onClick={() => void downloadPack(pack.id)}>
-                            <IconDownload data-icon="inline-start" />
-                            {pack.installedBytes > 0
-                              ? `补齐缺失 (${formatBytes(missingBytes)})`
-                              : '一键下载'}
-                          </Button>
-                        )}
                       </div>
                     )}
                   </CardFooter>

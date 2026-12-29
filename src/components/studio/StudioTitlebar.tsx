@@ -39,6 +39,7 @@ import { Separator } from '@/components/ui/primitives'
 import { VramGaugePill } from '@/components/studio/VramGaugePill'
 import { WindowControls } from '@/components/studio/WindowControls'
 import { ExportMovieDialog } from '@/features/director/ExportMovieDialog'
+import { updateDocumentTitle } from '@/shared/lib/studioRouter'
 import { isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
   ASPECT_RATIO_OPTIONS,
@@ -85,6 +86,7 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
   const [batchSubmitting, setBatchSubmitting] = useState(false)
+  const [exportingPack, setExportingPack] = useState(false)
 
   useEffect(() => {
     if (project) setTitleDraft(project.title)
@@ -156,19 +158,31 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
     const clean = titleDraft.trim()
     if (clean && clean !== project.title) {
       updateProject((p) => ({ ...p, title: clean }), true)
+      updateDocumentTitle(
+        { viewMode: 'project', projectId: project.id, shotId: useStudioStore.getState().activeShotId },
+        clean
+      )
     } else {
       setTitleDraft(project.title)
     }
   }
 
   const handleExportPack = async () => {
+    if (exportingPack) {
+      pushToast('info', '正在打包工程包，请稍候…')
+      return
+    }
     const targetPath = await telaApi.pickExportPackPath(project.title || 'project')
     if (!targetPath) return
+    setExportingPack(true)
+    pushToast('info', `正在打包工程「${project.title}」，请稍候…`)
     try {
       await telaApi.exportProjectPack(project.id, targetPath)
       pushToast('success', '导演工程包已备份导出')
     } catch (err) {
       pushToast('error', String(err))
+    } finally {
+      setExportingPack(false)
     }
   }
 

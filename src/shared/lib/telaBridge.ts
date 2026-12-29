@@ -210,6 +210,7 @@ function notifyAuthRequiredIfNeeded(resp: Response, parsed: unknown) {
     'code' in parsed &&
     (parsed as { code?: unknown }).code === 'AUTH_REQUIRED'
   ) {
+    resetSseConnection()
     window.dispatchEvent(new CustomEvent('tela-auth-required'))
   }
 }
@@ -219,11 +220,13 @@ async function awaitWebAsyncTask<T>(taskId: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false
     let unlisten: UnlistenFn | null = null
+    let firstPollTimer: ReturnType<typeof setTimeout> | null = null
     let pollTimer: ReturnType<typeof setInterval> | null = null
 
     const finish = (ok: boolean, val: unknown) => {
       if (settled) return
       settled = true
+      if (firstPollTimer) clearTimeout(firstPollTimer)
       if (pollTimer) clearInterval(pollTimer)
       if (unlisten) unlisten()
       if (ok) resolve(val as T)
@@ -245,6 +248,12 @@ async function awaitWebAsyncTask<T>(taskId: string): Promise<T> {
         const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
           credentials: 'same-origin'
         })
+        if (resp.status === 401) {
+          const parsed = await resp.json().catch(() => null)
+          notifyAuthRequiredIfNeeded(resp, parsed)
+          finish(false, '登录会话已过期，请重新登录后查看结果')
+          return
+        }
         if (resp.status === 404) {
           finish(false, '后台任务状态已丢失，请刷新页面查看结果')
           return
@@ -265,7 +274,7 @@ async function awaitWebAsyncTask<T>(taskId: string): Promise<T> {
     )
 
     // 立即小延迟后首轮兜底查询，防止极快任务在 SSE 订阅前已结束
-    setTimeout(() => void pollOnce(), 350)
+    firstPollTimer = setTimeout(() => void pollOnce(), 350)
     pollTimer = setInterval(() => void pollOnce(), 2500)
   })
 }
@@ -324,7 +333,12 @@ let sharedEventSource: EventSource | null = null
 const sseListeners = new Map<string, Set<EventHandler>>()
 
 function ensureSseConnected() {
-  if (sharedEventSource || typeof EventSource === 'undefined') return
+  if (typeof EventSource === 'undefined') return
+  if (sharedEventSource) {
+    if (sharedEventSource.readyState !== EventSource.CLOSED) return
+    sharedEventSource.close()
+    sharedEventSource = null
+  }
   const es = new EventSource('/api/events')
   es.addEventListener('tela', (ev) => {
     try {
@@ -343,6 +357,11 @@ function ensureSseConnected() {
       // ignore malformed SSE chunk
     }
   })
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED && sharedEventSource === es) {
+      sharedEventSource = null
+    }
+  }
   sharedEventSource = es
 }
 
@@ -351,6 +370,11 @@ export function resetSseConnection() {
     sharedEventSource.close()
     sharedEventSource = null
   }
+}
+
+export function reconnectSseIfNeeded() {
+  if (isTauriRuntime() || sseListeners.size === 0) return
+  ensureSseConnected()
 }
 
 async function subscribeEvent<T>(eventName: string, cb: (payload: T) => void): Promise<UnlistenFn> {
@@ -403,18 +427,31 @@ function pickAndUploadBrowserFiles(accept: string, multiple: boolean): Promise<s
     input.style.position = 'fixed'
     input.style.left = '-9999px'
     let settled = false
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
     const cleanup = () => {
+      if (focusTimer) {
+        clearTimeout(focusTimer)
+        focusTimer = null
+      }
       window.removeEventListener('focus', onWindowFocus)
+      input.removeEventListener('cancel', onCancel)
       input.remove()
     }
+    const onCancel = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve([])
+    }
     const onWindowFocus = () => {
-      setTimeout(() => {
+      if (focusTimer) clearTimeout(focusTimer)
+      focusTimer = setTimeout(() => {
         if (!settled && (!input.files || input.files.length === 0)) {
           settled = true
           cleanup()
           resolve([])
         }
-      }, 450)
+      }, 900)
     }
     input.onchange = () => {
       if (settled) return
@@ -427,6 +464,7 @@ function pickAndUploadBrowserFiles(accept: string, multiple: boolean): Promise<s
       }
       uploadBrowserFiles(files).then(resolve).catch(reject)
     }
+    input.addEventListener('cancel', onCancel)
     window.addEventListener('focus', onWindowFocus)
     document.body.appendChild(input)
     input.click()
@@ -455,6 +493,7 @@ export const telaApi = {
       throw new Error(data.error || '登录失败')
     }
     resetSseConnection()
+    reconnectSseIfNeeded()
   },
 
   webAuthLogout: async (): Promise<void> => {
@@ -718,7 +757,11 @@ export const telaApi = {
 
   openLocalPath: async (path: string) => {
     if (!isTauriRuntime()) {
-      if (/\.(mp4|mov|webm|png|jpg|jpeg|webp|wav|mp3|zip)$/i.test(path.trim())) {
+      if (
+        /\.(mp4|mov|mkv|webm|avi|png|jpg|jpeg|webp|bmp|gif|wav|mp3|flac|aac|m4a|ogg|zip|json)$/i.test(
+          path.trim()
+        )
+      ) {
         triggerBrowserDownload(path)
       } else {
         await copyTextToClipboard(path)
@@ -729,7 +772,11 @@ export const telaApi = {
   },
   revealLocalPath: async (path: string) => {
     if (!isTauriRuntime()) {
-      if (/\.(mp4|mov|webm|png|jpg|jpeg|webp|wav|mp3|zip)$/i.test(path.trim())) {
+      if (
+        /\.(mp4|mov|mkv|webm|avi|png|jpg|jpeg|webp|bmp|gif|wav|mp3|flac|aac|m4a|ogg|zip|json)$/i.test(
+          path.trim()
+        )
+      ) {
         triggerBrowserDownload(path)
       } else {
         await copyTextToClipboard(path)

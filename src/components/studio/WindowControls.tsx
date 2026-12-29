@@ -16,22 +16,35 @@ export const WindowControls: React.FC<Props> = ({ theme, onToggleTheme }) => {
 
   useEffect(() => {
     if (!isDesktop) return
+    let disposed = false
     let unlisten: (() => void) | undefined
     try {
       const win = getCurrentWindow()
-      void win.isMaximized().then(setMaximized).catch(() => {})
+      void win
+        .isMaximized()
+        .then((val) => {
+          if (!disposed) setMaximized(val)
+        })
+        .catch(() => {})
       void win
         .onResized(() => {
-          void win.isMaximized().then(setMaximized).catch(() => {})
+          void win
+            .isMaximized()
+            .then((val) => {
+              if (!disposed) setMaximized(val)
+            })
+            .catch(() => {})
         })
         .then((fn) => {
-          unlisten = fn
+          if (disposed) fn()
+          else unlisten = fn
         })
         .catch(() => {})
     } catch {
       // non-tauri preview fallback
     }
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [isDesktop])

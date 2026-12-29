@@ -73,7 +73,12 @@ export function parseStudioRoute(): StudioRoute {
   // /projects/:id
   const projMatch = cleanPath.match(/^\/projects\/([^/]+)$/)
   if (projMatch) {
-    const projectId = decodeURIComponent(projMatch[1]).trim()
+    let projectId = ''
+    try {
+      projectId = decodeURIComponent(projMatch[1]).trim()
+    } catch {
+      projectId = projMatch[1].trim()
+    }
     if (projectId) {
       const shotId = params.get('shot')?.trim() || null
       return { viewMode: 'project', projectId, shotId }
@@ -139,6 +144,14 @@ export function updateDocumentTitle(route: StudioRoute, projectTitle?: string | 
   document.title = `${SECTION_TITLES[route.homeSection]} · TELA Studio`
 }
 
+const routeSubscriberStates = new Set<{ lastUrl: string }>()
+
+function syncSubscriberLastUrl(url: string): void {
+  for (const state of routeSubscriberStates) {
+    state.lastUrl = url
+  }
+}
+
 export function syncStudioUrl(
   route: StudioRoute,
   mode: 'push' | 'replace' = 'push',
@@ -147,6 +160,7 @@ export function syncStudioUrl(
   if (typeof window === 'undefined') return
   const target = formatStudioRouteUrl(route)
   updateDocumentTitle(route, projectTitle)
+  syncSubscriberLastUrl(target)
 
   try {
     if (isTauriRuntime()) {
@@ -174,13 +188,27 @@ export function syncStudioUrl(
 
 export function subscribeStudioRoute(onChange: (route: StudioRoute) => void): () => void {
   if (typeof window === 'undefined') return () => {}
+  const state = { lastUrl: formatStudioRouteUrl(parseStudioRoute()) }
+  routeSubscriberStates.add(state)
   const handler = () => {
-    onChange(parseStudioRoute())
+    const next = parseStudioRoute()
+    const nextUrl = formatStudioRouteUrl(next)
+    if (nextUrl === state.lastUrl) return
+    state.lastUrl = nextUrl
+    onChange(next)
+  }
+  if (isTauriRuntime()) {
+    window.addEventListener('hashchange', handler)
+    window.addEventListener('popstate', handler)
+    return () => {
+      routeSubscriberStates.delete(state)
+      window.removeEventListener('hashchange', handler)
+      window.removeEventListener('popstate', handler)
+    }
   }
   window.addEventListener('popstate', handler)
-  window.addEventListener('hashchange', handler)
   return () => {
+    routeSubscriberStates.delete(state)
     window.removeEventListener('popstate', handler)
-    window.removeEventListener('hashchange', handler)
   }
 }

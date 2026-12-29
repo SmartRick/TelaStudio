@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Loader2, Lock } from 'lucide-react'
+import { AlertTriangle, Loader2, Lock, RefreshCw } from 'lucide-react'
 import { TooltipProvider } from '@/components/ui/popover'
 import { StudioToaster } from '@/components/ui/sonner'
 import { Button } from '@/components/ui/button'
@@ -17,6 +17,8 @@ import { useStudioStore } from '@/stores/useStudioStore'
 export const App: React.FC = () => {
   const { theme, setTheme, toggleTheme } = useTheme()
   const initialized = useStudioStore((s) => s.initialized)
+  const initializing = useStudioStore((s) => s.initializing)
+  const bootstrapError = useStudioStore((s) => s.bootstrapError)
   const viewMode = useStudioStore((s) => s.viewMode)
   const activeProject = useStudioStore((s) => s.activeProject)
   const bootstrap = useStudioStore((s) => s.bootstrap)
@@ -168,10 +170,28 @@ export const App: React.FC = () => {
               </Button>
             </form>
           </div>
-        ) : !authChecked || !initialized ? (
+        ) : !authChecked || (!initialized && !bootstrapError) ? (
           <div className="studio-stage-bg flex flex-1 flex-col items-center justify-center gap-3.5 text-muted-foreground">
             <Loader2 className="size-7 animate-spin text-[var(--studio-accent)]" />
             <div className="text-sm font-medium">正在初始化 TELA Studio 与硬件体检…</div>
+          </div>
+        ) : !initialized && bootstrapError ? (
+          <div className="studio-stage-bg flex flex-1 items-center justify-center p-6">
+            <div className="flex w-full max-w-md flex-col items-center gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-6 text-center shadow-xl">
+              <div className="flex size-12 items-center justify-center rounded-2xl bg-rose-500/12 text-rose-500">
+                <AlertTriangle className="size-6" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-foreground">初始化连接失败</h2>
+                <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                  {bootstrapError}
+                </p>
+              </div>
+              <Button size="default" disabled={initializing} onClick={() => void bootstrap()}>
+                <RefreshCw className={initializing ? 'animate-spin' : undefined} />
+                重新连接
+              </Button>
+            </div>
           </div>
         ) : inImmersiveProject ? (
           <>
@@ -191,7 +211,7 @@ export const App: React.FC = () => {
           <HomeShell theme={theme} onSetTheme={setTheme} onToggleTheme={toggleTheme} />
         )}
 
-        <OnboardingModal />
+        {!authLocked && authChecked && initialized && <OnboardingModal />}
         <MediaLightbox />
         <StudioToaster theme={theme} />
       </div>

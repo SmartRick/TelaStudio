@@ -80,6 +80,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
   const [videoVaePrecision, setVideoVaePrecision] = useState(config?.videoVaePrecision || 'auto')
   const [idleUnload, setIdleUnload] = useState(String(config?.idleUnloadSeconds ?? 300))
   const [saving, setSaving] = useState(false)
+  const [engineBusy, setEngineBusy] = useState(false)
   const [licenses, setLicenses] = useState<LicenseBundle | null>(null)
   const [licenseTab, setLicenseTab] = useState<'tela' | 'third'>('tela')
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
@@ -178,13 +179,27 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
         },
         { skipEngineRestart: true }
       )
-      const engine = await telaApi.engineRestart()
-      useStudioStore.setState({ engine })
-      pushToast('success', '硬件性能配置已保存并热重启生效')
+      if (doctor?.ok || engine?.running) {
+        const nextEngine = await telaApi.engineRestart()
+        useStudioStore.setState({ engine: nextEngine })
+        pushToast('success', '硬件性能配置已保存并热重启生效')
+      } else {
+        pushToast('success', '硬件性能配置已保存，配置核心模型后将自动生效')
+      }
     } catch (err) {
       pushToast('error', String(err))
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleEngineAction = async (fn: () => Promise<void>) => {
+    if (engineBusy) return
+    setEngineBusy(true)
+    try {
+      await fn()
+    } finally {
+      setEngineBusy(false)
     }
   }
 
@@ -196,7 +211,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
       }
       setCopiedKey(key)
       pushToast('success', '已复制到剪贴板')
-      setTimeout(() => setCopiedKey(null), 1600)
+      setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600)
     })
   }
 
@@ -379,9 +394,13 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                 </div>
                 <Select
                   value={config?.downloadMirror || 'modelscope'}
-                  onValueChange={(v) => {
-                    void saveConfig({ downloadMirror: v })
-                    pushToast('success', '默认下载源已更新')
+                  onValueChange={async (v) => {
+                    try {
+                      await saveConfig({ downloadMirror: v })
+                      pushToast('success', '默认下载源已更新')
+                    } catch (err) {
+                      pushToast('error', `更新下载源失败：${String(err).replace(/^Error:\s*/, '')}`)
+                    }
                   }}
                 >
                   <SelectTrigger className="w-56">
@@ -767,23 +786,42 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                   <div className="flex flex-wrap items-center gap-2">
                     {engine?.running ? (
                       <>
-                        <Button variant="secondary" size="sm" onClick={() => void freeVram()}>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={engineBusy}
+                          onClick={() => void handleEngineAction(freeVram)}
+                        >
                           <IconTrash />
                           释放显存
                         </Button>
-                        <Button variant="secondary" size="sm" onClick={() => void restartEngine()}>
-                          <IconRefresh />
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={engineBusy}
+                          onClick={() => void handleEngineAction(restartEngine)}
+                        >
+                          <IconRefresh className={cn(engineBusy && 'animate-spin')} />
                           热重启
                         </Button>
-                        <Button variant="ghost" size="sm" onClick={() => void stopEngine()}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={engineBusy}
+                          onClick={() => void handleEngineAction(stopEngine)}
+                        >
                           <IconPlayerStop className="text-rose-500" />
                           停止
                         </Button>
                       </>
                     ) : (
-                      <Button size="sm" onClick={() => void startEngine()}>
-                        <IconPlayerPlay />
-                        启动引擎
+                      <Button
+                        size="sm"
+                        disabled={engineBusy}
+                        onClick={() => void handleEngineAction(startEngine)}
+                      >
+                        {engineBusy ? <IconRefresh className="animate-spin" /> : <IconPlayerPlay />}
+                        {engineBusy ? '启动中…' : '启动引擎'}
                       </Button>
                     )}
                   </div>

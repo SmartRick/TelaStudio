@@ -7,9 +7,17 @@ export function readLocalJson<T>(key: string, fallback: T): T {
   try {
     const raw = window.localStorage.getItem(key)
     if (!raw) return fallback
-    const parsed = JSON.parse(raw) as T
+    const parsed: unknown = JSON.parse(raw)
     if (parsed === null || parsed === undefined) return fallback
-    return parsed
+    if (Array.isArray(fallback)) {
+      return Array.isArray(parsed) ? (parsed as T) : fallback
+    }
+    if (fallback !== null && typeof fallback === 'object') {
+      if (typeof parsed !== 'object' || Array.isArray(parsed)) return fallback
+      return parsed as T
+    }
+    if (typeof parsed !== typeof fallback) return fallback
+    return parsed as T
   } catch {
     return fallback
   }
